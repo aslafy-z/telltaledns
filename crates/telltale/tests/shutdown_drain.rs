@@ -81,7 +81,7 @@ listen = "127.0.0.1:{api}"
         .args(["run", "-c"])
         .arg(&cfg)
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(tmp.path().join("node.log")).expect("log file"))
+        .stderr(Stdio::null())
         .spawn()
         .expect("start");
     let log = tmp.path().join("node.log");

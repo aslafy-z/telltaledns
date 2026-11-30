@@ -103,7 +103,7 @@ fn clu_008_second_process_on_a_data_dir_is_refused() {
             .args(["run", "-c"])
             .arg(&first_cfg)
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).expect("log file"))
+            .stderr(Stdio::null())
             .spawn()
             .expect("start first"),
     );
