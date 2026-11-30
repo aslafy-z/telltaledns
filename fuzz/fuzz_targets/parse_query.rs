@@ -17,7 +17,13 @@ fuzz_target!(|data: &[u8]| {
             let _ = q.qname.display().to_string();
             if let Some(e) = q.edns {
                 for _ in e.iter() {}
-                let _ = (e.client_mac(), e.client_subnet(), e.cookie(), e.loop_tag());
+                let _ = (
+                    e.client_mac(),
+                    e.client_subnet(),
+                    e.client_host(),
+                    e.cookie(),
+                    e.loop_tag(),
+                );
             }
             let Ok(mut b) = ResponseBuilder::new(&q, &mut out, rcode::NOERROR) else {
                 return;
