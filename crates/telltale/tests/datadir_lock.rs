@@ -7,6 +7,12 @@ use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+fn tail(log: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(40).collect();
+    format!("the node's log, last lines first:\n{}", tail.join("\n"))
+}
+
 fn free_port() -> u16 {
     let s = UdpSocket::bind("127.0.0.1:0").expect("bind");
     s.local_addr().expect("addr").port()
@@ -91,20 +97,29 @@ fn clu_008_second_process_on_a_data_dir_is_refused() {
         .expect("port")
         .parse()
         .expect("port");
-    let first = Kill(
+    let log = tmp.path().join("first.log");
+    let mut first = Kill(
         Command::new(bin)
             .args(["run", "-c"])
             .arg(&first_cfg)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("log file"))
             .spawn()
             .expect("start first"),
     );
     let start = Instant::now();
     while !answers(first_port) {
+        let exited = first.0.try_wait().expect("try_wait");
+        assert!(
+            exited.is_none(),
+            "first exited during start-up after {:?}: {exited:?}; {}",
+            start.elapsed(),
+            tail(&log)
+        );
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "first never answered"
+            "first never answered; {}",
+            tail(&log)
         );
         std::thread::sleep(Duration::from_millis(200));
     }

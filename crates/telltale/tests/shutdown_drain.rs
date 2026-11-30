@@ -5,6 +5,13 @@
 
 use std::net::UdpSocket;
 use std::process::{Command, Stdio};
+
+fn tail(log: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(40).collect();
+    format!("the node's log, last lines first:\n{}", tail.join("\n"))
+}
+
 use std::time::{Duration, Instant};
 
 fn free_port() -> u16 {
@@ -74,12 +81,24 @@ listen = "127.0.0.1:{api}"
         .args(["run", "-c"])
         .arg(&cfg)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(tmp.path().join("node.log")).expect("log file"))
         .spawn()
         .expect("start");
+    let log = tmp.path().join("node.log");
     let start = Instant::now();
     while !answers(dns) {
-        assert!(start.elapsed() < Duration::from_secs(30), "never answered");
+        let exited = child.try_wait().expect("try_wait");
+        assert!(
+            exited.is_none(),
+            "exited during start-up after {:?}: {exited:?}; ports dns={dns} api={api} metrics={metrics}; {}",
+            start.elapsed(),
+            tail(&log)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "never answered; ports dns={dns} api={api} metrics={metrics}; {}",
+            tail(&log)
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     let status = Command::new("kill")
