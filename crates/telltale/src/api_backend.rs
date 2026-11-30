@@ -3824,12 +3824,13 @@ fn client_impact(
     drop(agg);
     let impact = match after {
         None => format!(
-            "Deletes `{name}`: its queries ({recent_queries} in the last two hours) show the address again, and it falls back to its network's group or `default`."
+            "Deletes `{name}`: its queries ({recent_queries} in the last two hours) show the address again, and it falls back to its network's group, the group of the node that answers it, or `default`."
         ),
         Some(a) => {
             let groups: Vec<String> = a.groups.iter().map(ToString::to_string).collect();
             let groups = if groups.is_empty() {
-                "its network's group (or `default`)".to_owned()
+                "its network's group (else the group of the node that answers it, else `default`)"
+                    .to_owned()
             } else {
                 groups.join(", ")
             };
