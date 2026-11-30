@@ -1,0 +1,13 @@
+# chart-testing: mode scaled with the resolver pods as a DaemonSet (resolvers.kind, ADR-217).
+# The join Secret is generated; every pod is ready only once it joined the controller.
+image:
+  tag: edge
+  pullPolicy: Always
+mode: scaled
+resolvers:
+  kind: DaemonSet
+service:
+  dns:
+    type: ClusterIP
+persistence:
+  enabled: false
