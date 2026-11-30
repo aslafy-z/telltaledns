@@ -1730,9 +1730,10 @@ impl Pipeline {
         let st = self.state.load();
         let q = *q;
         oc.status = Status::Refused;
-        // 08 §6 — never an open resolver: refuse clients outside allowed_networks. The socket
-        // peer, also for a forwarder's clients (ADR-212).
+        // 08 §6: never an open resolver, refuse clients outside allowed_networks. Decided on the
+        // socket peer, also for a forwarder's clients, and logged under it (ADR-212).
         if !telltale_policy::is_allowed(&st.policy.allowed, meta.peer.ip()) {
+            oc.client = meta.peer.ip();
             return Err(self.simple(
                 &q,
                 out,
@@ -1741,7 +1742,7 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit, on the client a trusted forwarder names (ADR-212).
+        // REQ: DNS-014: per-client rate limit, on the client a trusted forwarder names (ADR-212).
         if let Some(rl) = &st.policy.limiter
             && !rl.check(client, start)
         {
@@ -2948,7 +2949,7 @@ impl Pipeline {
             answers: u16::from_be_bytes([hdr(6), hdr(7)]),
         };
         self.telemetry.emit_query(&ev, name);
-        // REQ: OBS-007 — a sampled copy of both messages for dnstap, when it's on, from the
+        // REQ: OBS-007: a sampled copy of both messages for dnstap, when it's on, from the
         // socket peer that sent them.
         if let Some(tap) = self.dnstap.get() {
             tap.offer(peer, transport, req, resp, ev.ts_us);

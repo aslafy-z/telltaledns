@@ -414,7 +414,8 @@ async fn flt_006_access_control_stays_on_the_forwarder() {
     ));
     // Allowed forwarder, client outside the allowed networks: answered.
     ask(&p, FORWARDER, &relayed("ads.example", "203.0.113.9", 32)).await;
-    // Trusted forwarder outside the allowed networks, client inside: refused.
+    // Trusted forwarder outside the allowed networks, client inside: refused, and logged under
+    // the forwarder that was refused.
     ask(
         &p,
         "172.20.0.10",
@@ -426,7 +427,7 @@ async fn flt_006_access_control_stays_on_the_forwarder() {
         got,
         [
             (Status::Blocked, ip("203.0.113.9")),
-            (Status::Refused, ip("192.168.1.30")),
+            (Status::Refused, ip("172.20.0.10")),
         ]
     );
 }
