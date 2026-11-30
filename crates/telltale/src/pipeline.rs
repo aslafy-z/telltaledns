@@ -308,7 +308,11 @@ pub(crate) struct FilterState {
 /// Who sent a query, as far as identification needs (carried into deferred answers).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Who {
+    /// The client's address: the socket peer, or the client a trusted forwarder names
+    /// (ADR-212).
     pub(crate) peer: IpAddr,
+    /// The socket peer: what an EDNS MAC is trusted by.
+    pub(crate) via: IpAddr,
     pub(crate) mac: Option<[u8; 6]>,
     /// From the DoT SNI or the DoH path.
     pub(crate) client_id: Option<telltale_net::ClientId>,
@@ -1056,16 +1060,11 @@ impl Pipeline {
         // logged under the first configured group).
         let who = Who {
             peer: meta.peer.ip(),
+            via: meta.peer.ip(),
             mac: q.edns.as_ref().and_then(telltale_proto::Edns::client_mac),
             client_id: meta.client_id,
         };
-        let ident = st.policy.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = self.ident(&st.policy.clients, who);
         oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
         oc.group = st
             .policy
@@ -1239,16 +1238,23 @@ impl Pipeline {
             .ok()
     }
 
-    /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
-    /// it has DNS64.
-    fn dns64_for(&self, policy: &Policy, who: Who) -> Option<(std::net::Ipv6Addr, Vec<Cidr>)> {
-        let ident = policy.clients.identify(
+    /// REQ: FLT-006 — identifies `who` against `clients`, its EDNS MAC trusted by the socket
+    /// peer (ADR-212).
+    fn ident(&self, clients: &ClientTable, who: Who) -> Identity {
+        clients.identify_via(
             who.peer,
+            who.via,
             who.client_id.as_ref().map(telltale_net::ClientId::as_str),
             who.mac,
             &self.neighbors,
             &self.workloads,
-        );
+        )
+    }
+
+    /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
+    /// it has DNS64.
+    fn dns64_for(&self, policy: &Policy, who: Who) -> Option<(std::net::Ipv6Addr, Vec<Cidr>)> {
+        let ident = self.ident(&policy.clients, who);
         let g = policy.clients.primary_group(ident);
         g.dns64.map(|p| (p, g.dns64_exclude.clone()))
     }
@@ -1497,15 +1503,7 @@ impl Pipeline {
         let client_id = who.client_id.as_ref().map(telltale_net::ClientId::as_str);
         f.list_rewrite(
             q,
-            |clients| {
-                clients.identify(
-                    who.peer,
-                    client_id,
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                )
-            },
+            |clients| self.ident(clients, who),
             who.peer,
             client_id,
             &self.pause,
@@ -1962,13 +1960,7 @@ impl Pipeline {
         name: &[u8],
         qtype: u16,
     ) -> Option<(Identity, Decision)> {
-        let ident = f.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = self.ident(&f.clients, who);
         let group = f.clients.primary_group(ident);
         if self.pause.is_paused(&group.name, unix_now) {
             return None;
@@ -2116,13 +2108,7 @@ impl Pipeline {
         // REQ: FLT-015 (T7.20) — the client's answer filter, if its group has one.
         let answer_filter = answers_on
             .then(|| {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = self.ident(&st.policy.clients, who);
                 st.policy.clients.primary_group(ident)
             })
             .filter(|g| g.answers.is_some());
@@ -2159,13 +2145,7 @@ impl Pipeline {
             }
             // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
             if !st.policy.quick.is_empty() {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(telltale_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = self.ident(&st.policy.clients, who);
                 if let Some(m) = self.quick_decision(&st.policy, target.as_wire(), ident, who) {
                     if m.allow {
                         continue;
@@ -2791,6 +2771,9 @@ fn ready(len: Option<usize>) -> Response {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Outcome {
     pub(crate) status: Status,
+    /// REQ: OBS-001 (ADR-212) — the client's address for the query event: the socket peer, or
+    /// the client a trusted forwarder names.
+    pub(crate) client: IpAddr,
     pub(crate) qtype: u16,
     /// Configured client index + 1 (0 = unknown) and primary group (OBS-001).
     pub(crate) client_ref: u32,
@@ -2931,7 +2914,7 @@ impl Pipeline {
     ) {
         let (name, qclass) = telltale_telemetry::event::question(req);
         let hdr = |i: usize| resp.and_then(|r| r.get(i)).copied().unwrap_or(0);
-        let ip = match peer {
+        let ip = match oc.client {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
             std::net::IpAddr::V6(v6) => v6,
         };
@@ -2956,7 +2939,8 @@ impl Pipeline {
             answers: u16::from_be_bytes([hdr(6), hdr(7)]),
         };
         self.telemetry.emit_query(&ev, name);
-        // REQ: OBS-007 — a sampled copy of both messages for dnstap, when it's on.
+        // REQ: OBS-007 — a sampled copy of both messages for dnstap, when it's on, from the
+        // socket peer that sent them.
         if let Some(tap) = self.dnstap.get() {
             tap.offer(peer, transport, req, resp, ev.ts_us);
         }
@@ -3075,6 +3059,7 @@ impl QueryHandler for Handler {
         let start = Instant::now();
         let mut oc = Outcome {
             status: Status::Dropped,
+            client: meta.peer.ip(),
             qtype: 0,
             client_ref: 0,
             group: 0,
@@ -6733,6 +6718,7 @@ value = "192.168.5.100"
             let mut out = [0u8; 1024];
             let mut oc = Outcome {
                 status: Status::Dropped,
+                client: meta.peer.ip(),
                 qtype: 0,
                 client_ref: 0,
                 group: 0,
