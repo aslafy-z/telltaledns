@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ: FLT-006, DNS-014, OBS-001, OPS-003 (ADR-212): a trusted forwarder's EDNS Client Subnet
+# REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-212): a trusted forwarder's EDNS Client Subnet
 # gives the client's address, end to end behind a real CoreDNS, with Docker giving each "device"
 # its own address on one bridge network (172.31.53.0/24, fd00:53:e2e::/64):
 #   1. a client behind CoreDNS (`rewrite edns0 subnet set 32 128`) is recognized: .10 (kids) is
@@ -112,10 +112,11 @@ die() {
 trap 'die "line $LINENO: \`$BASH_COMMAND\` failed"' ERR
 
 echo "== setup"
-# dig, tcpdump and dnsmasq, pinned to one Alpine release, built once.
+# dig, tcpdump and dnsmasq, pinned to one Alpine release, built once. A failed or stuck mirror
+# is tried again (three attempts of three minutes each).
 if ! docker image inspect "$TOOLS" >/dev/null 2>&1; then
-  printf 'FROM %s\nRUN apk add --no-cache bind-tools tcpdump dnsmasq\n' "$TOOLS_BASE" \
-    | nice -n 19 docker build -q -t "$TOOLS" - >/dev/null
+  printf 'FROM %s\nRUN for i in 1 2 3; do timeout 180 apk add --no-cache bind-tools tcpdump dnsmasq && exit 0; sleep 10; done; exit 1\n' \
+    "$TOOLS_BASE" | nice -n 19 docker build -q -t "$TOOLS" - >/dev/null
 fi
 docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
 docker network rm "$NET" "$PA" "$PB" >/dev/null 2>&1 || true
@@ -129,8 +130,10 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -subj /CN=ecs-e2e -addext "subjectAltName=IP:$TT,IP:$NGX" \
   -keyout "$E/tls.key" -out "$E/tls.crt" 2>/dev/null
 chmod 644 "$E/tls.key" "$E/tls.crt"
-# allowed_networks: the whole /24 but .3 (CD_ACL) and .5 to .7 (UP, which only answers, and
-# OUTSIDE), plus the bridge's IPv6 network. Ranges listed by hand: a network list has no exclusions.
+# allowed_networks: the whole /24 but .3 (CD_ACL, refused on purpose) and .5 to .7 (UP only
+# answers TelltaleDNS's own queries, OUTSIDE is refused on purpose, CD6's IPv4 address .7 is
+# unused: it forwards over IPv6), plus the bridge's IPv6 network. Ranges listed by hand: a
+# network list has no exclusions.
 cat > "$E/telltale.toml" <<EOF
 [node]
 name = "ecs-e2e"
@@ -167,6 +170,9 @@ addr = "0.0.0.0:5353"
 proxy_protocol = true
 [api]
 listen = "0.0.0.0:8053"
+# Rows reach the query log within a second (log_rows and log_rows_now count on it).
+[telemetry.qlog]
+flush_interval_secs = 1
 [access]
 allowed_networks = ["$S.0/31", "$S.2/32", "$S.4/32", "$S.8/29", "$S.16/28", "$S.32/27",
   "$S.64/26", "$S.128/25", "${S6}:/64", "127.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"]
@@ -346,8 +352,12 @@ for pair in "$C-dnsmasq-both $DM_BOTH" "$C-dnsmasq-ecs $DM_ECS" "$C-dnsmasq-mac 
   docker run -d --name "$1" --network "$NET" --ip "$2" --ip6 "${S6}:${2##*.}" "$TOOLS" dnsmasq -k --no-hosts --no-resolv \
     --server="$TT" --add-mac --add-subnet=32,128 --cache-size=0 --log-queries --log-facility=- >/dev/null
 done
-for _ in $(seq 100); do curl -s -o /dev/null "$API/api/v1/auth/status" && break; sleep 0.2; done
-curl -s -o /dev/null "$API/api/v1/auth/status" || die "TelltaleDNS's API didn't come up"
+for _ in $(seq 100); do
+  [ "$(docker inspect -f '{{.State.Running}}' "$C-telltale")" = true ] || die "TelltaleDNS exited"
+  curl -s --max-time 2 -o /dev/null "$API/api/v1/auth/status" && break
+  sleep 0.2
+done
+curl -s --max-time 2 -o /dev/null "$API/api/v1/auth/status" || die "TelltaleDNS's API didn't come up"
 ST=$(cat "$E/data/setup-token")
 curl -sf -c "$E/jar" -H 'content-type: application/json' \
   -d "{\"setupToken\":\"$ST\",\"username\":\"admin\",\"password\":\"ecs-e2e-pass-1\"}" \
@@ -374,29 +384,42 @@ ask_on() {
 }
 status() { sed -n 's/.*status: \([A-Z]*\),.*/\1/p' <<< "$1" | head -1; }
 answer() { awk '/^;; ANSWER SECTION:/{a=1; next} a && NF==0 {exit} a {print $NF}' <<< "$1" | head -1; }
-# log_rows <name>: the query log's rows for <name> as "client|clientName|group|status|rcode",
-# waiting up to 10 s for at least one.
-log_rows() {
-  local out=
-  for _ in $(seq 50); do
-    out=$(curl -sf -b "$E/jar" "$API/api/v1/queries?name=$1&match=exact" | python3 -c '
-import json, sys
-for r in json.load(sys.stdin)["items"]:
-    print("|".join(str(r.get(k)) for k in ("client", "clientName", "group", "status", "rcode")))
-' 2>/dev/null) || true
-    [ -n "$out" ] && break
-    sleep 0.2
-  done
-  printf '%s\n' "$out"
-}
-# log_rows_now <name>: the same, read once after 2 s (for queries that must not be logged).
-log_rows_now() {
-  sleep 2
-  curl -sf -b "$E/jar" "$API/api/v1/queries?name=$1&match=exact" | python3 -c '
+# rows <name>: the query log's rows for <name>, newest first, as
+# "client|clientName|group|status|rcode".
+rows() {
+  curl -sf --max-time 5 -b "$E/jar" "$API/api/v1/queries?name=$1&match=exact" | python3 -c '
 import json, sys
 for r in json.load(sys.stdin)["items"]:
     print("|".join(str(r.get(k)) for k in ("client", "clientName", "group", "status", "rcode")))
 ' 2>/dev/null || true
+}
+# log_rows <name> [prefix]: rows <name>, waiting up to 10 s (ten flush intervals) for a row that
+# starts with <prefix> (any row by default).
+log_rows() {
+  local out=
+  for _ in $(seq 50); do
+    out=$(rows "$1")
+    [ -n "$out" ] && awk -v p="${2:-}" 'index($0, p) == 1 {f = 1} END {exit !f}' <<< "$out" && break
+    sleep 0.2
+  done
+  printf '%s\n' "$out"
+}
+# log_rows_now <name>: rows <name> after 3 s (three flush intervals), for a query that must not
+# be logged.
+log_rows_now() {
+  sleep 3
+  rows "$1"
+}
+# poll <command...>: the command's output, run again every 0.2 s for up to 10 s until it prints
+# something.
+poll() {
+  local out=
+  for _ in $(seq 50); do
+    out=$("$@")
+    [ -n "$out" ] && break
+    sleep 0.2
+  done
+  printf '%s\n' "$out"
 }
 coredns_log() { docker logs "$1" 2>&1 | grep -F "$2" || true; }
 # capture <name>: the captured packets (queries and answers) for <name>, one line each.
@@ -436,7 +459,7 @@ echo "  log s1-parent.blocked.ecs.test: $l11"
   || failed "2b log row for .11: $l11"
 top=$(curl -sf -b "$E/jar" "$API/api/v1/stats/top?kind=clients&limit=100" | python3 -c '
 import json, sys
-print(" ".join("%s=%s" % (i["key"], i["count"]) for i in json.load(sys.stdin)["items"]))')
+print(" ".join("%s=%s" % (i["key"], i["count"]) for i in json.load(sys.stdin)["items"]))') || true
 echo "  top clients: $top"
 if [[ " $top " == *" $S.10="* && " $top " == *" $S.11="* && " $top " != *" $CD="* ]]; then
   pass "2c the top clients count .10 and .11, and not CoreDNS ($CD)"
@@ -534,8 +557,10 @@ wire s8.blocked.ecs.test
 echo "  CoreDNS log:"; coredns_log "$C-coredns-acl" s8 | sed 's/^/    /'
 echo "  $OUTSIDE direct (untrusted, outside the list), +subnet=$S.10/32: $(status "$r8o")"
 echo "  log: $l8o"
-[ "$(status "$r8")" = REFUSED ] && [[ "$l8" == "$CD_ACL|"* ]] && [[ "$l8" != *"|kid-tablet|"* ]] \
-  && pass "8a refused by access control, logged as the forwarder $CD_ACL (not .10)" \
+# One row, the forwarder's, refused (clientName is looked up by the logged address, so it says
+# nothing about identification).
+[ "$(status "$r8")" = REFUSED ] && [ "$(wc -l <<< "$l8")" = 1 ] && [[ "$l8" == "$CD_ACL|"*"|refused|REFUSED" ]] \
+  && pass "8a refused by access control, one row, logged as the forwarder $CD_ACL (not .10)" \
   || failed "8a ACL: status $(status "$r8"), log $l8"
 # Fields: client|clientName|group|status|rcode. The refusal is the forwarder's, so its group is
 # the forwarder's (default, as for any unknown peer), not the one of the client it names (kids).
@@ -544,7 +569,7 @@ kids_top=$(curl -sf -b "$E/jar" "$API/api/v1/stats/top?kind=domains&group=kids&l
 import json, sys
 print(" ".join("%s=%s" % (i["key"], i["count"]) for i in json.load(sys.stdin)["items"]))') || true
 echo "  top domains of group kids: $kids_top"
-[ "$g8" = "$g8o" ] \
+[ -n "$g8" ] && [ "$g8" = "$g8o" ] \
   && pass "8b the refused query's group is the forwarder's ($g8), as for an untrusted peer ($g8o)" \
   || failed "8b the refusal logged under $CD_ACL carries group '$g8' (the recovered client .10's); an untrusted peer outside the list gets '$g8o'"
 
@@ -615,8 +640,8 @@ echo "  dnsmasq log (10a):"; docker logs "$C-dnsmasq-both" 2>&1 | grep -F s10a |
   && pass "10c MAC trusted only: identified by the MAC (kids, blocked), logged under dnsmasq $DM_MAC" \
   || failed "10c MAC only: answer $(answer "$r10c"), log $l10c"
 if arriving s10a.blocked.ecs.test | grep -q "ECS $DM_CLIENT/32/0" \
-  && arriving s10a.blocked.ecs.test | grep -qiE "65001"; then
-  pass "10d on the wire, dnsmasq's query carries both options (ECS $DM_CLIENT/32 and 65001, the MAC)"
+  && arriving s10a.blocked.ecs.test | grep -qF "Opt65001 ${DM_MACADDR//:/}"; then
+  pass "10d on the wire, dnsmasq's query carries both options (ECS $DM_CLIENT/32 and 65001 ${DM_MACADDR//:/})"
 else
   failed "10d dnsmasq's options on the wire: $(arriving s10a.blocked.ecs.test)"
 fi
@@ -626,7 +651,7 @@ echo "== 11. ecs = \"client\": the upstream gets the recovered client's subnet"
 echo "  CoreDNS $CD_PUB_A / $CD_PUB_B forwards from $CD_PUB_A to TelltaleDNS $TT_PA; upstream $UP"
 r11a=$(ask_on "$PB" 203.0.113.77 "$CD_PUB_B" s11a.client.ecs.test)
 l11a=$(log_rows s11a.client.ecs.test)
-u11a=$(upstream_q s11a.client.ecs.test)
+u11a=$(poll upstream_q s11a.client.ecs.test)
 echo "  11a 203.0.113.77 via CoreDNS: $(status "$r11a") $(answer "$r11a"); log: $l11a"
 wire s11a.client.ecs.test
 echo "  upstream query: $(sed -E 's/^.*(OPT .*)$/\1/' <<< "$u11a")"
@@ -635,7 +660,7 @@ echo "  upstream query: $(sed -E 's/^.*(OPT .*)$/\1/' <<< "$u11a")"
   && pass "11a the upstream gets 203.0.113.0/24 (the client's), not 198.51.100.0/24 (the forwarder's) or a /32" \
   || failed "11a upstream ECS: $u11a (log $l11a)"
 r11b=$(ask_on "$PB" 203.0.113.77 "$CD_PUB_B" s11b.ecs.test)
-u11b=$(upstream_q s11b.ecs.test)
+u11b=$(poll upstream_q s11b.ecs.test)
 echo "  11b 203.0.113.77 via CoreDNS, a name the strip upstream answers: $(status "$r11b")"
 echo "  upstream query: $(sed -E 's/^.*(OPT .*)$/\1/' <<< "$u11b")"
 [ -n "$u11b" ] && ! grep -q ECS <<< "$u11b" \
@@ -644,13 +669,19 @@ echo "  upstream query: $(sed -E 's/^.*(OPT .*)$/\1/' <<< "$u11b")"
 ask_on "$PB" 203.0.113.77 "$CD_PUB_B" s11c.client.ecs.test >/dev/null
 ask_on "$PA" 198.51.100.77 "$CD_PUB_A" s11c.client.ecs.test >/dev/null
 ask_on "$PB" 203.0.113.78 "$CD_PUB_B" s11c.client.ecs.test >/dev/null
-l11c=$(log_rows s11c.client.ecs.test); sleep 1
-u11c=$(upstream_q s11c.client.ecs.test | grep -oE "ECS [^]]*" | sort | tr '\n' ' ')
+l11c=$(log_rows s11c.client.ecs.test "203.0.113.78|")
+# The subnets of the upstream queries for the name, sorted, once both are captured.
+subnets11c() { upstream_q s11c.client.ecs.test | { grep -oE "ECS [^]]*" || true; } | sort | tr '\n' ' '; }
+for _ in $(seq 50); do
+  u11c=$(subnets11c)
+  [ "$(wc -w <<< "$u11c")" -ge 4 ] && break
+  sleep 0.2
+done
 echo "  11c 203.0.113.77, 198.51.100.77, then 203.0.113.78 ask one name; log (newest first):"
 sed 's/^/    /' <<< "$l11c"
 echo "  upstream queries' subnets: $u11c"
 [ "$u11c" = "ECS 198.51.100.0/24/0 ECS 203.0.113.0/24/0 " ] \
-  && [[ "$(head -1 <<< "$l11c")" == "203.0.113.78|"*"|cached|"* ]] \
+  && grep -q "^203\.0\.113\.78|.*|cached|" <<< "$l11c" \
   && pass "11c cached per subnet: one upstream query per /24, the third client is a cache hit" \
   || failed "11c per-subnet cache: upstream $u11c, log $(tr '\n' ' ' <<< "$l11c")"
 
@@ -713,5 +744,11 @@ echo "  HAProxy log:"; docker logs "$C-haproxy" 2>&1 | grep -E "with_proxy|witho
   || failed "13d: $(status "$r13d") $(log_rows_now s13d.blocked.ecs.test)"
 
 echo
-if [ "$FAILED" = 0 ]; then echo "ALL PASS"; else echo "SOME SCENARIOS FAILED"; fi
+if [ "$FAILED" = 0 ]; then
+  echo "ALL PASS"
+else
+  echo "--- TelltaleDNS log (last 40 lines)"
+  docker logs --tail 40 "$C-telltale" 2>&1 || true
+  echo "SOME SCENARIOS FAILED"
+fi
 exit "$FAILED"
