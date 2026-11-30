@@ -526,8 +526,6 @@ pub struct ClientTable {
     single: Vec<[u16; 1]>,
     single_names: Vec<[Box<str>; 1]>,
     trust_mac: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-212): forwarders whose EDNS Client Subnet host is the client.
-    trust_ecs: Vec<Cidr>,
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
     router_macs: bool,
@@ -538,6 +536,9 @@ pub struct ClientTable {
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
+    /// REQ: FLT-006 (ADR-212): forwarders whose EDNS Client Subnet host is the client. Off
+    /// the identification path, after its fields.
+    trust_ecs: Box<[Cidr]>,
 }
 
 impl Default for ClientTable {
@@ -657,7 +658,7 @@ impl ClientTable {
             single: Vec::new(),
             single_names: Vec::new(),
             trust_mac: cfg.clients.trust_edns_mac_from.clone(),
-            trust_ecs: cfg.clients.trust_edns_ecs_from.clone(),
+            trust_ecs: cfg.clients.trust_edns_ecs_from.clone().into_boxed_slice(),
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
             default_names: vec!["default".into()],
