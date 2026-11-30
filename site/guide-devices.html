@@ -291,9 +291,9 @@ filter_aaaa = true</code></pre>
   </table></div>
 <pre><code>[clients]
 trust_edns_mac_from = ["192.168.1.1/32"]   # ignored by default: any device could send it
-trust_edns_ecs_from = ["10.43.0.10/32"]    # likewise: forwarders whose client address is trusted
+trust_edns_ecs_from = ["192.168.1.1/32"]   # likewise: forwarders whose client address is trusted
 infrastructure = ["10.42.0.0/16"]          # e.g. your cluster's pod network</code></pre>
-  <p><b>Clients behind a forwarder, by EDNS Client Subnet:</b> from a forwarder in <code>trust_edns_ecs_from</code>, a /32 or /128 client subnet (scope 0) is the client's address. Anything shorter, or the option from any other peer, is ignored. The client's address is what devices are recognized by, what the query log and statistics show, and what the rate limit counts (and <code>exempt</code> matches); <code>allowed_networks</code> and <code>trust_edns_mac_from</code> still apply to the forwarder. A listed forwarder can claim any address, so list hosts, and have it set the option itself rather than pass a client's through. The setting is shared by a cluster: set it once every node runs this version.</p>
+  <p><b>Clients behind a forwarder, by EDNS Client Subnet:</b> from a forwarder in <code>trust_edns_ecs_from</code>, a /32 or /128 client subnet (scope 0) is the client's address. Anything shorter, or the option from any other peer, is ignored. The client's address is what devices are recognized by, what the query log and statistics show, and what the rate limit counts (and <code>exempt</code> matches); <code>allowed_networks</code> and <code>trust_edns_mac_from</code> still apply to the forwarder. List the source address TelltaleDNS sees the forwarder's queries come from (in Kubernetes, CoreDNS's pod network, or the nodes' addresses after SNAT; never a Service's cluster IP). A listed forwarder can claim any address, so list hosts where you can, and have it set the option itself rather than pass a client's through. The setting is shared by a cluster: set it once every node runs this version.</p>
   <p><b>Who may query:</b> by default, private ranges, CGNAT/Tailscale (<code>100.64/10</code>), link-local, and loopback; everyone else gets REFUSED. TelltaleDNS is never an open resolver by default.</p>
 <pre><code>[access]
 allowed_networks = ["192.168.0.0/16", "fd00::/8", "127.0.0.0/8"]
