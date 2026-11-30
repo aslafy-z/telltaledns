@@ -20,14 +20,14 @@ proxy_protocol = false
 - Privileged ports: the container runs non-root with `CAP_NET_BIND_SERVICE` (or binds 5353 with Service port mapping in k8s).
 
 ## 2. Parsing (telltale-proto)
-- Parse in place from the receive buffer: header, the **single** question (QDCOUNT ≠ 1 → FORMERR), and the OPT RR (payload size, DO bit, ECS, EDNS MAC option code 65001, cookies).
+- Parse in place from the receive buffer: header, the **single** question (QDCOUNT ≠ 1 → FORMERR), and the OPT RR (payload size, DO bit, ECS, EDNS MAC option code 65001, cookies). ECS is read as the client's address only from a forwarder in `[clients] trust_edns_ecs_from`, and only as a /32 or /128 with scope 0 (ADR-212).
 - Normalize the qname to lowercase into a per-worker stack buffer (max 255 bytes) and compute a 64-bit hash (`ahash` or `xxh3`) once. The cache, the filter (for its exact-hash prefilter), and telemetry interning all reuse that hash.
 - Reject: QR=1, opcode ≠ QUERY (→ NOTIMP), labels > 63 bytes, names > 255 bytes, compression loops.
 
 ## 3. Pipeline order (authoritative)
 1. **Parse** (§2).
-2. **Client identification** (FLT-006). Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
-3. **Rate limit** (DNS-014). A sharded token bucket per client IP (/24 for v4 and /56 for v6 aggregation is optional).
+2. **Client identification** (FLT-006). The client address is the socket peer, or the /32 or /128 ECS address a trusted forwarder sends (ADR-212); the EDNS MAC is trusted by the socket peer. Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
+3. **Rate limit** (DNS-014). A sharded token bucket per client IP, the client address of step 2 (/24 for v4 and /56 for v6 aggregation is optional). Access control (`allowed_networks`) applies to the socket peer (ADR-212).
 4. **Special names:** `use-application-dns.net` → NXDOMAIN (disables Firefox canary DoH, configurable); `*.resolver.arpa` DDR (RFC 9462) answers advertising our DoH/DoT/DoQ when configured (P1); `localhost`, RFC 6761 names; `version.bind`/`id.server` → REFUSED by default.
 5. **Local data:** local records → local zones (DNS-010/018) → per-group rewrites (FLT-014) → safe search (FLT-011). Local data is answered authoritatively (AA=1) and never filtered unless `filter_local=true`.
 6. **Filter decision** (05). `Allow(rule) | Block(rule) | None`. On Block, synthesize the response per the group's block mode (FLT-008) and go to step 10.
