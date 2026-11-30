@@ -25,6 +25,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The forwarder every test trusts, and a peer no test trusts.
 const FORWARDER: &str = "10.43.0.10";
 const STRANGER: &str = "10.43.0.99";
+/// A forwarder trusted for both EDNS options, outside the networks some tests allow.
+const ACL_BOTH: &str = "172.20.0.11";
 
 const TABLET: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
 
@@ -57,8 +59,8 @@ action = "block"
 domain = "ads.example"
 
 [clients]
-trust_edns_mac_from = ["{FORWARDER}/32"]
-trust_edns_ecs_from = ["{FORWARDER}/32", "fd00::10/128", "172.20.0.10/32"]
+trust_edns_mac_from = ["{FORWARDER}/32", "{ACL_BOTH}/32"]
+trust_edns_ecs_from = ["{FORWARDER}/32", "fd00::10/128", "172.20.0.10/32", "{ACL_BOTH}/32"]
 
 {extra}"#
     );
@@ -437,6 +439,19 @@ async fn flt_006_access_control_stays_on_the_forwarder() {
         &relayed("ads.example", "192.168.1.30", 32),
     )
     .await;
+    // The same forwarder, trusted for both options (as `ACL_BOTH` below), names the TV by ECS
+    // and the tablet by its MAC: the refusal is the forwarder's, identified by the MAC it added.
+    let both = pipeline_from(&config(
+        "[access]\nallowed_networks = [\"10.43.0.0/16\", \"192.168.1.0/24\"]\n",
+    ));
+    let req = query_with(
+        "ads.example",
+        &[
+            (opt::ECS, &ecs("192.168.1.30", 32)),
+            (opt::DNSMASQ_MAC, &TABLET),
+        ],
+    );
+    ask(&both, ACL_BOTH, &req).await;
     let default = {
         let st = p.state.load();
         st.policy.clients.group_id("default").unwrap()
@@ -452,6 +467,9 @@ async fn flt_006_access_control_stays_on_the_forwarder() {
             (Status::Refused, ip("172.20.0.10"), 0, default),
         ]
     );
+    let tablet = client_ref(&both, "tablet");
+    let got: Vec<_> = events(&both).into_iter().map(|e| (e.1, e.2, e.3)).collect();
+    assert_eq!(got, [(Status::Refused, ip(ACL_BOTH), tablet)]);
 }
 
 #[tokio::test]
@@ -532,6 +550,36 @@ async fn clu_014_drill_targets_the_recovered_client() {
             (Status::Drilled, ip("192.168.1.30")),
             (Status::Blocked, ip("192.168.1.31")),
             (Status::Blocked, ip(FORWARDER)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn clu_014_drill_does_not_preempt_the_forwarders_acl() {
+    let p = pipeline_from(&config(
+        "[access]\nallowed_networks = [\"10.43.0.0/16\", \"192.168.1.0/24\"]\n",
+    ));
+    p.drill.run_for_test(crate::drill::Targets {
+        ips: [ip("192.168.1.30")].into_iter().collect(),
+        refused: true,
+        ..crate::drill::Targets::default()
+    });
+    // A forwarder outside the allowed networks names a drill target: access control refuses it
+    // as the forwarder, the drill doesn't count it.
+    ask(
+        &p,
+        "172.20.0.10",
+        &relayed("ads.example", "192.168.1.30", 32),
+    )
+    .await;
+    // An allowed forwarder naming the same target: the drill takes it.
+    ask(&p, FORWARDER, &relayed("ads.example", "192.168.1.30", 32)).await;
+    let got: Vec<_> = events(&p).into_iter().map(|e| (e.1, e.2, e.3)).collect();
+    assert_eq!(
+        got,
+        [
+            (Status::Refused, ip("172.20.0.10"), 0),
+            (Status::Drilled, ip("192.168.1.30"), client_ref(&p, "tv")),
         ]
     );
 }

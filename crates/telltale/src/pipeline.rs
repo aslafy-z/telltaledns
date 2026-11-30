@@ -1075,8 +1075,11 @@ impl Pipeline {
         attribute(oc, &st.policy.clients, ident);
         // REQ: CLU-014 (ADR-151) — a failover drill's target gets no answer (after
         // identification, so groups and names work; before rate limiting). One relaxed load
-        // when no drill runs.
-        if let Some(t) = self.drill.active() {
+        // when no drill runs. A client a forwarder names (ADR-212) is not a target while access
+        // control would refuse the forwarder: that refusal is the forwarder's.
+        if let Some(t) = self.drill.active()
+            && (who.peer == who.via || telltale_policy::is_allowed(&st.policy.allowed, who.via))
+        {
             let workloads = workload_table(ident, &self.workloads);
             let workload = workloads
                 .as_ref()
@@ -2778,7 +2781,7 @@ impl Pipeline {
     }
 }
 
-/// REQ: OBS-001 — the query event's device and primary group, from its identity.
+/// REQ: OBS-001: the query event's device and primary group, from its identity.
 fn attribute(oc: &mut Outcome, clients: &ClientTable, ident: Identity) {
     oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
     oc.group = clients.group_ids(ident).first().copied().unwrap_or(0);
