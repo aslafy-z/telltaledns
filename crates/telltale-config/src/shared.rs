@@ -362,7 +362,7 @@ name = \"pi\"
         );
     }
 
-    // REQ: CLU-010, FLT-006 (ADR-212) — `[clients] trust_edns_ecs_from` is shared but not written
+    // REQ: CLU-010, FLT-006 (ADR-212): `[clients] trust_edns_ecs_from` is shared but not written
     // while it is empty, so a primary at the default sends nothing an older replica refuses.
     #[test]
     fn clu_010_trust_edns_ecs_from_left_out_of_the_shared_part_when_empty() {

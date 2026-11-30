@@ -369,7 +369,7 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
-// REQ: FLT-006 (ADR-212) — the forwarders whose EDNS Client Subnet address names the client.
+// REQ: FLT-006 (ADR-212): the forwarders whose EDNS Client Subnet address names the client.
 #[test]
 fn flt_006_trust_edns_ecs_from_parses() {
     let loaded =

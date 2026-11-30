@@ -1,4 +1,4 @@
-//! REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-212) — clients behind a trusted forwarder that
+//! REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-212): clients behind a trusted forwarder that
 //! names them in an EDNS Client Subnet option: identification, the query event, the rate limit,
 //! access control, and what reaches an upstream. Through the pipeline, with upstreams on
 //! 127.0.0.1.

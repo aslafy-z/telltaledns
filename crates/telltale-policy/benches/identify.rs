@@ -7,7 +7,7 @@
 //! REQ: FLT-006 (ADR-183) — the MAC step of the same function: a table of 2, 200 and 10,000
 //! entries (a Docker node, a home, a large site), read by a device named by its MAC.
 //!
-//! REQ: FLT-006 (ADR-212) — the client address a trusted forwarder names in EDNS Client Subnet:
+//! REQ: FLT-006 (ADR-212): the client address a trusted forwarder names in EDNS Client Subnet:
 //! no trust list (the default: one branch), a trusted forwarder (a short network scan and one
 //! pass over the options), and a peer outside a set list (the scan only).
 
@@ -193,7 +193,7 @@ fn relayed_query() -> Vec<u8> {
     q
 }
 
-/// REQ: FLT-006 (ADR-212) — `effective_peer` with the option read from a parsed query.
+/// REQ: FLT-006 (ADR-212): `effective_peer` with the option read from a parsed query.
 fn effective_peer(c: &mut Criterion) {
     let none = ClientTable::from_config(&Config::default());
     let listed = ClientTable::from_config(

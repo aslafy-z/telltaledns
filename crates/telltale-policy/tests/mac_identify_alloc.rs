@@ -70,7 +70,7 @@ fn relayed_query() -> Vec<u8> {
     q
 }
 
-// REQ: FLT-006 (ADR-212, spec/02 §3) — reading a trusted forwarder's client address from the
+// REQ: FLT-006 (ADR-212, spec/02 §3): reading a trusted forwarder's client address from the
 // query and identifying the client by it allocates nothing, nor does ignoring an untrusted one.
 #[test]
 fn flt_006_recovering_an_ecs_address_allocates_nothing() {

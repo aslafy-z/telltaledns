@@ -1635,16 +1635,16 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-212) — forwarders (a Kubernetes cluster's DNS, a router's resolver) whose EDNS Client
-    /// Subnet option gives the client's address. Only a /32 or /128 source prefix with scope 0
-    /// is used; anything else, and the option from any other peer, is ignored. Empty = ignored:
-    /// any client could send it and claim another address. The recovered address is used for
-    /// identification, the query log and statistics, and the per-client rate limit; access
-    /// control (`allowed_networks`) still applies to the forwarder. The forwarder must set the
-    /// option itself (`rewrite edns0 subnet set 32 128` in `CoreDNS`), not pass a client's
-    /// through.
-    /// The cluster shares it and it is not written while it is empty: set it only once every
-    /// node runs this version (an older node refuses the key).
+    /// REQ: FLT-006 (ADR-212): forwarders (a Kubernetes cluster's DNS, a router's resolver)
+    /// whose EDNS Client Subnet option gives the client's address. Only a /32 or /128 source
+    /// prefix with scope 0 is used; anything else, and the option from any other peer, is
+    /// ignored. Empty = ignored: any client could send it and claim another address. The
+    /// recovered address is used for identification, the query log and statistics, and the
+    /// per-client rate limit; access control (`allowed_networks`) still applies to the
+    /// forwarder. The forwarder must set the option itself (`rewrite edns0 subnet set 32 128`
+    /// in `CoreDNS`), not pass a client's through. The cluster shares it and it is not written
+    /// while it is empty: set it only once every node runs this version (an older node refuses
+    /// the key).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trust_edns_ecs_from: Vec<Cidr>,
     /// Addresses that are infrastructure, not devices: Kubernetes node and pod networks, a

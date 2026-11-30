@@ -2225,7 +2225,7 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
-// REQ: FLT-006 (ADR-212) — a /0 entry lets any peer claim any client address.
+// REQ: FLT-006 (ADR-212): a /0 entry lets any peer claim any client address.
 fn ecs_trust(cfg: &Config, r: &mut Report<'_>) {
     for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {
         if n.prefix == 0 {

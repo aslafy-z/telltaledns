@@ -526,7 +526,7 @@ pub struct ClientTable {
     single: Vec<[u16; 1]>,
     single_names: Vec<[Box<str>; 1]>,
     trust_mac: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-212) — forwarders whose EDNS Client Subnet host is the client.
+    /// REQ: FLT-006 (ADR-212): forwarders whose EDNS Client Subnet host is the client.
     trust_ecs: Vec<Cidr>,
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
@@ -758,13 +758,13 @@ impl ClientTable {
         self.group_index.get(name).copied()
     }
 
-    /// REQ: FLT-006 (ADR-212) — whether `peer` may name its client by EDNS Client Subnet.
+    /// REQ: FLT-006 (ADR-212): whether `peer` may name its client by EDNS Client Subnet.
     #[inline]
     pub fn trusts_ecs_from(&self, peer: IpAddr) -> bool {
         !self.trust_ecs.is_empty() && self.trust_ecs.iter().any(|n| n.contains(peer))
     }
 
-    /// REQ: FLT-006 (ADR-212) — the client's address: the host `ecs_host` reads from the
+    /// REQ: FLT-006 (ADR-212): the client's address: the host `ecs_host` reads from the
     /// query's EDNS Client Subnet option when `peer` is a trusted forwarder and the host is
     /// usable (not unspecified, loopback or multicast), else `peer`. `ecs_host` runs only for a
     /// trusted peer.
@@ -1540,7 +1540,7 @@ match = [\"192.168.1.30\"]
         );
     }
 
-    // REQ: FLT-006 (ADR-212) — clients behind trusted forwarders. 192.168.1.10 is trusted for
+    // REQ: FLT-006 (ADR-212): clients behind trusted forwarders. 192.168.1.10 is trusted for
     // both EDNS options, fd00::10 for the client subnet only, 192.168.1.20 for neither.
     fn ecs_devices() -> ClientTable {
         from_toml(

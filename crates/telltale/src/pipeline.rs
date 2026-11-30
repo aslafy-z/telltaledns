@@ -1058,7 +1058,7 @@ impl Pipeline {
         // the DoT SNI or the DoH path. First, so every answer below (refusals, local records)
         // is logged with the device and its group (owner report 2026-10-07: local names were
         // logged under the first configured group).
-        // REQ: FLT-006 (ADR-212) — a trusted forwarder's EDNS Client Subnet host is the client
+        // REQ: FLT-006 (ADR-212): a trusted forwarder's EDNS Client Subnet host is the client
         // from here on; access control and EDNS MAC trust stay on the socket peer.
         let sock = meta.peer.ip();
         let client = st.policy.clients.effective_peer(sock, || {
@@ -1245,8 +1245,8 @@ impl Pipeline {
             .ok()
     }
 
-    /// REQ: FLT-006 — identifies `who` against `clients`, its EDNS MAC trusted by the socket
-    /// peer (ADR-212).
+    /// REQ: FLT-006 (ADR-212): identifies `who` against `clients`, its EDNS MAC trusted by the
+    /// socket peer.
     fn ident(&self, clients: &ClientTable, who: Who) -> Identity {
         clients.identify_via(
             who.peer,
@@ -2780,7 +2780,7 @@ fn ready(len: Option<usize>) -> Response {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Outcome {
     pub(crate) status: Status,
-    /// REQ: OBS-001 (ADR-212) — the client's address for the query event: the socket peer, or
+    /// REQ: OBS-001 (ADR-212): the client's address for the query event: the socket peer, or
     /// the client a trusted forwarder names.
     pub(crate) client: IpAddr,
     pub(crate) qtype: u16,
