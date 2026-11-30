@@ -84,6 +84,10 @@ pub(crate) struct ClientInfo {
     pub(crate) identified_by: &'static str,
     /// Highest priority first; the first one's settings apply.
     pub(crate) groups: Vec<String>,
+    /// REQ: FLT-018 (ADR-216): the `[[group]] nodes` entry that names this node, when the group
+    /// is this node's own because nothing else places the device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) node_entry: Option<String>,
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workload: Option<WorkloadInfo>,
@@ -211,13 +215,28 @@ pub(crate) fn explain(
                         group_from: h.workload.origin.label(),
                     },
                     h.workload.origin,
+                    // Whether the workload's own group places it (a configured group).
+                    h.workload
+                        .group
+                        .as_deref()
+                        .is_some_and(|g| clients.group_id(g).is_some()),
                 )
             })
         });
+    // REQ: FLT-018 (ADR-216): the group is the node's own when the device has no groups of its
+    // own, its workload has none, and no network holds its address.
+    let own_groups = clients.client(ident).is_some_and(|c| !c.inherit);
+    let workload_group = workload.as_ref().is_some_and(|(_, _, placed)| *placed);
+    let node_entry = match clients.net_from(req.client) {
+        Some((_, telltale_policy::NetFrom::Node(entry))) if !own_groups && !workload_group => {
+            Some(entry)
+        }
+        _ => None,
+    };
     let device = clients
         .client(ident)
         .map(|c| c.name.to_string())
-        .or_else(|| workload.as_ref().map(|(w, _)| w.name.clone()));
+        .or_else(|| workload.as_ref().map(|(w, ..)| w.name.clone()));
     let mut e = Explanation {
         name: q.qname.display().to_string(),
         qtype: req.qtype,
@@ -243,7 +262,8 @@ pub(crate) fn explain(
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
-            workload: workload.as_ref().map(|(w, _)| w.clone()),
+            node_entry: node_entry.map(str::to_owned),
+            workload: workload.as_ref().map(|(w, ..)| w.clone()),
         },
         outcome: Outcome::Resolved,
         summary: String::new(),
@@ -253,16 +273,24 @@ pub(crate) fn explain(
         route: None,
         notes: Vec::new(),
     };
-    if let Some((w, origin)) = &workload {
+    if let Some((w, origin, _)) = &workload {
         let group = clients.primary_group(ident).name.to_string();
-        let from = if *origin == telltale_policy::GroupOrigin::None {
-            "its network's group, as for any device".to_owned()
-        } else {
+        let from = if *origin != telltale_policy::GroupOrigin::None {
             origin.words().to_owned()
+        } else if node_entry.is_some() {
+            "this node's group, as for any device that nothing else places".to_owned()
+        } else {
+            "its network's group, as for any device".to_owned()
         };
         e.notes.push(format!(
             "recognized as Kubernetes workload {} (pod {}), group {group} {from}",
             w.name, w.pod
+        ));
+    }
+    if let Some(entry) = node_entry {
+        e.notes.push(format!(
+            "group {} is this node's: nothing else places the device, and `{entry}` in the group's nodes names this node",
+            clients.primary_group(ident).name
         ));
     }
 
@@ -760,9 +788,13 @@ fn render(
         (Some(d), None) => format!("{d} (identified by {})", e.client.identified_by),
         (None, _) => "unknown device".to_owned(),
     };
+    // REQ: FLT-018 (ADR-216): the group of the node that ran this, and the entry that names it.
+    let by_node = e.client.node_entry.as_ref().map_or_else(String::new, |n| {
+        format!(" (this node's group, by `{n}` in its nodes)")
+    });
     writeln!(
         out,
-        "client   {who}; groups: {}",
+        "client   {who}; groups: {}{by_node}",
         e.client.groups.join(", ")
     )?;
     let outcome = match e.outcome {

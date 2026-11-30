@@ -11354,7 +11354,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The groups that actually apply, highest priority first: `groups` when set, else the\ngroup of the network its addresses are in (ADR-050), else the default group. Empty\nwhen it depends on the address it's seen at (a device known only by MAC)."
+            "description": "The groups that actually apply, highest priority first: `groups` when set, else the\ngroup of the network its addresses are in (ADR-050), else the group of the node that\nanswers its queries (FLT-018), else the default group. Empty when it depends on the\naddress it's seen at (a device known only by MAC)."
           },
           "groups": {
             "type": "array",
@@ -11365,7 +11365,7 @@
           },
           "groupsFrom": {
             "type": "string",
-            "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+            "description": "Where `effectiveGroups` comes from: `device`, `network`, `node`, or `default`. `node`\n(FLT-018) is the group of the node that answered this request, by the group's `nodes`:\nanother node of the cluster may place the device in its own group.",
             "example": "network"
           },
           "identity": {
@@ -13740,6 +13740,14 @@
             ],
             "description": "REQ: FLT-006 (ADR-183) — where the MAC comes from: `given` (the request's), `neighbor`\n(this host's kernel table), `router` (this node's router) or `peer` (another full cluster\nmember's router). Withheld with `mac`."
           },
+          "nodeEntry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: FLT-018 (ADR-216): set when the group is the answering node's own: no device entry,\nworkload rule or network places the client, and this entry of the group's `nodes` names\nthe node that ran the explanation (a node's name or node ID, `site:<name>` or\n`kube:<name>`). Another node of the cluster may place the same address in its own group.",
+            "example": "kube:valinor"
+          },
           "workload": {
             "oneOf": [
               {
@@ -14184,6 +14192,7 @@
           "blockMode",
           "blockTtlSeconds",
           "networks",
+          "nodes",
           "color",
           "queries24h",
           "blocked24h",
@@ -14270,6 +14279,13 @@
               "type": "string"
             },
             "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: FLT-018 (ADR-216): the cluster nodes whose otherwise unplaced devices belong to this\ngroup: a node's name or node ID, `site:<name>`, or `kube:<name>` (the Kubernetes node its\npod runs on). A device that no device entry, workload rule or network places takes the\ngroup of the node that answered it, before the default group."
           },
           "pausedUntilUnixSeconds": {
             "type": [
@@ -15393,7 +15409,7 @@
                   "items": {
                     "type": "string"
                   },
-                  "description": "The groups that actually apply, highest priority first: `groups` when set, else the\ngroup of the network its addresses are in (ADR-050), else the default group. Empty\nwhen it depends on the address it's seen at (a device known only by MAC)."
+                  "description": "The groups that actually apply, highest priority first: `groups` when set, else the\ngroup of the network its addresses are in (ADR-050), else the group of the node that\nanswers its queries (FLT-018), else the default group. Empty when it depends on the\naddress it's seen at (a device known only by MAC)."
                 },
                 "groups": {
                   "type": "array",
@@ -15404,7 +15420,7 @@
                 },
                 "groupsFrom": {
                   "type": "string",
-                  "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+                  "description": "Where `effectiveGroups` comes from: `device`, `network`, `node`, or `default`. `node`\n(FLT-018) is the group of the node that answered this request, by the group's `nodes`:\nanother node of the cluster may place the device in its own group.",
                   "example": "network"
                 },
                 "identity": {
@@ -15788,6 +15804,7 @@
                 "blockMode",
                 "blockTtlSeconds",
                 "networks",
+                "nodes",
                 "color",
                 "queries24h",
                 "blocked24h",
@@ -15874,6 +15891,13 @@
                     "type": "string"
                   },
                   "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
+                },
+                "nodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: FLT-018 (ADR-216): the cluster nodes whose otherwise unplaced devices belong to this\ngroup: a node's name or node ID, `site:<name>`, or `kube:<name>` (the Kubernetes node its\npod runs on). A device that no device entry, workload rule or network places takes the\ngroup of the node that answered it, before the default group."
                 },
                 "pausedUntilUnixSeconds": {
                   "type": [
@@ -17040,7 +17064,7 @@
                   "items": {
                     "type": "string"
                   },
-                  "description": "For clients: the groups whose settings apply to it, highest priority first (its\ndevice's groups, else its network's group, else the default; ADR-050)."
+                  "description": "For clients: the groups whose settings apply to it, highest priority first (its\ndevice's groups, else its network's group, else the group of the node that answers,\nelse the default; ADR-050, FLT-018)."
                 },
                 "key": {
                   "type": "string",
@@ -21594,7 +21618,7 @@
             "items": {
               "type": "string"
             },
-            "description": "For clients: the groups whose settings apply to it, highest priority first (its\ndevice's groups, else its network's group, else the default; ADR-050)."
+            "description": "For clients: the groups whose settings apply to it, highest priority first (its\ndevice's groups, else its network's group, else the group of the node that answers,\nelse the default; ADR-050, FLT-018)."
           },
           "key": {
             "type": "string",
@@ -22222,7 +22246,7 @@
               "string",
               "null"
             ],
-            "description": "Its group; absent: its network's group or `default`, like any device."
+            "description": "Its group; absent: its network's group, the group of the node that answers it, or\n`default`, like any device."
           },
           "groupFrom": {
             "type": "string",

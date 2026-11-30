@@ -713,6 +713,98 @@ groups = [\"media\"]
     assert!(!Workloads::none().is_active());
 }
 
+// REQ: FLT-018, FLT-017 (ADR-216): a pod that no label or rule places takes its network's group,
+// else the group of the node that answered it, and explain says which; a workload's own group
+// still wins. Drill targets and reports read the same table.
+#[test]
+fn flt_018_a_workload_no_rule_places_takes_the_node_group() {
+    // The pod network group holds 10.42.0.40 and .41 only.
+    let cfg = kcfg(&format!(
+        "{}
+[[group]]
+name = \"aman\"
+nodes = [\"kube:valinor\"]
+",
+        GROUPS.replace("10.42.0.40/29", "10.42.0.40/31")
+    ));
+    let pipeline = crate::pipeline::tests_support::pipeline_on(
+        &cfg,
+        &telltale_policy::NodeIdentity {
+            name: "telltale-resolver-x2k1q".into(),
+            kube_node: "valinor".into(),
+            ..telltale_policy::NodeIdentity::default()
+        },
+    );
+    let mut model = Model::default();
+    model.pod_list(None, &fixture(), now_s());
+    model.namespace_list(&[ns("media", &[("telltaledns.io/group", "media")])]);
+    let groups: Vec<String> = cfg.group.iter().map(|g| g.name.to_string()).collect();
+    let exists = |g: &str| groups.iter().any(|x| x == g) || g == "default";
+    let mut kube = cfg.kubernetes.clone();
+    kube.default_group = telltale_config::SafeString::default();
+    let table = model
+        .build(&kube, &exists, &mut HashSet::new(), now_s())
+        .table;
+    install(&pipeline, table);
+    let explain = |client: &str| {
+        pipeline
+            .explain(
+                &crate::explain::Request {
+                    name: "example.org",
+                    qtype: telltale_proto::rtype::A,
+                    client: client.parse().unwrap(),
+                    mac: None,
+                    client_id: None,
+                },
+                |_| None,
+            )
+            .unwrap()
+    };
+    // No label, no rule, no network: the node's group.
+    let e = explain("10.42.0.43");
+    assert_eq!(e.client.identified_by, "kubernetes");
+    assert_eq!(e.client.groups, ["aman"]);
+    assert_eq!(e.client.node_entry.as_deref(), Some("kube:valinor"));
+    assert!(
+        e.notes
+            .iter()
+            .any(|n| n.starts_with("recognized as Kubernetes workload ")
+                && n.ends_with(
+                    "group aman this node's group, as for any device that nothing else places"
+                )),
+        "{:?}",
+        e.notes
+    );
+    // A drill names a pod by its workload's key: the same group as the query path gives it,
+    // the node's here, the network's for a pod inside one, the workload's own first.
+    let by_key = |pod_ip: &str| {
+        let key = pipeline
+            .workloads
+            .snapshot()
+            .get(pod_ip.parse().unwrap())
+            .unwrap()
+            .workload
+            .key;
+        crate::pipeline::group_of(&pipeline, std::net::Ipv6Addr::from(key).into())
+    };
+    assert_eq!(by_key("10.42.0.43").as_deref(), Some("aman"));
+    assert_eq!(by_key("10.42.0.41").as_deref(), Some("podnet"));
+    assert_eq!(by_key("10.42.0.15").as_deref(), Some("media"));
+    assert_eq!(
+        crate::pipeline::group_of(&pipeline, "10.42.0.43".parse().unwrap()).as_deref(),
+        Some("aman")
+    );
+    // Its network's group first.
+    let e = explain("10.42.0.41");
+    assert_eq!(e.client.identified_by, "kubernetes");
+    assert_eq!(e.client.groups, ["podnet"]);
+    assert_eq!(e.client.node_entry, None);
+    // The workload's own group before both.
+    let e = explain("10.42.0.15");
+    assert_eq!(e.client.groups, ["media"]);
+    assert_eq!(e.client.node_entry, None);
+}
+
 fn replica(name: &str, rs: &str, hash: &str, ip: &str) -> PodObject {
     serde_json::from_str(&pod_json(name, "media", rs, hash, ip, "1")).unwrap()
 }

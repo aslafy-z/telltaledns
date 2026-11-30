@@ -810,13 +810,17 @@ impl Decider {
         );
         // A device identified by MAC or client ID when it asked can't be identified again by
         // its address alone: it keeps the group the query was logged with.
-        if ident.source == IdSource::Default
-            && ident.net.is_none()
+        // REQ: FLT-018 (ADR-216): so does a row another node answered with its own group, which
+        // this node's group must not replace. A row logged with `default`, or an unknown
+        // device's row logged with this node's own group (`row.group` is `None` for it), is
+        // decided for the node that runs this.
+        if unplaced(clients, ident, row.ip)
             && let Some(g) = row.group.filter(|g| *g != "default")
-            && let Some(i) = clients.groups().iter().position(|x| &*x.name == g)
+            && let Some(logged) = clients.group_id(g)
+            && ident.net != Some(logged)
         {
             ident = Identity {
-                net: u16::try_from(i).ok(),
+                net: Some(logged),
                 ..ident
             };
             notes.insert("identity_from_event".to_owned());
@@ -995,7 +999,8 @@ struct RowIn<'a> {
     ip: IpAddr,
     name: &'a str,
     qtype: u16,
-    /// The group it was logged with.
+    /// The group it was logged with; `None` for an unknown device logged with the group of the
+    /// node that runs the simulation (FLT-018), which each table works out again.
     group: Option<&'a str>,
 }
 
@@ -1349,9 +1354,9 @@ fn scan(
     Ok(())
 }
 
-/// A remembered pair of decisions: name, type, address, logged group, and both schedule
-/// states.
-type MemoKey = (String, u16, IpAddr, u16, usize, usize);
+/// A remembered pair of decisions: name, type, address, logged group, whether the row was a
+/// configured device's or a workload's, and both schedule states.
+type MemoKey = (String, u16, IpAddr, u16, bool, usize, usize);
 
 /// Both configurations' decisions over the replayed rows.
 struct Replay<'a> {
@@ -1371,7 +1376,18 @@ impl Replay<'_> {
             return;
         }
         let ip = Ipv6Addr::from(r.client_ip).to_canonical();
-        let group = self.groups.get(usize::from(r.group)).map(String::as_str);
+        // REQ: FLT-018 (ADR-216): a row of an unknown device logged with this node's own group
+        // is decided by each configuration's table, like a row logged with `default`, so a
+        // change to a group's `nodes` shows on it. A row of a configured device (recognized by
+        // its MAC or client ID when it asked) or of a Kubernetes workload keeps the group it
+        // was logged with.
+        let node_group = self.base.policy.clients.node_group_name();
+        let known = r.client_ref != 0 || telltale_telemetry::workload::is_key(&r.client_ip);
+        let group = self
+            .groups
+            .get(usize::from(r.group))
+            .map(String::as_str)
+            .filter(|g| known || Some(*g) != node_group);
         let row = RowIn {
             ts_s: i64::try_from(r.ts_us / 1_000_000).unwrap_or(i64::MAX),
             ip,
@@ -1384,6 +1400,7 @@ impl Replay<'_> {
             r.qtype,
             ip,
             r.group,
+            known,
             self.base.state(row.ts_s),
             self.cand.state(row.ts_s),
         );
@@ -1426,13 +1443,20 @@ fn cand_group(d: &Decider, ip: IpAddr, logged: Option<&str>) -> String {
         empty_neighbors(),
         telltale_policy::Workloads::none(),
     );
-    if ident.source == IdSource::Default
-        && ident.net.is_none()
-        && let Some(g) = logged
+    if unplaced(clients, ident, ip)
+        && let Some(g) = logged.filter(|g| *g != "default")
     {
         return g.to_owned();
     }
     clients.primary_group(ident).name.to_string()
+}
+
+/// REQ: FLT-018 (ADR-216): whether nothing a logged row carries places `ident` (found from the
+/// address `ip` alone): no `[[client]]` entry, no workload group and no network group. The
+/// table then gives it the group of the node that runs the simulation, or `default`; a row
+/// logged with a group of its own keeps that group.
+fn unplaced(clients: &ClientTable, ident: Identity, ip: IpAddr) -> bool {
+    ident.source == IdSource::Default && clients.network_group(ip).is_none()
 }
 
 /// The kind of difference between the current decision `b` and the candidate's `c`, with what
@@ -1526,13 +1550,22 @@ fn devices_only_inner(inputs: &Inputs, started: Instant) -> Result<Tally, Proble
         tally.no_log = true;
         return Ok(tally);
     }
-    let base = ClientTable::from_config(&inputs.current);
-    let cand = ClientTable::from_config(&inputs.candidate);
+    // REQ: FLT-018 (ADR-216): both tables are this node's, as its policy builds them.
+    let node = crate::replication::node_identity(&inputs.current);
+    let base = ClientTable::for_node(&inputs.current, &node);
+    let cand = ClientTable::for_node(&inputs.candidate, &node);
     let settings = |cfg: &Config, name: &str| {
         cfg.group.iter().find(|g| g.name.as_str() == name).map(|g| {
             let mut v = serde_json::to_value(g).unwrap_or_default();
             if let Some(o) = v.as_object_mut() {
-                for k in ["name", "networks", "priority", "description", "color"] {
+                for k in [
+                    "name",
+                    "networks",
+                    "nodes",
+                    "priority",
+                    "description",
+                    "color",
+                ] {
                     o.remove(k);
                 }
             }

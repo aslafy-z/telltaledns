@@ -1741,6 +1741,7 @@ impl Backend for ApiBackend {
                 device: e.client.device,
                 identified_by: e.client.identified_by.to_owned(),
                 groups: e.client.groups,
+                node_entry: e.client.node_entry,
                 workload: e
                     .client
                     .workload
@@ -1928,6 +1929,7 @@ impl Backend for ApiBackend {
             .enumerate()
             .map(|(i, g)| GroupInfo {
                 networks: g.networks.iter().map(ToString::to_string).collect(),
+                nodes: g.nodes.iter().map(ToString::to_string).collect(),
                 color: g
                     .color
                     .as_deref()
@@ -3727,8 +3729,9 @@ fn device_lookup_addresses(src: &Sources, c: &telltale_config::ClientConfig) -> 
 }
 
 /// The groups that apply to a configured device and where they come from (ADR-050): its
-/// own, else the network group of the first address or subnet it's matched by, else the
-/// default. A device known only by MAC or client ID gets its group from wherever it's seen.
+/// own, else the network group of the first address or subnet it's matched by, else this
+/// node's own group (REQ: FLT-018), else the default. A device known only by MAC or client ID
+/// gets its group from wherever it's seen.
 fn effective_groups(
     clients: &telltale_policy::ClientTable,
     c: &telltale_config::ClientConfig,
@@ -3754,6 +3757,10 @@ fn effective_groups(
         }
     }
     if addressed || clients.groups().iter().all(|g| g.networks.is_empty()) {
+        // REQ: FLT-018 (ADR-216): no network places it: the group of the node that answers.
+        if let Some((g, _)) = clients.node_group() {
+            return (names(g), "node");
+        }
         let default = clients
             .groups()
             .iter()
@@ -5965,13 +5972,12 @@ impl ApiBackend {
         };
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
-        // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
+        // REQ: FLT-017, FLT-018 — a workload's key: its name, and its group (else its pods'
+        // network group, else this node's own group, else the default's).
         if telltale_telemetry::workload::is_key(&mapped(ip)) {
             let t = self.src.pipeline.workloads.load();
             let name = t.key_name(&mapped(ip)).map(str::to_owned);
-            let group = t
-                .by_key(&mapped(ip))
-                .and_then(|w| w.group.as_deref().map(str::to_owned))
+            let group = crate::pipeline::workload_group(&self.src.pipeline, &mapped(ip))
                 .unwrap_or_else(|| "default".to_owned());
             return (name, vec![group]);
         }
@@ -7292,6 +7298,140 @@ mod top_client_name_tests {
         );
         assert_eq!(name(TopKind::Clients, "192.168.1.40"), None);
         assert_eq!(name(TopKind::Domains, "example.com"), None);
+    }
+}
+
+#[cfg(test)]
+mod node_group_tests {
+    use super::*;
+
+    const SITES: &str = r#"
+[[group]]
+name = "kids"
+
+[[group]]
+name = "lan"
+networks = ["192.168.2.0/24"]
+
+[[group]]
+name = "aman"
+nodes = ["kube:valinor", "site:west"]
+
+[[client]]
+name = "tablet"
+match = ["10.0.0.5"]
+groups = ["kids"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.6"]
+
+[[client]]
+name = "printer"
+match = ["192.168.2.9"]
+
+[[client]]
+name = "phone"
+match = ["00:11:22:33:44:55"]
+"#;
+
+    /// The backend of the node `kube_node` runs, serving `toml`.
+    fn api(toml: &str, kube_node: &str) -> ApiBackend {
+        let cfg = telltale_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let src = Arc::new(crate::http::tests::sources());
+        src.pipeline.reload(
+            Arc::new(telltale_upstream::Router::default()),
+            crate::pipeline::Policy::for_node(
+                &cfg,
+                telltale_policy::LocalData::default(),
+                &telltale_policy::NodeIdentity {
+                    name: "resolver-x2k1q".into(),
+                    kube_node: kube_node.into(),
+                    ..telltale_policy::NodeIdentity::default()
+                },
+            ),
+        );
+        src.config.store(Arc::new(cfg));
+        ApiBackend { src }
+    }
+
+    fn device(api: &ApiBackend, name: &str) -> (Vec<String>, String) {
+        let c = api.clients().into_iter().find(|c| c.name == name).unwrap();
+        (c.effective_groups, c.groups_from)
+    }
+
+    /// REQ: FLT-018 (ADR-216): `GET /groups` returns each group's `nodes`. A device's effective
+    /// groups are its own, else its network's, else the group of the node that answers
+    /// (`groupsFrom` is `node`), else the default; the node's group also labels a top-clients
+    /// row of an address nothing else places. On a node no group names, everything reads as
+    /// without the rule.
+    #[test]
+    fn flt_018_groups_and_devices_show_the_node_rule() {
+        let on = api(SITES, "valinor");
+        let nodes_of = |api: &ApiBackend, group: &str| {
+            api.groups()
+                .into_iter()
+                .find(|g| g.name == group)
+                .unwrap()
+                .nodes
+        };
+        assert_eq!(nodes_of(&on, "aman"), ["kube:valinor", "site:west"]);
+        assert_eq!(nodes_of(&on, "lan"), Vec::<String>::new());
+        let json = serde_json::to_value(on.groups()).unwrap();
+        assert_eq!(
+            json[1]["nodes"],
+            serde_json::json!([]),
+            "always present: {json}"
+        );
+
+        let is = |groups: &[&str], from: &str| {
+            (
+                groups.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                from.to_owned(),
+            )
+        };
+        assert_eq!(device(&on, "tablet"), is(&["kids"], "device"));
+        assert_eq!(device(&on, "printer"), is(&["lan"], "network"));
+        assert_eq!(device(&on, "tv"), is(&["aman"], "node"));
+        assert_eq!(
+            device(&on, "phone"),
+            is(&[], "network"),
+            "named only by its MAC: where it is seen decides"
+        );
+        assert_eq!(
+            on.client_labels(TopKind::Clients, "10.9.9.9").1,
+            ["aman"],
+            "an address nothing places"
+        );
+        assert_eq!(
+            on.client_labels(TopKind::Clients, "192.168.2.50").1,
+            ["lan"]
+        );
+
+        let off = api(SITES, "mordor");
+        assert_eq!(nodes_of(&off, "aman"), ["kube:valinor", "site:west"]);
+        assert_eq!(device(&off, "tv"), is(&["default"], "default"));
+        assert_eq!(device(&off, "printer"), is(&["lan"], "network"));
+        assert_eq!(
+            off.client_labels(TopKind::Clients, "10.9.9.9").1,
+            ["default"]
+        );
+
+        // Without group networks, a device named only by its MAC is in the node's group too.
+        let no_networks = SITES.replace("networks = [\"192.168.2.0/24\"]\n", "");
+        assert_eq!(
+            device(&api(&no_networks, "valinor"), "phone"),
+            is(&["aman"], "node")
+        );
+        assert_eq!(
+            device(&api(&no_networks, "mordor"), "phone"),
+            is(&["default"], "default")
+        );
     }
 }
 

@@ -134,8 +134,22 @@ pub(crate) struct Zone {
 }
 
 impl Policy {
+    /// The policy of no node in particular (tests): `[[group]] nodes` places nothing.
+    #[cfg(test)]
     pub(crate) fn from_config(cfg: &telltale_config::Config, local: LocalData) -> Self {
-        let clients = ClientTable::from_config(cfg);
+        Self::for_node(cfg, local, &telltale_policy::NodeIdentity::default())
+    }
+
+    /// REQ: FLT-018 (ADR-216): the policy of the node `node`: its client table places a device
+    /// that nothing else places in the node's own group. Everything that serves or answers the
+    /// API on a node is built with that node's identity (`replication::node_identity`), so the
+    /// query path, explain and the API agree.
+    pub(crate) fn for_node(
+        cfg: &telltale_config::Config,
+        local: LocalData,
+        node: &telltale_policy::NodeIdentity,
+    ) -> Self {
+        let clients = ClientTable::for_node(cfg, node);
         let quick = Arc::new(telltale_policy::QuickRules::from_config(cfg, &clients));
         Self {
             allowed: cfg.access.allowed_networks.clone(),
@@ -288,9 +302,10 @@ pub(crate) struct FilterState {
     pub(crate) clients: Arc<ClientTable>,
     /// Union of each configured client's groups' lists, by client index (FLT-005).
     pub(crate) client_masks: Vec<ListMask>,
-    /// Lists for unknown clients (the `default` group).
+    /// Lists of the `default` group: for an identity that no group places (`net` is `None`).
     pub(crate) default_mask: ListMask,
-    /// Lists per group, for devices that take their network's group (ADR-050).
+    /// Lists per group, for devices that take their network's group (ADR-050) or the group of
+    /// the node that answers them (FLT-018): whatever `Identity::net` names.
     pub(crate) group_masks: Vec<ListMask>,
     /// EDE text per list ID, built once so blocking doesn't allocate.
     pub(crate) reasons: Vec<String>,
@@ -537,17 +552,33 @@ pub(crate) fn name_and_groups(
 }
 
 /// REQ: CLU-014 — a device's group for a drill report (a workload's from its labels).
+/// REQ: FLT-018 (ADR-216): a workload without a group is in this node's own group.
 pub(crate) fn group_of(p: &Pipeline, ip: std::net::IpAddr) -> Option<String> {
     if let std::net::IpAddr::V6(v6) = ip
         && telltale_telemetry::workload::is_key(&v6.octets())
     {
-        return p
-            .workloads
-            .snapshot()
-            .by_key(&v6.octets())
-            .and_then(|w| w.group.as_deref().map(str::to_owned));
+        return workload_group(p, &v6.octets());
     }
     name_and_groups(p, ip).1.first().map(ToString::to_string)
+}
+
+/// REQ: FLT-017, FLT-018: the group of the workload with this key, as the query path places
+/// its pods: its own (labels, rules), else the group of the network that holds a pod's
+/// address, else this node's own group. `None`: the `default` group, or no such workload.
+pub(crate) fn workload_group(p: &Pipeline, key: &[u8; 16]) -> Option<String> {
+    let table = p.workloads.snapshot();
+    let w = table.by_key(key)?;
+    if let Some(group) = w.group.as_deref() {
+        return Some(group.to_owned());
+    }
+    let state = p.current();
+    let clients = &state.policy.clients;
+    w.pods
+        .iter()
+        .flat_map(|pod| pod.ips.iter())
+        .find_map(|ip| clients.network_group(*ip))
+        .and_then(|g| Some(clients.groups().get(usize::from(g))?.name.to_string()))
+        .or_else(|| clients.node_group_name().map(str::to_owned))
 }
 
 pub(crate) fn workload_table(
@@ -3153,12 +3184,20 @@ pub(crate) mod tests_support {
 
     /// A pipeline over `cfg` (no filter snapshot).
     pub(crate) fn pipeline_from(cfg: &telltale_config::Config) -> Arc<Pipeline> {
+        pipeline_on(cfg, &telltale_policy::NodeIdentity::default())
+    }
+
+    /// The same, as the node `node` builds it (REQ: FLT-018).
+    pub(crate) fn pipeline_on(
+        cfg: &telltale_config::Config,
+        node: &telltale_policy::NodeIdentity,
+    ) -> Arc<Pipeline> {
         let (local, _) = telltale_policy::LocalData::from_config(cfg);
         Pipeline::new(
             Settings::default(),
             Arc::new(Cache::new(CachePolicy::default())),
             Arc::new(telltale_upstream::Router::from_config(cfg).unwrap_or_default()),
-            Policy::from_config(cfg, local),
+            Policy::for_node(cfg, local, node),
         )
     }
 
@@ -3715,6 +3754,160 @@ groups = ["kids"]
             [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
         )]);
         assert_eq!(ask("10.0.0.77:1000"), rcode::NXDOMAIN);
+    }
+
+    /// Two groups by node (`aman` on the Kubernetes node valinor, `beleriand` on mordor), each
+    /// with its own list, beside a network group, a device with groups and one without.
+    const BY_NODE: &str = r#"
+[[list]]
+name = "ads"
+rules = ["||ads.example.com^"]
+
+[[list]]
+name = "social"
+rules = ["||social.example.com^"]
+
+[[group]]
+name = "default"
+lists = []
+
+[[group]]
+name = "aman"
+lists = ["ads"]
+block_mode = "nxdomain"
+nodes = ["kube:valinor"]
+
+[[group]]
+name = "beleriand"
+lists = ["social"]
+block_mode = "nxdomain"
+nodes = ["kube:mordor"]
+
+[[group]]
+name = "lan"
+lists = []
+networks = ["192.168.2.0/24"]
+
+[[client]]
+name = "tablet"
+match = ["10.0.0.5"]
+groups = ["beleriand"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.6"]
+"#;
+
+    /// What a query for `name` from `peer` is logged with: whether it was blocked, and its
+    /// group's name.
+    fn logged_as(p: &Arc<Pipeline>, name: &str, peer: &str) -> (bool, String) {
+        let meta = RequestMeta {
+            peer: format!("{peer}:1000").parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let mut out = [0u8; 1024];
+        let mut oc = Outcome {
+            status: Status::Dropped,
+            qtype: 0,
+            client_ref: 0,
+            group: u16::MAX,
+            rule: None,
+            upstream: 0,
+            t_dnssec_us: 0,
+        };
+        let _ = p.handle_sync(
+            &query(name, rtype::A, true),
+            &meta,
+            &mut out,
+            Instant::now(),
+            &mut oc,
+        );
+        let group = p.current().policy.clients.groups()[usize::from(oc.group)]
+            .name
+            .to_string();
+        (oc.status == Status::Blocked, group)
+    }
+
+    /// REQ: FLT-018 (ADR-216): a query from an address that nothing else places is answered with
+    /// the lists of the group of the node that received it and logged under that group. Two
+    /// nodes of one cluster, built from the same configuration, place the same address in their
+    /// own groups; a device's own groups and its network still win; a node no group names, and a
+    /// reload for another node, follow.
+    #[test]
+    fn flt_018_an_unplaced_query_gets_the_group_of_the_node_that_received_it() {
+        let cfg: telltale_config::Config = telltale_config::Loader::new()
+            .toml_str("t.toml", BY_NODE)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let policy_on = |kube_node: &str| Policy {
+            allowed: Policy::open().allowed,
+            ..Policy::for_node(
+                &cfg,
+                LocalData::default(),
+                &telltale_policy::NodeIdentity {
+                    name: format!("resolver-on-{kube_node}"),
+                    kube_node: kube_node.into(),
+                    ..telltale_policy::NodeIdentity::default()
+                },
+            )
+        };
+        let node = |policy: Policy| {
+            let p = Pipeline::new(
+                Settings::default(),
+                Arc::new(Cache::new(CachePolicy::default())),
+                Arc::new(Router::default()),
+                policy,
+            );
+            install_lists(
+                &p,
+                &[
+                    ("ads", "||ads.example.com^\n"),
+                    ("social", "||social.example.com^\n"),
+                ],
+            );
+            p
+        };
+        let (ads, social) = ("ads.example.com", "social.example.com");
+        let blocked = |group: &str| (true, group.to_owned());
+        let passed = |group: &str| (false, group.to_owned());
+
+        let valinor = node(policy_on("valinor"));
+        let mordor = node(policy_on("mordor"));
+        // The same address, the same configuration, two nodes: each its own group and lists.
+        assert_eq!(logged_as(&valinor, ads, "10.9.9.9"), blocked("aman"));
+        assert_eq!(logged_as(&valinor, social, "10.9.9.9"), passed("aman"));
+        assert_eq!(logged_as(&mordor, ads, "10.9.9.9"), passed("beleriand"));
+        assert_eq!(logged_as(&mordor, social, "10.9.9.9"), blocked("beleriand"));
+        // What places a device today still does, on either node.
+        for p in [&valinor, &mordor] {
+            assert_eq!(logged_as(p, social, "10.0.0.5"), blocked("beleriand"));
+            assert_eq!(logged_as(p, ads, "10.0.0.5"), passed("beleriand"));
+            assert_eq!(logged_as(p, ads, "192.168.2.50"), passed("lan"));
+        }
+        // A named device without groups of its own takes the node's.
+        assert_eq!(logged_as(&valinor, ads, "10.0.0.6"), blocked("aman"));
+        assert_eq!(logged_as(&mordor, ads, "10.0.0.6"), passed("beleriand"));
+        // A node no group names, and a table for no node: `default`, as without the rule.
+        let no_node = Policy {
+            allowed: Policy::open().allowed,
+            ..Policy::from_config(&cfg, LocalData::default())
+        };
+        for p in [node(policy_on("shire")), node(no_node)] {
+            assert_eq!(logged_as(&p, ads, "10.9.9.9"), passed("default"));
+            assert_eq!(logged_as(&p, social, "10.9.9.9"), passed("default"));
+            assert_eq!(logged_as(&p, social, "10.0.0.5"), blocked("beleriand"));
+        }
+        // A reload builds the table and the list masks again for the node it is given.
+        valinor.reload(Arc::new(Router::default()), policy_on("mordor"));
+        assert_eq!(logged_as(&valinor, ads, "10.9.9.9"), passed("beleriand"));
+        assert_eq!(
+            logged_as(&valinor, social, "10.9.9.9"),
+            blocked("beleriand")
+        );
     }
 
     /// REQ: FLT-005 (T6.12, ADR-067) — quick rules decide before the lists, per device and

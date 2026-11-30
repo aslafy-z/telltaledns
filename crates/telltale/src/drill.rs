@@ -502,10 +502,8 @@ fn baseline(src: &Sources, t: &Targets, at_ms: u64) -> (Vec<[u8; 16]>, Vec<[u8; 
                 return t.all
                     || text.is_some_and(|w| t.workloads.contains(w))
                     || (t.group.is_some()
-                        && workloads
-                            .by_key(k)
-                            .and_then(|w| w.group.as_deref())
-                            .is_some_and(|g| t.group.as_deref() == Some(g)));
+                        && crate::pipeline::workload_group(&src.pipeline, k).as_deref()
+                            == t.group.as_deref());
             }
             let ip = key_ip(k);
             let (name, groups) = crate::pipeline::name_and_groups(&src.pipeline, ip);

@@ -73,6 +73,14 @@ fn setup() -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
 
 /// The same, with `extra` appended to `CONFIG`.
 fn setup_with(extra: &str) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
+    setup_on(extra, &telltale_policy::NodeIdentity::default())
+}
+
+/// The same, as the node `node` builds it (REQ: FLT-018).
+fn setup_on(
+    extra: &str,
+    node: &telltale_policy::NodeIdentity,
+) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
     let cfg = telltale_config::Loader::new()
         .toml_str("t.toml", format!("{CONFIG}{extra}"))
         .env(Vec::<(String, String)>::new())
@@ -85,7 +93,7 @@ fn setup_with(extra: &str) -> (Arc<Pipeline>, HashMap<String, Vec<u8>>) {
         Settings::default(),
         Arc::new(Cache::new(CachePolicy::default())),
         Arc::new(Router::from_config(&cfg).unwrap()),
-        Policy::from_config(&cfg, local),
+        Policy::for_node(&cfg, local, node),
     );
     let mut sources = HashMap::new();
     let inputs = cfg
@@ -583,6 +591,87 @@ window = [{ days = ["daily"], start = "00:00", end = "23:59" }]
         ask(&p, &sources, "www.example.org", "10.0.0.9").outcome,
         Outcome::Resolved
     );
+}
+
+/// REQ: FLT-018, FLT-013 (ADR-216): explain answers for the node that runs it. A device that
+/// nothing else places is in that node's group, and the explanation says so and names the
+/// `[[group]] nodes` entry that matched, in the field the API copies, in a note, and in the text
+/// of `telltale explain`. The pipeline decides the same query the same way. A device's own
+/// groups and its network are explained as before, and so is everything on a node no group names.
+#[test]
+fn flt_018_explain_names_the_node_rule_and_its_entry() {
+    let extra = r#"
+[[group]]
+name = "aman"
+lists = ["ads", "ok", "strict"]
+block_mode = "nxdomain"
+nodes = ["site:west", "kube:valinor"]
+
+[[group]]
+name = "office"
+networks = ["10.0.4.0/24"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.6"]
+"#;
+    let text = |e: &Explanation| {
+        let mut out = Vec::new();
+        render(e, "A", &[], &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let node = telltale_policy::NodeIdentity {
+        name: "resolver-x2k1q".into(),
+        kube_node: "valinor".into(),
+        ..telltale_policy::NodeIdentity::default()
+    };
+    let (p, sources) = setup_on(extra, &node);
+    // An unknown address, and a named device without groups: the node's group.
+    for client in ["10.0.0.9", "10.0.0.6"] {
+        let e = ask(&p, &sources, "social.example", client);
+        assert_eq!(e.client.groups, ["aman"], "{client}");
+        assert_eq!(e.client.node_entry.as_deref(), Some("kube:valinor"));
+        assert_eq!(e.outcome, Outcome::Blocked, "{}", e.summary);
+        assert!(
+            e.notes.iter().any(|n| n
+                == "group aman is this node's: nothing else places the device, and `kube:valinor` in the group's nodes names this node"),
+            "{:?}",
+            e.notes
+        );
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(json["client"]["node_entry"], "kube:valinor", "{json}");
+        let t = text(&e);
+        assert!(
+            t.contains("groups: aman (this node's group, by `kube:valinor` in its nodes)"),
+            "{t}"
+        );
+        let answer = served(&p, "social.example", client).expect("the pipeline blocks it");
+        assert_eq!(
+            telltale_proto::summarize(&answer).unwrap().rcode,
+            rcode::NXDOMAIN
+        );
+    }
+    // Its own groups, and its network's: no node rule in the explanation.
+    for (client, group) in [("10.0.0.5", "kids"), ("10.0.4.5", "office")] {
+        let e = ask(&p, &sources, "social.example", client);
+        assert_eq!(e.client.groups, [group]);
+        assert_eq!(e.client.node_entry, None);
+        assert!(
+            !e.notes.iter().any(|n| n.contains("this node's")),
+            "{:?}",
+            e.notes
+        );
+        let json = serde_json::to_value(&e).unwrap();
+        assert!(json["client"].get("node_entry").is_none(), "{json}");
+        assert!(!text(&e).contains("this node's group"));
+    }
+    // The same configuration on a node no group names: `default`, and nothing to say.
+    let (p, sources) = setup_with(extra);
+    let e = ask(&p, &sources, "social.example", "10.0.0.9");
+    assert_eq!(e.client.groups, ["default"]);
+    assert_eq!(e.client.node_entry, None);
+    assert_eq!(e.outcome, Outcome::Resolved, "{}", e.summary);
+    assert!(served(&p, "social.example", "10.0.0.9").is_none());
 }
 
 /// REQ: DNS-018, FLT-013 — a name in an authoritative zone is local data in the

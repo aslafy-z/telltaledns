@@ -65,13 +65,20 @@ fn t0_s() -> u64 {
 
 struct Lab {
     tmp: tempfile::TempDir,
+    /// `[node] name` (empty: the host name).
+    node: &'static str,
     current: Arc<Config>,
     serving: Arc<Matcher>,
 }
 
 fn load(extra: &str, data_dir: &Path) -> Config {
+    load_on("", extra, data_dir)
+}
+
+/// The configuration of the node named `node` (REQ: FLT-018).
+fn load_on(node: &str, extra: &str, data_dir: &Path) -> Config {
     let toml = format!(
-        "[node]\ndata_dir = \"{}\"\n{CONFIG}{extra}",
+        "[node]\ndata_dir = \"{}\"\nname = \"{node}\"\n{CONFIG}{extra}",
         data_dir.display()
     );
     telltale_config::Loader::new()
@@ -107,11 +114,17 @@ fn compile_all(cfg: &Config, out: &Path) -> Arc<Matcher> {
 
 impl Lab {
     fn new(extra: &str) -> Self {
+        Self::on("", extra)
+    }
+
+    /// The lab of the node named `node`: what-if runs answer for the node that runs them.
+    fn on(node: &'static str, extra: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let current = load(extra, tmp.path());
+        let current = load_on(node, extra, tmp.path());
         let serving = compile_all(&current, &tmp.path().join("serving"));
         Self {
             tmp,
+            node,
             current: Arc::new(current),
             serving,
         }
@@ -122,7 +135,7 @@ impl Lab {
     }
 
     fn candidate(&self, extra: &str) -> Config {
-        load(extra, self.tmp.path())
+        load_on(self.node, extra, self.tmp.path())
     }
 
     /// A writer on this lab's query log (nothing flushes before it is dropped).
@@ -159,6 +172,24 @@ impl Lab {
                 &event((end_s - i) * 1_000_000, [10, 0, 0, ip], blocked),
                 wire.as_wire(),
             );
+        }
+        drop(b);
+    }
+
+    /// The same, logged with the group `group` (not blocked), as the node that answered them
+    /// recorded it.
+    fn log_in_group(&self, name: &str, ip: u8, n: u64, end_s: u64, group: &str) {
+        let gid = ClientTable::from_config(&self.current)
+            .group_id(group)
+            .unwrap();
+        let mut b = self.writer();
+        let wire = NameBuf::from_presentation(name).unwrap();
+        for i in 0..n {
+            let ev = QueryEvent {
+                group: gid,
+                ..event((end_s - i) * 1_000_000, [10, 0, 0, ip], false)
+            };
+            b.push(&ev, wire.as_wire());
         }
         drop(b);
     }
@@ -292,6 +323,133 @@ fn obs_024_a_block_rule_reports_what_it_would_have_blocked() {
         assert_eq!(s.by_device[0].newly_blocked, 40);
         assert_eq!(s.by_group[0].group, "default");
     }
+}
+
+// REQ: FLT-018, OBS-024 (ADR-216): a what-if run answers for the node that runs it, and a logged
+// query keeps the group recorded when it was answered. On a node that a group names, a row that
+// no `[[client]]` entry and no network places, logged with another node's group, is decided with
+// that group: only the rows this node's own group answers follow a change to it. A row logged
+// with `default` has no group of its own to keep: it is decided for the node that runs the
+// simulation (its group there, or `default` on a node no group names).
+#[test]
+fn flt_018_a_row_another_node_answered_keeps_its_logged_group() {
+    let _s = serial();
+    let groups = |aman: &str, beleriand: &str| {
+        format!(
+            "[[group]]\nname = \"aman\"\nlists = {aman}\nnodes = [\"pi-attic\"]\n\
+             [[group]]\nname = \"beleriand\"\nlists = {beleriand}\nnodes = [\"pi-cellar\"]\n\
+             [[group]]\nname = \"default\"\nlists = [\"ads\"]\n"
+        )
+    };
+    let (ads, both) = ("[\"ads\"]", "[\"ads\", \"social\"]");
+    let logged = |node: &'static str| {
+        let lab = Lab::on(node, &groups(ads, ads));
+        lab.log_in_group("social.example", 7, 10, t0_s(), "beleriand");
+        lab.log_in_group("social.example", 8, 5, t0_s() - 100, "aman");
+        lab.log_in_group("social.example", 9, 3, t0_s() - 200, "default");
+        lab
+    };
+    let by_group = |s: &Simulation| -> Vec<(String, u64)> {
+        s.by_group
+            .iter()
+            .map(|g| (g.group.clone(), g.newly_blocked))
+            .collect()
+    };
+    let by_device = |s: &Simulation| -> Vec<(String, u64)> {
+        s.by_device
+            .iter()
+            .map(|d| (d.client.clone(), d.newly_blocked))
+            .collect()
+    };
+    // On the node `aman` names, `aman` starts blocking the name: its own rows and the rows
+    // logged with `default` follow; the other node's rows keep their group.
+    let lab = logged("pi-attic");
+    let s = lab.simulate(lab.candidate(&groups(both, ads))).finish(None);
+    assert_eq!(s.rows, 18);
+    assert_eq!((s.newly_blocked.queries, s.unchanged), (8, 10), "{s:?}");
+    assert_eq!(
+        by_device(&s),
+        [("10.0.0.8".to_owned(), 5), ("10.0.0.9".to_owned(), 3)]
+    );
+    assert_eq!(by_group(&s), [("aman".to_owned(), 8)]);
+    assert!(
+        s.notes.iter().any(|n| n == "identity_from_event"),
+        "{:?}",
+        s.notes
+    );
+    // The other node's group changes instead: the rows it answered follow, this node's don't.
+    let s = lab.simulate(lab.candidate(&groups(ads, both))).finish(None);
+    assert_eq!((s.newly_blocked.queries, s.unchanged), (10, 8), "{s:?}");
+    assert_eq!(by_device(&s), [("10.0.0.7".to_owned(), 10)]);
+    assert_eq!(by_group(&s), [("beleriand".to_owned(), 10)]);
+    // On a node no group names, each row keeps its logged group, `default` included.
+    let lab = logged("pi-shed");
+    let s = lab.simulate(lab.candidate(&groups(both, ads))).finish(None);
+    assert_eq!((s.newly_blocked.queries, s.unchanged), (5, 13), "{s:?}");
+    assert_eq!(by_group(&s), [("aman".to_owned(), 5)]);
+}
+
+// REQ: FLT-018, OBS-024 (ADR-216): a change to a group's `nodes` shows on the rows this node
+// answered for unknown devices under its own group: like the rows logged with `default`, each
+// configuration's table decides them again. A row logged with another node's group keeps it,
+// and so does a row of a configured device (recognized by its MAC or client ID when it asked)
+// whose own group happens to be the node's.
+#[test]
+fn flt_018_a_nodes_change_shows_on_rows_logged_with_the_node_group() {
+    let _s = serial();
+    let groups = |aman: &str, beleriand: &str| {
+        format!(
+            "[[group]]\nname = \"aman\"\nlists = [\"ads\"]\nnodes = {aman}\n\
+             [[group]]\nname = \"beleriand\"\nlists = [\"ads\", \"social\"]\nnodes = {beleriand}\n\
+             [[group]]\nname = \"default\"\nlists = []\n"
+        )
+    };
+    let (me, other, none) = ("[\"pi-attic\"]", "[\"pi-cellar\"]", "[]");
+    let lab = Lab::on("pi-attic", &groups(me, other));
+    lab.log_in_group("social.example", 7, 10, t0_s(), "aman");
+    lab.log_in_group("social.example", 8, 4, t0_s() - 100, "default");
+    lab.log_in_group("social.example", 9, 3, t0_s() - 200, "beleriand");
+    lab.log_in_group("ads.example", 7, 5, t0_s() - 300, "aman");
+    // A configured device, recognized by its MAC when it asked, with `aman` as its own group.
+    let aman = ClientTable::from_config(&lab.current)
+        .group_id("aman")
+        .unwrap();
+    let mut b = lab.writer();
+    let wire = NameBuf::from_presentation("social.example").unwrap();
+    for i in 0..2 {
+        let ev = QueryEvent {
+            group: aman,
+            client_ref: 1,
+            ..event((t0_s() - 400 - i) * 1_000_000, [10, 0, 0, 6], false)
+        };
+        b.push(&ev, wire.as_wire());
+    }
+    drop(b);
+    // The node moves to `beleriand`, which blocks social.example too: the rows it answered for
+    // unknown devices follow; the configured device's and the other node's rows keep their group.
+    let s = lab.simulate(lab.candidate(&groups(none, me))).finish(None);
+    assert_eq!(s.rows, 24);
+    assert_eq!((s.newly_blocked.queries, s.unchanged), (14, 10), "{s:?}");
+    let by_group: Vec<(String, u64)> = s
+        .by_group
+        .iter()
+        .map(|g| (g.group.clone(), g.newly_blocked))
+        .collect();
+    assert_eq!(by_group, [("beleriand".to_owned(), 14)]);
+    // No group names the node any more: its rows are decided as `default`, which has no list,
+    // so the name `aman` blocked is let through.
+    let s = lab
+        .simulate(lab.candidate(&groups(none, other)))
+        .finish(None);
+    assert_eq!(
+        (
+            s.newly_allowed.queries,
+            s.newly_blocked.queries,
+            s.unchanged
+        ),
+        (5, 0, 19),
+        "{s:?}"
+    );
 }
 
 // REQ: OBS-024 — AC (1): an allow rule for a name that was blocked reports it as newly
@@ -865,6 +1023,18 @@ fn obs_024_privacy_level_1() {
     alike.client[0].groups = vec!["teens".into()];
     assert_eq!(mode(&lab.current, &alike), Mode::DevicesOnly);
     let t = run_devices_only(&lab.inputs(alike, Vec::new())).unwrap();
+    assert_eq!((t.unchanged, t.undetermined), (11, 0));
+
+    // REQ: FLT-018 (ADR-216): who a group's `nodes` names is not how it decides.
+    let mut named = lab.current.as_ref().clone();
+    named.client[0].groups = vec!["teens".into()];
+    named
+        .group
+        .iter_mut()
+        .find(|g| g.name.as_str() == "teens")
+        .unwrap()
+        .nodes = vec!["pi-attic".into()];
+    let t = run_devices_only(&lab.inputs(named, Vec::new())).unwrap();
     assert_eq!((t.unchanged, t.undetermined), (11, 0));
 
     let mut stricter = lab.current.as_ref().clone();

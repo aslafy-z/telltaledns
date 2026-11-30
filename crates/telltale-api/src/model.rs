@@ -403,7 +403,8 @@ pub struct TopItem {
     pub count: u64,
     pub error_bound: u64,
     /// For clients: the groups whose settings apply to it, highest priority first (its
-    /// device's groups, else its network's group, else the default; ADR-050).
+    /// device's groups, else its network's group, else the group of the node that answers,
+    /// else the default; ADR-050, FLT-018).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
     /// For clients: how its queries were answered (REQ: OBS-004). Counts cover the queries
@@ -683,6 +684,13 @@ pub struct ExplainClient {
     pub identified_by: String,
     /// Highest priority first.
     pub groups: Vec<String>,
+    /// REQ: FLT-018 (ADR-216): set when the group is the answering node's own: no device entry,
+    /// workload rule or network places the client, and this entry of the group's `nodes` names
+    /// the node that ran the explanation (a node's name or node ID, `site:<name>` or
+    /// `kube:<name>`). Another node of the cluster may place the same address in its own group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "kube:valinor")]
+    pub node_entry: Option<String>,
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<ExplainWorkload>,
@@ -830,6 +838,11 @@ pub struct GroupInfo {
     pub paused_until_unix_seconds: Option<u64>,
     /// Networks (CIDRs) whose devices belong to this group (ADR-050).
     pub networks: Vec<String>,
+    /// REQ: FLT-018 (ADR-216): the cluster nodes whose otherwise unplaced devices belong to this
+    /// group: a node's name or node ID, `site:<name>`, or `kube:<name>` (the Kubernetes node its
+    /// pod runs on). A device that no device entry, workload rule or network places takes the
+    /// group of the node that answered it, before the default group.
+    pub nodes: Vec<String>,
     /// `#rrggbb` for charts and chips (configured, or a stable pick).
     pub color: String,
     /// Queries from the group's devices over the last 24 hours.
@@ -926,11 +939,14 @@ pub struct ClientInfo {
     #[schema(example = "api")]
     pub source: String,
     /// The groups that actually apply, highest priority first: `groups` when set, else the
-    /// group of the network its addresses are in (ADR-050), else the default group. Empty
-    /// when it depends on the address it's seen at (a device known only by MAC).
+    /// group of the network its addresses are in (ADR-050), else the group of the node that
+    /// answers its queries (FLT-018), else the default group. Empty when it depends on the
+    /// address it's seen at (a device known only by MAC).
     #[serde(default)]
     pub effective_groups: Vec<String>,
-    /// Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+    /// Where `effectiveGroups` comes from: `device`, `network`, `node`, or `default`. `node`
+    /// (FLT-018) is the group of the node that answered this request, by the group's `nodes`:
+    /// another node of the cluster may place the device in its own group.
     #[serde(default)]
     #[schema(example = "network")]
     pub groups_from: String,
@@ -3787,7 +3803,8 @@ pub struct WorkloadInfo {
     /// device timeline key it, across rollouts.
     #[schema(example = "100::8a3f:12c4:9e01:77b2")]
     pub key: String,
-    /// Its group; absent: its network's group or `default`, like any device.
+    /// Its group; absent: its network's group, the group of the node that answers it, or
+    /// `default`, like any device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// Where the group came from: `pod_label`, `namespace_label`, `map`, `default_group`, or

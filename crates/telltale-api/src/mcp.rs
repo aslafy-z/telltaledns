@@ -1393,11 +1393,12 @@ pub fn write_tools() -> Vec<WriteTool> {
         },
         WriteTool {
             name: "plan_update_group",
-            description: "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
+            description: "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, the cluster nodes whose otherwise unplaced devices it takes (nodes), which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The group."},
                 "networks": {"type": "array", "items": {"type": "string"}, "description": "CIDRs whose devices belong to it."},
+                "nodes": {"type": "array", "items": {"type": "string"}, "description": "Cluster nodes whose otherwise unplaced devices belong to it: a device that no device entry, workload rule or network places takes the group of the node that answered it, before default (for sites that share one private range). Each entry is a node's name or node ID, site:<name>, or kube:<name> (the Kubernetes node its pod runs on), matched exactly; the most specific wins (a name or node ID, then kube:, then site:). An entry belongs to one group. Every node must run a version that knows the field."},
                 "lists": {"type": "array", "items": {"type": "string"}, "description": "List names that apply (default: every enabled list)."},
                 "blockMode": {"type": "string", "enum": ["null_ip", "nxdomain", "nodata", "refused", "custom_ip"], "description": "How blocked names are answered."},
                 "priority": {"type": "integer", "description": "Higher wins when a device matches several groups."},
@@ -1414,6 +1415,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                     a,
                     &[
                         ("networks", "networks"),
+                        ("nodes", "nodes"),
                         ("lists", "lists"),
                         ("blockMode", "block_mode"),
                         ("priority", "priority"),
@@ -3217,6 +3219,34 @@ mod tests {
         assert_eq!(g.body.unwrap()["block_mode"], "nxdomain");
         assert_eq!(g.merge, Some(("group", "kids".to_owned())));
         assert!((find("pause_blocking").write)(&json!({})).is_err());
+    }
+
+    // REQ: FLT-018, AGT-007 (ADR-216): plan_update_group knows a group's `nodes`: the field is in
+    // its schema, described, and goes into the group's body as the configuration names it.
+    #[test]
+    fn flt_018_plan_update_group_knows_nodes() {
+        let t = write_tools();
+        let tool = t.iter().find(|x| x.name == "plan_update_group").unwrap();
+        let schema = (tool.input_schema)();
+        let nodes = &schema["properties"]["nodes"];
+        assert_eq!(nodes["type"], "array", "{schema}");
+        assert_eq!(nodes["items"]["type"], "string");
+        let text = nodes["description"].as_str().unwrap();
+        for form in ["site:<name>", "kube:<name>", "node ID"] {
+            assert!(text.contains(form), "{form}: {text}");
+        }
+        assert!(tool.description.contains("nodes"), "{}", tool.description);
+        let w = (tool.write)(
+            &json!({"name": "aman", "nodes": ["kube:valinor", "site:west"], "reason": "r"}),
+        )
+        .unwrap();
+        assert_eq!((w.method, w.path.as_str()), ("PUT", "/api/v1/groups/aman"));
+        assert_eq!(
+            w.body.as_ref().unwrap()["nodes"],
+            json!(["kube:valinor", "site:west"])
+        );
+        assert!(w.summary.contains("nodes"), "{}", w.summary);
+        assert_eq!(w.merge, Some(("group", "aman".to_owned())));
     }
 
     // REQ: FLT-004, API-002 (ADR-206) — Check now of a configured list is a tool that changes

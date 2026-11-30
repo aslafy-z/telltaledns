@@ -185,7 +185,23 @@ pub(crate) fn build_dynamic(
         info!(records = local.len(), "local records loaded");
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    // REQ: FLT-018 (ADR-216): this node's own group is found here, when a configuration loads.
+    let node = crate::replication::node_identity(cfg);
+    let mut policy = Policy::for_node(cfg, local, &node);
+    if let Some((_, entry)) = policy.clients.node_group()
+        && let Some(group) = policy.clients.node_group_name()
+    {
+        info!(
+            group,
+            entry, "devices that nothing else places take this node's group"
+        );
+    } else if cfg.group.iter().any(|g| !g.nodes.is_empty()) {
+        // A mistyped entry places nothing: say what an entry would have to name.
+        info!(
+            name = %node.name, node_id = %node.node_id, kube = %node.kube_node, site = %node.site,
+            "no group's nodes names this node: devices that nothing else places stay in `default`"
+        );
+    }
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -207,7 +223,8 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
             .collect());
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    // REQ: FLT-018 (ADR-216): a candidate is decided as this node would serve it.
+    let mut policy = Policy::for_node(cfg, local, &crate::replication::node_identity(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }

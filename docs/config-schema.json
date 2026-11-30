@@ -2313,7 +2313,7 @@
       "type": "object",
       "properties": {
         "default_group": {
-          "description": "The group of a workload no label or map rule places; empty: its network's group, or\n`default`, as for any unknown device.",
+          "description": "The group of a workload no label or map rule places; empty: its network's group, the\ngroup of the node that answers it (`[[group]] nodes`), or `default`, as for any unknown\ndevice.",
           "type": "string",
           "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"

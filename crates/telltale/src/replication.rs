@@ -45,6 +45,51 @@ fn identity(cfg: &Config) -> Option<node::Identity> {
     node::Identity::load(data_dir(cfg)).ok().flatten()
 }
 
+/// REQ: FLT-018 (ADR-216): who this node is, for `[[group]] nodes`: read when a configuration
+/// loads (the host name, `cluster.json` and the environment), never on the query path.
+pub(crate) fn node_identity(cfg: &Config) -> telltale_policy::NodeIdentity {
+    node_identity_of(cfg, cluster_meta(cfg).as_ref(), |k| std::env::var(k).ok())
+}
+
+/// This node's `cluster.json`, if it is in a cluster. Only that file is read: naming the node
+/// needs none of its keys, so `telltale explain` works for a user who can't read them.
+fn cluster_meta(cfg: &Config) -> Option<node::Meta> {
+    let path = node::dir_of(data_dir(cfg)).join("cluster.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "can't read the cluster identity: `[[group]] nodes` won't match this node by its node ID or its joined site");
+            return None;
+        }
+    };
+    serde_json::from_str(&text)
+        .inspect_err(|e| {
+            warn!(path = %path.display(), error = %e, "can't parse the cluster identity: `[[group]] nodes` won't match this node by its node ID or its joined site");
+        })
+        .ok()
+}
+
+/// The name is `[node] name`, else the host name. The node ID and the site are the cluster
+/// identity's; a node that has not joined (or whose identity names no site) has no node ID and
+/// the site of `[cluster] site`. The Kubernetes node is `TELLTALE_KUBE_NODE`.
+fn node_identity_of(
+    cfg: &Config,
+    meta: Option<&node::Meta>,
+    env: impl Fn(&str) -> Option<String>,
+) -> telltale_policy::NodeIdentity {
+    let (kube_node, _) = kube_names(env);
+    telltale_policy::NodeIdentity {
+        name: crate::http::node_name(cfg),
+        node_id: meta.map(|m| m.node_id.clone()).unwrap_or_default(),
+        site: meta
+            .map(|m| m.site.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.cluster.site.to_string()),
+        kube_node,
+    }
+}
+
 /// The last manifest this node applied as a replica (kept after a promotion: a promoted node
 /// builds on it).
 pub(crate) fn last_applied(cfg: &Config) -> Option<ClusterManifest> {
@@ -2363,6 +2408,59 @@ mod tests {
         assert_eq!(hit_permille(0, 0), None);
         assert_eq!(hit_permille(812, 188), Some(812));
         assert_eq!(hit_permille(5, 0), Some(1000));
+    }
+
+    // REQ: FLT-018 (ADR-216): who this node is for `[[group]] nodes`: its name from `[node]`,
+    // its node ID and site from the cluster identity (the configured site before it has joined,
+    // or when the identity has none), and the Kubernetes node from the chart's variable.
+    #[test]
+    fn flt_018_node_identity_from_the_cluster_the_configuration_and_the_environment() {
+        let cfg = telltale_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[node]\nname = \"pi-attic\"\n[cluster]\nsite = \"west\"\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let meta = |site: &str| -> node::Meta {
+            serde_json::from_value(serde_json::json!({
+                "cluster_id": "c-1", "cluster_name": "home", "node_id": "n-7f3a9c",
+                "site": site, "eligible": true, "advertise": [], "primary_urls": [], "epoch": 1,
+            }))
+            .unwrap()
+        };
+        let no_env = |_: &str| None;
+        let kube = |k: &str| (k == "TELLTALE_KUBE_NODE").then(|| " valinor\n".to_owned());
+        // Standalone, or before the first join: no node ID, the configured site.
+        assert_eq!(
+            node_identity_of(&cfg, None, no_env),
+            telltale_policy::NodeIdentity {
+                name: "pi-attic".into(),
+                node_id: String::new(),
+                site: "west".into(),
+                kube_node: String::new(),
+            }
+        );
+        // In a cluster: its ID, and the site it joined with.
+        assert_eq!(
+            node_identity_of(&cfg, Some(&meta("east")), kube),
+            telltale_policy::NodeIdentity {
+                name: "pi-attic".into(),
+                node_id: "n-7f3a9c".into(),
+                site: "east".into(),
+                kube_node: "valinor".into(),
+            }
+        );
+        // An identity without a site: the configured one.
+        assert_eq!(node_identity_of(&cfg, Some(&meta("")), no_env).site, "west");
+        // No `[node] name`: the host name, as everywhere else.
+        let unnamed = telltale_config::Config::default();
+        assert_eq!(
+            node_identity_of(&unnamed, None, no_env).name,
+            crate::http::node_name(&unnamed)
+        );
     }
 
     // REQ: CLU-008 (2026-10-14 review) — refreshed and stale answers came from the cache, as on

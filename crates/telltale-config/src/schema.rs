@@ -1005,8 +1005,9 @@ pub struct KubernetesConfig {
     pub namespaces: Vec<SafeString>,
     /// Namespaces never watched (their pods stay plain addresses).
     pub exclude_namespaces: Vec<SafeString>,
-    /// The group of a workload no label or map rule places; empty: its network's group, or
-    /// `default`, as for any unknown device.
+    /// The group of a workload no label or map rule places; empty: its network's group, the
+    /// group of the node that answers it (`[[group]] nodes`), or `default`, as for any unknown
+    /// device.
     pub default_group: SafeString,
     /// The pod or namespace label that names a workload's group.
     pub label: SafeString,

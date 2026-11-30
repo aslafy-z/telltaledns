@@ -1158,7 +1158,12 @@ pub(crate) async fn run(
             })),
         ),
         CtlCommand::Groups => {
-            named(&api, "groups", &["name", "lists", "blockMode", "networks"]).await?
+            named(
+                &api,
+                "groups",
+                &["name", "lists", "blockMode", "networks", "nodes"],
+            )
+            .await?
         }
         CtlCommand::Clients => named(&api, "clients", &["name", "match", "groups"]).await?,
         CtlCommand::Upstreams => {

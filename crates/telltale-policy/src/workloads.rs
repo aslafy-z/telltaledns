@@ -25,7 +25,8 @@ pub enum GroupOrigin {
     Map,
     /// `[kubernetes] default_group`.
     Default,
-    /// None of them: the pod falls to its network's group or `default`, like any device.
+    /// None of them: the pod falls to its network's group, the node's group or `default`, like
+    /// any device.
     None,
 }
 

@@ -1736,7 +1736,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
+    "description": "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, the cluster nodes whose otherwise unplaced devices it takes (nodes), which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1768,6 +1768,13 @@
         },
         "networks": {
           "description": "CIDRs whose devices belong to it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "nodes": {
+          "description": "Cluster nodes whose otherwise unplaced devices belong to it: a device that no device entry, workload rule or network places takes the group of the node that answered it, before default (for sites that share one private range). Each entry is a node's name or node ID, site:<name>, or kube:<name> (the Kubernetes node its pod runs on), matched exactly; the most specific wins (a name or node ID, then kube:, then site:). An entry belongs to one group. Every node must run a version that knows the field.",
           "items": {
             "type": "string"
           },

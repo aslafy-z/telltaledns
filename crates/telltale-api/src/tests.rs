@@ -274,6 +274,7 @@ impl Backend for Fake {
                 device: None,
                 identified_by: "default".into(),
                 groups: vec!["default".into()],
+                node_entry: None,
                 workload: None,
             },
             outcome: "resolved".into(),
