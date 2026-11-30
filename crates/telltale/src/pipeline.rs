@@ -1058,9 +1058,16 @@ impl Pipeline {
         // the DoT SNI or the DoH path. First, so every answer below (refusals, local records)
         // is logged with the device and its group (owner report 2026-10-07: local names were
         // logged under the first configured group).
+        // REQ: FLT-006 (ADR-212) — a trusted forwarder's EDNS Client Subnet host is the client
+        // from here on; access control and EDNS MAC trust stay on the socket peer.
+        let sock = meta.peer.ip();
+        let client = st.policy.clients.effective_peer(sock, || {
+            q.edns.as_ref().and_then(telltale_proto::Edns::client_host)
+        });
+        oc.client = client;
         let who = Who {
-            peer: meta.peer.ip(),
-            via: meta.peer.ip(),
+            peer: client,
+            via: sock,
             mac: q.edns.as_ref().and_then(telltale_proto::Edns::client_mac),
             client_id: meta.client_id,
         };
@@ -1104,7 +1111,7 @@ impl Pipeline {
                 return Response::Close;
             }
         }
-        let special = match self.pre_checks(&q, meta, out, start, oc) {
+        let special = match self.pre_checks(&q, meta, client, out, start, oc) {
             Ok(special) => special,
             Err(early) => return early,
         };
@@ -1715,6 +1722,7 @@ impl Pipeline {
         &self,
         q: &Query<'_>,
         meta: &RequestMeta,
+        client: IpAddr,
         out: &mut [u8],
         start: Instant,
         oc: &mut Outcome,
@@ -1722,7 +1730,8 @@ impl Pipeline {
         let st = self.state.load();
         let q = *q;
         oc.status = Status::Refused;
-        // 08 §6 — never an open resolver: refuse clients outside allowed_networks.
+        // 08 §6 — never an open resolver: refuse clients outside allowed_networks. The socket
+        // peer, also for a forwarder's clients (ADR-212).
         if !telltale_policy::is_allowed(&st.policy.allowed, meta.peer.ip()) {
             return Err(self.simple(
                 &q,
@@ -1732,9 +1741,9 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit.
+        // REQ: DNS-014 — per-client rate limit, on the client a trusted forwarder names (ADR-212).
         if let Some(rl) = &st.policy.limiter
-            && !rl.check(meta.peer.ip(), start)
+            && !rl.check(client, start)
         {
             oc.status = Status::RateLimited;
             return Err(match st.policy.limit_action {
@@ -6494,6 +6503,10 @@ mod flight_tests;
 #[cfg(test)]
 #[path = "pipeline_stage_tests.rs"]
 mod stage_tests;
+
+#[cfg(test)]
+#[path = "pipeline_ecs_tests.rs"]
+mod ecs_tests;
 
 #[cfg(test)]
 mod policy_tests {
