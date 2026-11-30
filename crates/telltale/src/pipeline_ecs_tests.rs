@@ -142,6 +142,21 @@ fn events(p: &Pipeline) -> Vec<(String, Status, IpAddr, u32)> {
         .collect()
 }
 
+/// [`events`] with each event's primary group.
+fn events_with_group(p: &Pipeline) -> Vec<(String, Status, IpAddr, u32, u16)> {
+    let mut records = Vec::new();
+    p.telemetry.drainer().drain(|r| records.push(r));
+    records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Query(e, n) => {
+                Some((n.dotted(), e.status, client_ip(e), e.client_ref, e.group))
+            }
+            Record::Upstream(_) => None,
+        })
+        .collect()
+}
+
 fn client_ip(e: &QueryEvent) -> IpAddr {
     IpAddr::V6(e.client_ip.into()).to_canonical()
 }
@@ -414,20 +429,27 @@ async fn flt_006_access_control_stays_on_the_forwarder() {
     ));
     // Allowed forwarder, client outside the allowed networks: answered.
     ask(&p, FORWARDER, &relayed("ads.example", "203.0.113.9", 32)).await;
-    // Trusted forwarder outside the allowed networks, client inside: refused, and logged under
-    // the forwarder that was refused.
+    // Trusted forwarder outside the allowed networks naming the TV (group `kids`): refused, and
+    // the refusal is the forwarder's, its address, device and group, not the TV's.
     ask(
         &p,
         "172.20.0.10",
         &relayed("ads.example", "192.168.1.30", 32),
     )
     .await;
-    let got: Vec<_> = events(&p).into_iter().map(|e| (e.1, e.2)).collect();
+    let default = {
+        let st = p.state.load();
+        st.policy.clients.group_id("default").unwrap()
+    };
+    let got: Vec<_> = events_with_group(&p)
+        .into_iter()
+        .map(|e| (e.1, e.2, e.3, e.4))
+        .collect();
     assert_eq!(
         got,
         [
-            (Status::Blocked, ip("203.0.113.9")),
-            (Status::Refused, ip("172.20.0.10")),
+            (Status::Blocked, ip("203.0.113.9"), 0, default),
+            (Status::Refused, ip("172.20.0.10"), 0, default),
         ]
     );
 }

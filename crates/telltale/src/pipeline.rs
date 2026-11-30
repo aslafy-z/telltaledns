@@ -1072,14 +1072,7 @@ impl Pipeline {
             client_id: meta.client_id,
         };
         let ident = self.ident(&st.policy.clients, who);
-        oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
-        oc.group = st
-            .policy
-            .clients
-            .group_ids(ident)
-            .first()
-            .copied()
-            .unwrap_or(0);
+        attribute(oc, &st.policy.clients, ident);
         // REQ: CLU-014 (ADR-151) — a failover drill's target gets no answer (after
         // identification, so groups and names work; before rate limiting). One relaxed load
         // when no drill runs.
@@ -1111,7 +1104,7 @@ impl Pipeline {
                 return Response::Close;
             }
         }
-        let special = match self.pre_checks(&q, meta, client, out, start, oc) {
+        let special = match self.pre_checks(&q, meta, who, out, start, oc) {
             Ok(special) => special,
             Err(early) => return early,
         };
@@ -1722,7 +1715,7 @@ impl Pipeline {
         &self,
         q: &Query<'_>,
         meta: &RequestMeta,
-        client: IpAddr,
+        who: Who,
         out: &mut [u8],
         start: Instant,
         oc: &mut Outcome,
@@ -1733,7 +1726,19 @@ impl Pipeline {
         // 08 §6: never an open resolver, refuse clients outside allowed_networks. Decided on the
         // socket peer, also for a forwarder's clients, and logged under it (ADR-212).
         if !telltale_policy::is_allowed(&st.policy.allowed, meta.peer.ip()) {
-            oc.client = meta.peer.ip();
+            if who.peer != who.via {
+                // Cold path: the refusal is the forwarder's, identified without the option.
+                let forwarder = Who {
+                    peer: who.via,
+                    ..who
+                };
+                oc.client = who.via;
+                attribute(
+                    oc,
+                    &st.policy.clients,
+                    self.ident(&st.policy.clients, forwarder),
+                );
+            }
             return Err(self.simple(
                 &q,
                 out,
@@ -1744,7 +1749,7 @@ impl Pipeline {
         }
         // REQ: DNS-014: per-client rate limit, on the client a trusted forwarder names (ADR-212).
         if let Some(rl) = &st.policy.limiter
-            && !rl.check(client, start)
+            && !rl.check(who.peer, start)
         {
             oc.status = Status::RateLimited;
             return Err(match st.policy.limit_action {
@@ -2771,6 +2776,12 @@ impl Pipeline {
         refresh.start();
         true
     }
+}
+
+/// REQ: OBS-001 — the query event's device and primary group, from its identity.
+fn attribute(oc: &mut Outcome, clients: &ClientTable, ident: Identity) {
+    oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
+    oc.group = clients.group_ids(ident).first().copied().unwrap_or(0);
 }
 
 fn ready(len: Option<usize>) -> Response {
