@@ -285,12 +285,15 @@ filter_aaaa = true</code></pre>
     <tbody>
       <tr><td>Kubernetes with <code>externalTrafficPolicy: Cluster</code></td><td>Use <code>Local</code> (the chart's default) or <code>hostNetwork: true</code>.</td></tr>
       <tr><td>Docker with a userland proxy (IPv6 or <code>127.0.0.1</code> port publishing)</td><td>Run with <code>network_mode: host</code>, or publish on the LAN address.</td></tr>
-      <tr><td>A router that forwards DNS for its clients</td><td>Hand out TelltaleDNS's address in DHCP instead. If you can't, enable the router's EDNS MAC option (dnsmasq <code>add-mac</code>) and trust it, as below.</td></tr>
+      <tr><td>A router that forwards DNS for its clients</td><td>Hand out TelltaleDNS's address in DHCP instead. If you can't, enable the router's EDNS MAC option (dnsmasq <code>add-mac</code>) and trust it, as below, or have it send each client's address as an EDNS Client Subnet option and trust that.</td></tr>
+      <tr><td>A DNS forwarder in front of TelltaleDNS (CoreDNS in a cluster, a resolver on another host)</td><td>Have it add each client's address as an EDNS Client Subnet option (CoreDNS: <code>rewrite edns0 subnet set 32 128</code> before <code>forward</code>) and list it in <code>trust_edns_ecs_from</code>, as below.</td></tr>
     </tbody>
   </table></div>
 <pre><code>[clients]
 trust_edns_mac_from = ["192.168.1.1/32"]   # ignored by default: any device could send it
+trust_edns_ecs_from = ["10.43.0.10/32"]    # likewise: forwarders whose client address is trusted
 infrastructure = ["10.42.0.0/16"]          # e.g. your cluster's pod network</code></pre>
+  <p><b>Clients behind a forwarder, by EDNS Client Subnet:</b> from a forwarder in <code>trust_edns_ecs_from</code>, a /32 or /128 client subnet (scope 0) is the client's address. Anything shorter, or the option from any other peer, is ignored. The client's address is what devices are recognized by, what the query log and statistics show, and what the rate limit counts (and <code>exempt</code> matches); <code>allowed_networks</code> and <code>trust_edns_mac_from</code> still apply to the forwarder. A listed forwarder can claim any address, so list hosts, and have it set the option itself rather than pass a client's through. The setting is shared by a cluster: set it once every node runs this version.</p>
   <p><b>Who may query:</b> by default, private ranges, CGNAT/Tailscale (<code>100.64/10</code>), link-local, and loopback; everyone else gets REFUSED. TelltaleDNS is never an open resolver by default.</p>
 <pre><code>[access]
 allowed_networks = ["192.168.0.0/16", "fd00::/8", "127.0.0.0/8"]

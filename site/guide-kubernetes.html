@@ -197,7 +197,7 @@ service:
     <li class="step"><b>Send the pods' DNS to TelltaleDNS</b>: one workload first, then the whole cluster through the kubelet. The <a href="#cluster-dns">next section</a> walks through it.</li>
     <li class="step"><b>Group them.</b> Label a namespace (<code>kubectl label namespace media telltaledns.io/group=media</code>) or a pod the same way, list rules in <code>kubernetes.map</code> (<code>[{namespace: "media*", group: "iot"}]</code>), or use <b>Add to group…</b> on a workload in the web UI. Labels win, then rules, then <code>kubernetes.defaultGroup</code>, then the pod's network group.</li>
   </ol>
-  <div class="callout"><p><b>Through CoreDNS, every pod looks like CoreDNS.</b> If CoreDNS forwards to TelltaleDNS instead, all you see is CoreDNS's address. The API server being unreachable never affects answering: pods keep their last names, and the health level turns degraded after 15 minutes.</p></div>
+  <div class="callout"><p><b>Through CoreDNS, every pod looks like CoreDNS.</b> If CoreDNS forwards to TelltaleDNS instead, all you see is CoreDNS's address, unless CoreDNS adds each pod's address as an EDNS Client Subnet option (<code>rewrite edns0 subnet set 32 128</code> before <code>forward</code>) and TelltaleDNS trusts it (<code>[clients] trust_edns_ecs_from</code>, the narrowest network that holds CoreDNS's pods: any pod in it can claim any address). The API server being unreachable never affects answering: pods keep their last names, and the health level turns degraded after 15 minutes.</p></div>
 </section>
 
 <section id="cluster-dns">
