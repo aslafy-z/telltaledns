@@ -6,6 +6,9 @@
 //!
 //! REQ: FLT-006 (ADR-183) — the MAC step of the same function: a table of 2, 200 and 10,000
 //! entries (a Docker node, a home, a large site), read by a device named by its MAC.
+//!
+//! REQ: FLT-018 (ADR-216): the same function with a node group: an address no network holds takes
+//! the node's own group, a field of the table, next to the same table built for no node.
 
 // Made-up addresses from small counters; a bench's set-up may unwrap.
 #![allow(clippy::cast_possible_truncation, clippy::unwrap_used)]
@@ -16,7 +19,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use criterion::{Criterion, criterion_group, criterion_main};
 use telltale_config::Config;
 use telltale_policy::{
-    ClientTable, GroupOrigin, MacTable, Neighbors, Pod, Workload, WorkloadTable, Workloads,
+    ClientTable, GroupOrigin, MacTable, Neighbors, NodeIdentity, Pod, Workload, WorkloadTable,
+    Workloads,
 };
 
 fn table(n: u32) -> WorkloadTable {
@@ -178,5 +182,63 @@ fn identify_router_mac(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, identify, identify_mac, identify_router_mac);
+/// REQ: FLT-018 (ADR-216): an unknown address with a few group networks, none of which holds
+/// it, on a table built for no node (the address is in `default`) and on one built for a node
+/// that a group names (the address is in the node's group); and an address a network holds, which
+/// the node group doesn't touch.
+fn identify_node_group(c: &mut Criterion) {
+    let cfg = telltale_config::Loader::new()
+        .toml_str(
+            "bench.toml",
+            "[[group]]\nname = \"iot\"\nnetworks = [\"192.168.2.0/24\"]\n\
+             [[group]]\nname = \"lab\"\nnetworks = [\"192.168.5.0/24\", \"fd00:5::/64\"]\n\
+             [[group]]\nname = \"guests\"\nnetworks = [\"192.168.9.0/24\"]\n\
+             [[group]]\nname = \"aman\"\nnodes = [\"site:west\", \"kube:valinor\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let no_node = ClientTable::from_config(&cfg);
+    let node = ClientTable::for_node(
+        &cfg,
+        &NodeIdentity {
+            name: "telltale-resolver-5d8c7-x2k1q".into(),
+            kube_node: "valinor".into(),
+            ..NodeIdentity::default()
+        },
+    );
+    let neighbors = Neighbors::default();
+    let workloads = Workloads::none();
+    let unplaced = IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9));
+    let in_network = IpAddr::V4(Ipv4Addr::new(192, 168, 9, 20));
+    let mut g = c.benchmark_group("flt_018_identify_node_group");
+    g.bench_function("no node group, unplaced", |b| {
+        b.iter(|| {
+            let id = no_node.identify(black_box(unplaced), None, None, &neighbors, workloads);
+            no_node.group_ids(id)[0]
+        });
+    });
+    g.bench_function("node group, unplaced", |b| {
+        b.iter(|| {
+            let id = node.identify(black_box(unplaced), None, None, &neighbors, workloads);
+            node.group_ids(id)[0]
+        });
+    });
+    g.bench_function("node group, in a network", |b| {
+        b.iter(|| {
+            let id = node.identify(black_box(in_network), None, None, &neighbors, workloads);
+            node.group_ids(id)[0]
+        });
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    identify,
+    identify_mac,
+    identify_router_mac,
+    identify_node_group
+);
 criterion_main!(benches);

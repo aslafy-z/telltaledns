@@ -6,6 +6,10 @@
 //! → Kubernetes workload (FLT-017) → exact IP → most specific CIDR → the `default` group. All
 //! lookups are hash maps or a short prefix list built once per config, so identifying a
 //! client allocates nothing.
+//!
+//! REQ: FLT-018 (ADR-216). A device that none of these places in a group (no `[[client]]`
+//! entry's `groups`, no workload group, no network) takes the group of the node that answers
+//! it, before `default`. The node's group is found when the table is built.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -13,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
-use telltale_config::{BlockMode, Cidr, Config, EdeKind, GroupConfig, MatchKey};
+use telltale_config::{BlockMode, Cidr, Config, EdeKind, GroupConfig, MatchKey, NodeEntry};
 
 /// A client group (FLT-005).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,9 @@ pub struct Group {
     pub block: BlockPolicy,
     /// Networks whose devices belong to it (ADR-050).
     pub networks: Vec<Cidr>,
+    /// REQ: FLT-018 (ADR-216): the nodes whose otherwise unplaced devices belong to it, as
+    /// configured (`[[group]] nodes`).
+    pub nodes: Vec<Box<str>>,
     /// `#rrggbb`, when configured.
     pub color: Option<Box<str>>,
     /// REQ: FLT-012 (T7.9) — blocked services (IDs), compiled as `svc-<id>` lists.
@@ -289,9 +296,61 @@ pub struct Identity {
     /// Index into [`ClientTable::clients`], or `None` for an unknown device.
     pub client: Option<u16>,
     pub source: IdSource,
-    /// The group a device without groups of its own takes: its network's (ADR-050), or for
-    /// a Kubernetes workload the group its labels or map rules give (FLT-017).
+    /// The group a device without groups of its own takes: for a Kubernetes workload the group
+    /// its labels or map rules give (FLT-017), else its network's (ADR-050), else the group of
+    /// the node that answers it (FLT-018). `None`: the `default` group.
     pub net: Option<u16>,
+}
+
+/// REQ: FLT-018 (ADR-216): who a node is, for `[[group]] nodes`. The caller fills it when the
+/// configuration loads: this crate reads no environment and no file. An empty field matches no
+/// entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeIdentity {
+    /// `[node] name`, else the host name.
+    pub name: String,
+    /// The cluster node ID; empty outside a cluster.
+    pub node_id: String,
+    /// The cluster site.
+    pub site: String,
+    /// The Kubernetes node the pod runs on (`kube:<name>`); empty outside Kubernetes.
+    pub kube_node: String,
+}
+
+impl NodeIdentity {
+    /// REQ: FLT-018 (ADR-216): this node's own group among `groups`, and the entry that gives
+    /// it. The most specific matching entry wins: the node ID (one node), the name, the
+    /// Kubernetes node, then the site. Entries match exactly. Validation refuses one entry in
+    /// two groups; were it there, the first group in configuration order would have it.
+    fn group_among(&self, groups: &[Group]) -> Option<(u16, Box<str>)> {
+        groups
+            .iter()
+            .enumerate()
+            .flat_map(|(i, g)| g.nodes.iter().map(move |entry| (i, entry)))
+            .filter_map(|(i, entry)| {
+                let rank = match NodeEntry::parse(entry).ok()? {
+                    NodeEntry::Node(n) if n == self.node_id => 0,
+                    NodeEntry::Node(n) if n == self.name => 1,
+                    NodeEntry::Kube(n) if n == self.kube_node => 2,
+                    NodeEntry::Site(n) if n == self.site => 3,
+                    _ => return None,
+                };
+                Some((rank, u16::try_from(i).ok()?, entry))
+            })
+            .min_by_key(|(rank, ..)| *rank)
+            .map(|(_, group, entry)| (group, entry.clone()))
+    }
+}
+
+/// REQ: FLT-018 (ADR-216): what gives the group of a device that has none of its own and no
+/// workload group ([`ClientTable::net_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetFrom<'a> {
+    /// The most specific `[[group]] networks` entry that holds the address (ADR-050).
+    Network(Cidr),
+    /// No network holds it: the group of the node this table was built for, by this
+    /// `[[group]] nodes` entry.
+    Node(&'a str),
 }
 
 /// Where a MAC table entry came from (REQ: FLT-006, ADR-183).
@@ -532,6 +591,11 @@ pub struct ClientTable {
     /// Index of the `default` group, and its name for unknown clients.
     default_group: [u16; 1],
     default_names: Vec<Box<str>>,
+    /// REQ: FLT-018 (ADR-216): the group of the node this table was built for, which a device
+    /// that nothing else places takes before `default`.
+    node_group: Option<u16>,
+    /// The `[[group]] nodes` entry that gave `node_group`.
+    node_entry: Option<Box<str>>,
     /// REQ: FLT-015 — some group filters answer addresses (else the check is skipped).
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
@@ -555,6 +619,7 @@ impl Group {
             priority: g.priority,
             block: BlockPolicy::from_config(g),
             networks: g.networks.clone(),
+            nodes: g.nodes.iter().map(|n| n.as_str().into()).collect(),
             color: g.color.as_ref().map(|c| c.as_str().into()),
             services: g
                 .blocked_services
@@ -609,10 +674,19 @@ impl Group {
 }
 
 impl ClientTable {
-    /// Builds the table. The config is assumed validated (`telltale config check` rules);
-    /// unparseable keys and unknown groups are skipped.
-    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
+    /// The table for no node in particular: `[[group]] nodes` places nothing (tests, and tools
+    /// that answer for no node). A node builds its own with [`Self::for_node`].
     pub fn from_config(cfg: &Config) -> Self {
+        Self::for_node(cfg, &NodeIdentity::default())
+    }
+
+    /// Builds the table of the node `node`. The config is assumed validated (`telltale config
+    /// check` rules); unparseable keys and unknown groups are skipped.
+    ///
+    /// REQ: FLT-018 (ADR-216): the node's own group is found here, once per configuration, so
+    /// [`Self::identify`] reads one field for it.
+    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
+    pub fn for_node(cfg: &Config, node: &NodeIdentity) -> Self {
         let mut groups: Vec<Group> = cfg.group.iter().map(Group::from_config).collect();
         let default_idx = if let Some(i) = groups.iter().position(|g| &*g.name == "default") {
             i
@@ -623,6 +697,7 @@ impl ClientTable {
                 priority: i32::MIN,
                 block: BlockPolicy::default(),
                 networks: Vec::new(),
+                nodes: Vec::new(),
                 color: None,
                 services: Vec::new(),
                 safe_search: None,
@@ -642,6 +717,7 @@ impl ClientTable {
             .collect();
         let any_answers = groups.iter().any(|g| g.answers.is_some());
         let any_dns64 = groups.iter().any(|g| g.dns64.is_some());
+        let (node_group, node_entry) = node.group_among(&groups).unzip();
         let mut t = Self {
             by_id: HashMap::new(),
             by_mac: HashMap::new(),
@@ -658,6 +734,8 @@ impl ClientTable {
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
             default_names: vec!["default".into()],
+            node_group,
+            node_entry,
             clients: Vec::new(),
             groups: Vec::new(),
             any_answers,
@@ -766,11 +844,14 @@ impl ClientTable {
     ) -> Identity {
         let peer = peer.to_canonical();
         // A short scan (a home has a handful of networks), no allocation: query path.
+        // REQ: FLT-018 (ADR-216): no network holds the address: the node's own group, a field
+        // of the table.
         let net = self
             .group_nets
             .iter()
             .find(|(n, _)| n.contains(peer))
-            .map(|(_, g)| *g);
+            .map(|(_, g)| *g)
+            .or(self.node_group);
         let found = |client, source| Identity {
             client: Some(client),
             source,
@@ -840,6 +921,30 @@ impl ClientTable {
             .map(|(_, g)| *g)
     }
 
+    /// REQ: FLT-018 (ADR-216): the group of the node this table was built for, and the
+    /// `[[group]] nodes` entry that gives it.
+    pub fn node_group(&self) -> Option<(u16, &str)> {
+        self.node_group.zip(self.node_entry.as_deref())
+    }
+
+    /// REQ: FLT-018 (ADR-216): the name of the group of the node this table was built for.
+    pub fn node_group_name(&self) -> Option<&str> {
+        let (group, _) = self.node_group()?;
+        Some(&*self.groups.get(usize::from(group))?.name)
+    }
+
+    /// REQ: FLT-018 (ADR-216): the group a device at `ip` takes when it has none of its own and
+    /// no workload group, and what gives it: the most specific network, else this node. `None`:
+    /// the `default` group. Not for the query path (explain and the API).
+    pub fn net_from(&self, ip: IpAddr) -> Option<(u16, NetFrom<'_>)> {
+        let ip = ip.to_canonical();
+        self.group_nets
+            .iter()
+            .find(|(n, _)| n.contains(ip))
+            .map(|(n, g)| (*g, NetFrom::Network(*n)))
+            .or_else(|| self.node_group().map(|(g, e)| (g, NetFrom::Node(e))))
+    }
+
     /// Group indices for an identity, highest priority first.
     pub fn group_ids(&self, id: Identity) -> &[u16] {
         match self.client(id) {
@@ -881,7 +986,7 @@ impl ClientTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workloads::Workloads;
+    use crate::workloads::{GroupOrigin, Pod, Workload, WorkloadTable, Workloads};
 
     // REQ: FLT-005 (ADR-050) — VLANs as groups.
     #[test]
@@ -1493,6 +1598,333 @@ match = [\"192.168.1.30\"]
         assert_eq!(
             who(&t, "192.168.1.30", None, None, &n),
             ("tv".into(), IdSource::Ip)
+        );
+    }
+
+    fn for_node(toml: &str, node: &NodeIdentity) -> ClientTable {
+        let cfg: Config = telltale_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        ClientTable::for_node(&cfg, node)
+    }
+
+    fn on_kube(kube_node: &str) -> NodeIdentity {
+        NodeIdentity {
+            name: "telltale-resolver-5d8c7-x2k1q".into(),
+            kube_node: kube_node.into(),
+            ..NodeIdentity::default()
+        }
+    }
+
+    fn group_at(t: &ClientTable, ip: &str, w: &Workloads) -> String {
+        let id = t.identify(addr(ip), None, None, &Neighbors::default(), w);
+        let names = t.group_names(id);
+        assert_eq!(names.len(), 1, "{ip}: {names:?}");
+        assert_eq!(*names[0], *t.primary_group(id).name, "{ip}");
+        assert_eq!(
+            t.group_ids(id),
+            [t.group_id(&names[0]).unwrap()].as_slice(),
+            "{ip}"
+        );
+        names[0].to_string()
+    }
+
+    fn pods(entries: &[(&str, Option<&str>)]) -> Workloads {
+        let workloads = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (ip, group))| {
+                let name = format!("app{i}");
+                Workload {
+                    namespace: "media".into(),
+                    kind: "deploy".into(),
+                    text: Workload::text_of("media", "deploy", &name).into(),
+                    name: name.into(),
+                    key: [u8::try_from(i + 1).unwrap(); 16],
+                    group: group.map(Into::into),
+                    origin: group.map_or(GroupOrigin::None, |_| GroupOrigin::PodLabel),
+                    pods: vec![Pod {
+                        name: format!("app{i}-0").into(),
+                        ips: vec![addr(ip)],
+                        deleted_s: None,
+                    }],
+                    labels: Vec::new(),
+                }
+            })
+            .collect();
+        let w = Workloads::default();
+        w.replace(WorkloadTable::new(workloads));
+        w
+    }
+
+    const SITES: &str = r#"
+[[group]]
+name = "kids"
+priority = 10
+
+[[group]]
+name = "media"
+
+[[group]]
+name = "lan"
+networks = ["192.168.2.0/24"]
+
+[[group]]
+name = "aman"
+nodes = ["kube:valinor"]
+
+[[client]]
+name = "tablet"
+match = ["10.0.0.5"]
+groups = ["kids"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.6"]
+
+[[client]]
+name = "printer"
+match = ["192.168.2.9"]
+"#;
+
+    // REQ: FLT-018 (ADR-216): what places a device keeps its order: a `[[client]]` entry's own
+    // groups, a workload's group, the most specific network. The node's group is the step before
+    // `default`: it places an unknown address no network holds, and a workload no rule places.
+    #[test]
+    fn flt_018_node_group_is_the_step_before_default() {
+        let t = for_node(SITES, &on_kube("valinor"));
+        let w = pods(&[
+            ("10.42.0.1", Some("media")),
+            ("10.42.0.2", None),
+            ("192.168.2.77", None),
+            ("10.42.0.3", Some("gone")),
+        ]);
+        let none = Workloads::none();
+        assert_eq!(group_at(&t, "10.0.0.5", none), "kids", "its own groups");
+        assert_eq!(group_at(&t, "10.42.0.1", &w), "media", "the workload's");
+        assert_eq!(group_at(&t, "192.168.2.50", none), "lan", "its network's");
+        assert_eq!(
+            group_at(&t, "192.168.2.77", &w),
+            "lan",
+            "a pod in a network"
+        );
+        assert_eq!(group_at(&t, "10.9.9.9", none), "aman", "the node's");
+        assert_eq!(group_at(&t, "::ffff:10.9.9.9", none), "aman");
+        assert_eq!(group_at(&t, "fd00::9", none), "aman");
+        assert_eq!(
+            group_at(&t, "10.42.0.2", &w),
+            "aman",
+            "a pod nothing places"
+        );
+        assert_eq!(
+            group_at(&t, "10.42.0.3", &w),
+            "aman",
+            "a workload whose group is not configured"
+        );
+        // An unknown device stays unknown: only its group changes.
+        let id = t.identify(addr("10.9.9.9"), None, None, &Neighbors::default(), none);
+        assert_eq!((id.client, id.source), (None, IdSource::Default));
+        assert_eq!(id.net, t.group_id("aman"));
+        // On another node, and for no node in particular, the same addresses are in `default`.
+        for other in [
+            for_node(SITES, &on_kube("mordor")),
+            from_toml(SITES),
+            for_node(SITES, &NodeIdentity::default()),
+        ] {
+            assert_eq!(other.node_group(), None);
+            assert_eq!(group_at(&other, "10.9.9.9", none), "default");
+            assert_eq!(group_at(&other, "10.42.0.2", &w), "default");
+            assert_eq!(group_at(&other, "10.0.0.5", none), "kids");
+            assert_eq!(group_at(&other, "192.168.2.50", none), "lan");
+            assert_eq!(group_at(&other, "10.42.0.1", &w), "media");
+        }
+    }
+
+    // REQ: FLT-018 (ADR-216): a `[[client]]` entry without `groups` takes its network's group,
+    // else the node's, however it is recognized; one with `groups` keeps them.
+    #[test]
+    fn flt_018_a_client_without_groups_takes_the_node_group() {
+        let toml = format!(
+            "{SITES}
+[[client]]
+name = \"phone\"
+match = [\"aa:bb:cc:dd:ee:02\", \"id:phone\"]
+"
+        );
+        let t = for_node(&toml, &on_kube("valinor"));
+        let none = Workloads::none();
+        assert_eq!(group_at(&t, "10.0.0.6", none), "aman", "tv, by address");
+        assert_eq!(
+            group_at(&t, "192.168.2.9", none),
+            "lan",
+            "printer, by address"
+        );
+        let n = Neighbors::default();
+        n.replace([(addr("10.7.7.7"), PHONE), (addr("192.168.2.60"), PHONE)]);
+        let names = |ip: &str, id: Option<&str>| {
+            let who = t.identify(addr(ip), id, None, &n, none);
+            assert_eq!(t.client(who).unwrap().name.as_ref(), "phone");
+            t.group_names(who)[0].to_string()
+        };
+        assert_eq!(
+            names("10.7.7.7", None),
+            "aman",
+            "by MAC, outside every network"
+        );
+        assert_eq!(names("192.168.2.60", None), "lan", "by MAC, inside one");
+        assert_eq!(names("172.16.0.1", Some("phone")), "aman", "by client ID");
+        let elsewhere = for_node(&toml, &on_kube("mordor"));
+        assert_eq!(group_at(&elsewhere, "10.0.0.6", none), "default");
+    }
+
+    const BY_ENTRY: &str = r#"
+[[group]]
+name = "by-site"
+nodes = ["site:west"]
+
+[[group]]
+name = "by-kube"
+nodes = ["kube:valinor"]
+
+[[group]]
+name = "by-name"
+nodes = ["pi-attic"]
+
+[[group]]
+name = "by-id"
+nodes = ["n-7f3a9c"]
+"#;
+
+    // REQ: FLT-018 (ADR-216): when a node matches several groups the most specific entry wins,
+    // whatever the order of the groups: its node ID, its name, then `kube:`, then `site:`.
+    #[test]
+    fn flt_018_most_specific_node_entry_wins() {
+        let reversed: String = {
+            let mut blocks: Vec<&str> = BY_ENTRY.split("\n\n").collect();
+            blocks.reverse();
+            blocks.join("\n\n")
+        };
+        let me = |name: &str, node_id: &str, kube_node: &str, site: &str| NodeIdentity {
+            name: name.into(),
+            node_id: node_id.into(),
+            site: site.into(),
+            kube_node: kube_node.into(),
+        };
+        for (node, group, entry) in [
+            (
+                me("pi-attic", "n-7f3a9c", "valinor", "west"),
+                "by-id",
+                "n-7f3a9c",
+            ),
+            (me("pi-attic", "", "valinor", "west"), "by-name", "pi-attic"),
+            (
+                me("pi-attic", "n-other", "valinor", "west"),
+                "by-name",
+                "pi-attic",
+            ),
+            (
+                me("pod-1", "n-other", "valinor", "west"),
+                "by-kube",
+                "kube:valinor",
+            ),
+            (
+                me("pod-1", "n-other", "mordor", "west"),
+                "by-site",
+                "site:west",
+            ),
+            (me("pod-1", "n-other", "", "west"), "by-site", "site:west"),
+        ] {
+            for toml in [BY_ENTRY, reversed.as_str()] {
+                let t = for_node(toml, &node);
+                assert_eq!(
+                    t.node_group(),
+                    Some((t.group_id(group).unwrap(), entry)),
+                    "{node:?}"
+                );
+                assert_eq!(
+                    group_at(&t, "10.9.9.9", Workloads::none()),
+                    group,
+                    "{node:?}"
+                );
+            }
+        }
+        let t = for_node(BY_ENTRY, &me("pod-1", "n-other", "mordor", "east"));
+        assert_eq!(t.node_group(), None);
+        assert_eq!(group_at(&t, "10.9.9.9", Workloads::none()), "default");
+    }
+
+    // REQ: FLT-018 (ADR-216): entries match exactly and only what they name: case matters, a
+    // bare entry is a name or node ID (never a site or a Kubernetes node), a prefix matches its
+    // own field, and a field the node doesn't have matches nothing. An entry no node matches
+    // places nothing.
+    #[test]
+    fn flt_018_node_entries_match_exactly_and_unmatched_ones_place_nothing() {
+        let toml = r#"
+[[group]]
+name = "a"
+nodes = ["kube:Valinor", "west", "site:valinor", "kube:west", "kube:gone", "PI-ATTIC"]
+"#;
+        for node in [
+            NodeIdentity {
+                name: "pi-attic".into(),
+                node_id: "n-7f3a9c".into(),
+                site: "west".into(),
+                kube_node: "valinor".into(),
+            },
+            NodeIdentity::default(),
+        ] {
+            let t = for_node(toml, &node);
+            assert_eq!(t.node_group(), None, "{node:?}");
+            assert_eq!(group_at(&t, "10.9.9.9", Workloads::none()), "default");
+        }
+        // The same text under the right prefix does match.
+        let t = for_node(
+            "[[group]]\nname = \"a\"\nnodes = [\"site:west\"]\n",
+            &NodeIdentity {
+                site: "west".into(),
+                ..NodeIdentity::default()
+            },
+        );
+        assert_eq!(
+            t.node_group(),
+            Some((t.group_id("a").unwrap(), "site:west"))
+        );
+        assert_eq!(t.groups()[0].nodes, vec![Box::<str>::from("site:west")]);
+    }
+
+    // REQ: FLT-018 (ADR-216): where the group below a device's own and a workload's comes from:
+    // the network that holds the address (and which one), else the node's own group (and the
+    // entry that matched), else nothing (`default`).
+    #[test]
+    fn flt_018_net_from_names_the_network_or_the_node_entry() {
+        let t = for_node(SITES, &on_kube("valinor"));
+        let lan = t.group_id("lan").unwrap();
+        let aman = t.group_id("aman").unwrap();
+        assert_eq!(
+            t.net_from(addr("192.168.2.50")),
+            Some((
+                lan,
+                NetFrom::Network(Cidr::parse("192.168.2.0/24").unwrap())
+            ))
+        );
+        assert_eq!(
+            t.net_from(addr("::ffff:192.168.2.50")).map(|(g, _)| g),
+            Some(lan)
+        );
+        assert_eq!(
+            t.net_from(addr("10.9.9.9")),
+            Some((aman, NetFrom::Node("kube:valinor")))
+        );
+        assert_eq!(t.network_group(addr("10.9.9.9")), None, "networks only");
+        assert_eq!(t.node_group(), Some((aman, "kube:valinor")));
+        let elsewhere = for_node(SITES, &on_kube("mordor"));
+        assert_eq!(elsewhere.net_from(addr("10.9.9.9")), None);
+        assert_eq!(
+            elsewhere.net_from(addr("192.168.2.50")).map(|(g, _)| g),
+            Some(lan)
         );
     }
 }
