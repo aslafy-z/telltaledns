@@ -73,6 +73,7 @@
     <li class="step"><h3>MAC address</h3><p>From the kernel's neighbor table, or from a router you trust to pass it along. Survives DHCP changes and IPv6 privacy addresses.</p></li>
     <li class="step"><h3>IP address</h3><p>An exact address named in a <code>[[client]]</code> entry.</p></li>
     <li class="step"><h3>Network</h3><p>The group that owns the most specific matching network, such as a VLAN's <code>/24</code>.</p></li>
+    <li class="step"><h3>Node</h3><p>For sites that share one private range behind one cluster: the group that names the node that answered, by its name, its Kubernetes node (<code>kube:valinor</code>), or its site (<code>site:west</code>).</p></li>
     <li class="step"><h3>Default</h3><p>Everything else gets the <code>default</code> group.</p></li>
   </ol>
   <p class="muted">Not sure what an address is? The Clients page says what it looks like ("Looks like a Roku player"), from its maker, the name it announces, and the domains it talks to. Give a group the kinds of device it's for, such as cameras and plugs, and new ones of that kind get it suggested. Nothing moves until you say so.</p>
@@ -132,7 +133,7 @@ upstreams = "privacy"</code></pre>
     <div class="card"><h3>Query log</h3><p>A group chip on every row and a <b>Group</b> filter. <b>Why?</b> names the list and line that decided.</p></div>
     <div class="card"><h3>One-line analytics</h3><p><code>from -24h | where group = Kids | top 10 upstream</code> with <a href="agents.html#vqlog">vqlog</a>, or the <code>group</code> label on metrics.</p></div>
   </div>
-  <p class="muted">In a cluster, groups are shared configuration, so every node puts a device in the same group. Devices must reach TelltaleDNS with their own addresses for their network to count: route the VLANs to it rather than through a forwarder that rewrites them.</p>
+  <p class="muted">In a cluster, groups are shared configuration, so every node puts a device in the same group. The one exception is a group that names nodes: it takes the devices nothing else places from the nodes it names, so two sites on the same range each get <a href="guide-devices.html#sites">their own group</a>. Devices must reach TelltaleDNS with their own addresses for their network to count: route the VLANs to it rather than through a forwarder that rewrites them.</p>
   <div class="cta">
     <a class="btn primary" href="guide-devices.html">Guide: groups, devices, and VLANs</a>
     <a class="btn" href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#groups-and-devices">Groups documentation</a>

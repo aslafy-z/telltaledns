@@ -333,6 +333,7 @@ the chart's schema rejects a mistyped value with its path.
 - **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict.
 - **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted).
 - **Configuration**: `config:` is merged after the chart's own settings (listeners, data directory, ports): upstreams, lists, groups, `[auth.oidc]`, everything in `docs/configuration.md`.
+- **A group per Kubernetes node**: `nodes = ["kube:<node>"]` on a `[[group]]` (under `config:`) gives the devices that nothing else places the group of the Kubernetes node whose pod answered them: for sites that share one private range, each with its own Kubernetes node. `<node>` is the Kubernetes node's name (`kubectl get nodes`), which the chart passes to every pod, controller and resolvers alike (`TELLTALE_KUBE_NODE`, from the pod's `spec.nodeName`). In `mode: scaled` every pod of a release has the same site (`cluster.site`), so `site:` names them all at once, and a resolver pod gets a new name with every rollout, so `kube:` is the entry that lasts. See [Groups by node](#groups-by-node-sites-that-share-one-range).
 - **Secrets**: `auth.bootstrapAdmin.existingSecret` creates the first admin (keys `username` and `password` or `password-hash`); `secretMounts` mounts Secrets at `/etc/telltale-secrets/<name>` (for example an OIDC `client_secret_file`).
 - **Monitoring**: `serviceMonitor.enabled`, `prometheusRule.enabled` (down, all upstreams down, SERVFAIL rate, lists whose last good copy is over 48 hours old and whose latest refresh failed, lists that have never loaded, dropped telemetry, masked client IPs, device anomalies), and `grafanaDashboard.enabled` (a ConfigMap for the Grafana sidecar).
 - **`networkPolicy.enabled`** limits who may query (`dnsFrom`), reach the UI (`apiFrom`), and scrape (`metricsFrom`).
@@ -525,7 +526,8 @@ NXDOMAIN: that's how Kubernetes searches, and the traffic map shows it as it is.
 3. the first matching rule of `kubernetes.map` (`[{namespace: "media*", group: "iot"}]`, with
    optional `kind` and `name`), or one made in the UI;
 4. `kubernetes.defaultGroup`;
-5. otherwise its network's group, or `default`, like any device you haven't named.
+5. otherwise its network's group, the group of the node that answers it (`[[group]] nodes`), or
+   `default`, like any device you haven't named.
 
 A label naming a group that doesn't exist is logged once and ignored. Labels take effect within
 seconds, on every node, with no configuration change. Everything a group does then applies to
@@ -1172,10 +1174,11 @@ groups = ["kids"]
 
 [[client]]
 name = "Office"
-match = ["10.0.5.0/24"]                  # no groups: its network's group, else "default"
+match = ["10.0.5.0/24"]                  # no groups: its network's group, else its node's, else "default"
 ```
 - A device in several groups gets every list of all of them. Other settings, such as block mode, come from its highest-priority group.
 - **How a query's device is recognized,** first match wins: client ID (`id:…`, from the DoH URL path `/dns-query/<id>` or the DoT/DoH server name `<id>.dns.example.com`) → MAC address, from a trusted router's EDNS option or from the MAC table (the kernel's neighbor table, then the MAC addresses your routers report: see below) → exact IP → the most specific CIDR → `default`.
+- **Which groups a recognized device gets,** first match wins: the `groups` of its `[[client]]` entry → for a pod, its workload's group ([Kubernetes workloads as devices](#kubernetes-workloads-as-devices)) → the group of the most specific network that holds its address ([Groups for your networks](#groups-for-your-networks-vlans)) → the group of the node that answered the query ([Groups by node](#groups-by-node-sites-that-share-one-range)) → `default`. A `[[client]]` entry without `groups` names the device and leaves the later steps to place it.
 - **MAC addresses** survive DHCP changes and IPv6 privacy addresses, which makes them the most dependable key for a home network. Where a query's MAC address comes from, in this order (the first that has one for the address wins):
   1. **The kernel's neighbor table** (ARP and IPv6 NDP), read every 60 s (`[clients] neighbor_refresh_secs`) while `[clients] neighbor_table` is on (the default). It only holds devices on the node's own subnets, and only with host networking (as on a Pi): in a container's bridge network or a Kubernetes pod, every query appears to come from the gateway.
   2. **The MAC addresses this node's routers report** ([Names from your router](#names-from-your-router-unifi-opnsense-fritzbox)): UniFi's connected clients, OPNsense's DHCP leases, a FRITZ!Box's active hosts in its `client_subnets`.
@@ -1223,7 +1226,8 @@ networks = ["192.168.10.0/24"]
 - **Which group a device gets:** the group of the most specific matching network. A
   `[[client]]` entry with its own `groups` still wins. Naming a device (in the UI or with a
   `[[client]]` entry without `groups`) keeps it in its network's group. Devices outside every
-  network are in `default`.
+  network are in the group of the node that answered them, when a group names that node
+  ([next section](#groups-by-node-sites-that-share-one-range)), else in `default`.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
 - **A network belongs to one group:** the same CIDR in two groups is a configuration error.
@@ -1238,7 +1242,114 @@ networks = ["192.168.10.0/24"]
   - the metric `telltale_group_queries_total{group,status}`, a series for each group.
 - **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
-  the same way.
+  the same way. The one exception is a group's `nodes` (next section), which is there to tell
+  nodes apart.
+
+### Groups by node (sites that share one range)
+A network group tells devices apart by their addresses. That stops working when two sites use
+the same private range (`192.168.1.0/24` at both, say) behind one cluster: their devices look
+alike, no network can separate them, and they all land in `default`. The node that answers a
+query does know which site it serves. So a group can name **nodes**, and a device that nothing
+else places takes the group of the node that answered it:
+```toml
+[[group]]
+name = "aman"
+nodes = ["kube:valinor"]      # the pods on the Kubernetes node "valinor"
+lists = ["hagezi-pro"]
+
+[[group]]
+name = "beleriand"
+nodes = ["site:beleriand"]    # every node of the cluster site "beleriand"
+lists = ["hagezi-pro", "family-extra"]
+
+[[group]]
+name = "numenor"
+nodes = ["pi-numenor"]        # one node, by its name (or by its node ID)
+```
+- **When it helps:** one cluster serves several sites, and each site's devices reach their own
+  node. Either a native node at each site (a Pi), or pods on a Kubernetes node at each site
+  behind a LoadBalancer with `externalTrafficPolicy: Local`, which hands a query only to the pods
+  of the Kubernetes node that received it. Sites with ranges of their own don't need it: give
+  each a network group.
+- **The three kinds of entry:**
+
+  | Entry | Names |
+  |---|---|
+  | `pi-numenor` (no prefix) | one node, by its name (`[node] name`, else the host name) or by its cluster node ID, in full (`telltale cluster status` prints it; the Cluster page shows its first 8 characters and the whole ID on hover) |
+  | `kube:<name>` | the pods that run on that Kubernetes node (the name `kubectl get nodes` shows). The pod learns it from the `TELLTALE_KUBE_NODE` variable, which the Helm chart sets from `spec.nodeName`; a manifest of your own has to set it too |
+  | `site:<name>` | every node of that cluster site: the site the node created or joined the cluster with (`--site`, by default `[cluster] site`); on a node in no cluster, `[cluster] site` |
+
+  Entries match exactly, and case matters: `kube:Valinor` doesn't name `valinor`. `[cluster] site`
+  is `default` until you set it, so `site:default` names every node that never set a site.
+- **The most specific entry wins** when a node matches several groups: its node ID, then its
+  name, then `kube:`, then `site:`. So `site:` can give a whole site one group while one node of
+  it, named on its own, gets another.
+- **It only places devices that nothing else places.** A `[[client]]` entry's own `groups`, a
+  workload's group and a network's group all still win. The node's group is the step just before
+  `default`: it takes a device outside every network, a `[[client]]` entry without `groups`,
+  and a Kubernetes workload that no label or rule places. A device is recognized the same way
+  (an unknown address stays an unknown device); only its group changes.
+- **An entry belongs to one group.** The same entry in two groups, or twice in one, is a
+  configuration error that names both groups. So are an empty entry, a prefix without a name
+  (`site:`), a space at either end of an entry or right after a prefix (`site: west`), and any
+  other prefix (`rack:7`). A name may hold spaces (`site:west wing`). A node whose name has a
+  colon can only be named by its node ID.
+- **An entry that matches no node is accepted,** because every node checks the same shared
+  configuration and resolver pods come and go. Check the spelling: a mistyped entry places
+  nothing and says nothing. A node that a group names logs it at each configuration load
+  (`devices that nothing else places take this node's group`, with the group and the entry).
+- **A site's internal names.** Routes can match the site's group, in shared configuration. To send
+  `corp.example` to the server at the site `aman`, for that site's devices only:
+  ```toml
+  [[upstream]]
+  name = "aman-dc"
+  url = "udp://192.168.1.10"
+
+  [[upstream_group]]
+  name = "aman-internal"
+  members = ["aman-dc"]
+
+  [[route]]
+  match_suffix = ["corp.example"]
+  match_group = ["aman"]
+  upstream_group = "aman-internal"
+  ```
+  Devices in other groups resolve the name like any other. The upstream is shared like the
+  route, so every node checks it ([the health check of a forward](#routing-conditional-forwarding)):
+  a node that can't reach the server shows that upstream group as down.
+- **What Explain and the query log show.** Every query-log row carries the group it was answered
+  with, so a site's rows have its group's chip and the **Group** filter, the Groups page and
+  `telltale_group_queries_total{group,status}` split the traffic by site. Explain answers for the node
+  that runs it, says when the group is that node's own, and names the entry that matched:
+  ```sh
+  telltale explain ads.example.com --client 192.168.1.50 -c telltale.toml
+  # ads.example.com A from 192.168.1.50
+  # client   unknown device; groups: aman (this node's group, by `kube:valinor` in its nodes)
+  ```
+  The API's `GET /api/v1/explain` has the entry in `client.nodeEntry`. `GET /api/v1/groups`
+  returns each group's `nodes`, and a device's `groupsFrom` is `node` when its group is the
+  group of the node that answered the request. Another node may place the same address in its
+  own group: ask the node that serves the device.
+- **A device that can reach two nodes** of different groups (a second DNS server at another
+  site) is in the group of whichever node answers, unless a `[[client]]` entry or a network
+  places it.
+- **Trying a change against logged traffic** ([what-if](#trying-a-change-against-yesterdays-traffic))
+  also answers for the node that runs it. A logged query that no `[[client]]` entry and no
+  network places keeps the group it was logged with, so rows another node answered stay in that
+  node's group. An unknown device's row logged with `default`, or with the group of the node
+  that runs the simulation, is decided again for that node, so a change to a group's `nodes`
+  shows on them. Two limits: on a controller, rows that resolver pods no group names logged
+  with `default` are decided with the controller's own group, and a row logged under a group
+  the node had before an earlier `nodes` change keeps that group.
+- **In a cluster, upgrade every member first.** `nodes` is shared configuration and travels with
+  its group. A node on an earlier version doesn't know the key: it refuses a shared
+  configuration that sets it (`shared configuration: unknown field …`) and keeps serving the last
+  one it had. A group without `nodes` is shared without the key, so nothing changes until you
+  set it. Once it is set, don't roll a resolver pod back to an earlier version: a new pod has no
+  earlier configuration to keep and never turns ready.
+- **In the UI:** Groups → Manage groups → Edit → **Nodes** (in the Advanced view), one entry per
+  line. The group's card lists its nodes.
+- **No cost per query:** each node works out its own group once, when a configuration loads.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
@@ -1772,6 +1883,7 @@ telltale explain ad.doubleclick.net --client 192.168.1.50 -c telltale.toml
 - Options: `-t AAAA` for another query type, `--mac aa:bb:cc:dd:ee:ff` or `--client-id` to explain for a device recognized that way, and `--json` for the same data as JSON (the format the API's `GET /api/v1/explain` returns).
 - **Recognized by a MAC address:** `identified by` says how: `neighbor_mac` (a MAC the kernel's neighbor table, or `--mac`, gave) or `router_mac` (a MAC a router reported, this node's or another full member's). The API's `GET /api/v1/explain` also says where the MAC comes from, in `client.macFrom`: `given` (the request's), `neighbor`, `router` or `peer`. `client.mac` and `client.macFrom` are shown only to a caller who may read the devices (a person signed in with a session or an API token of any role, or an agent token with `config:read` that isn't restricted to a group; a display session isn't one), unless the caller gave the MAC, and not at query-log privacy level 2 and above (another reason the MAC can be missing: the caller may not read the devices there, or the node's level hides clients). The command line reads the kernel's neighbor table only, and has no router lists: for a device a router recognizes, ask the server (`GET /api/v1/explain`, or the UI's Explain).
 - `GET /api/v1/clients/{address}/identity` (and the agent tool `identify_device`) says how an address is recognized now, in `recognition`: the device, how, and the MAC a device at that address could be named by (`mac`, `macFrom`, `macShared`, `macRandomized`). The MAC is shown only to a caller who may read the devices (the same rule as for explain), `macShared` is true when a router reports the MAC at more than one address or the node's own neighbor table holds it at more than one, and `recognition` is left out at query-log privacy level 2 and above. When a router's entry for the address reaches the node but no MAC is offered, `macWithheld` says why (`router_stale`, `router_uncertain`, `unusable_mac`, `member_withheld` or `router_macs_off`, as [Naming devices in the UI](#naming-devices-in-the-ui) explains); it says that a router lists the address, so it goes only to a caller who may read the devices, as the MAC does. `macRandomized` (a made-up Wi-Fi address) is shown with `device` and `identifiedBy` to every caller who may read identities, including one who may not read MACs: one bit that names no device and no MAC.
+- **A group from the node:** when nothing else places the device and a group's `nodes` names the node that runs the explanation, the `client` line says so and names the entry (``groups: aman (this node's group, by `kube:valinor` in its nodes)``), a note repeats it, and the API has the entry in `client.nodeEntry`. Another node of the cluster may place the same address in its own group: see [Groups by node](#groups-by-node-sites-that-share-one-range).
 - `-` marks rules from lists the device's groups don't use, so you can see what another group would get. `!` after `allow`/`block` marks `$important` rules.
 - It reads the config and the data directory (the newest compiled snapshot and the stored lists), so it works whether or not the server is running. A server that hasn't loaded the newest snapshot yet may still be using the previous one.
 - Line numbers come from the stored copy of each list. If a list was downloaded again after the snapshot was compiled, the output says so.
@@ -1803,7 +1915,7 @@ Explain answers for one name. A simulation answers for a whole change: before yo
 How it works, and its limits:
 - **Only the change is compiled.** The running filter is reused. Lists the change adds or edits are compiled on the side, in a temporary snapshot that is removed afterwards, and their matches are merged with the running ones by the usual precedence. A list being removed simply stops taking part.
 - **What is decided again:** who may query, local records and zones, quick rules (at each query's own time), schedules (likewise), list rewrites, the lists, the AAAA filter, group rewrites and safe search, and the upstream group a query would go to. Rate-limited, malformed, and dropped queries never reached those steps and count as unchanged. A pause of blocking isn't replayed: both sides are decided as if nothing were paused.
-- **Devices** are recognized again by address. A device that was recognized by its MAC address or client ID when it asked keeps the group its queries were logged with, and the result notes it. A quick rule for a device named only by its MAC address (no address among its keys) isn't counted for it, because the log holds the address a query came from, not the MAC the device was recognized by.
+- **Devices** are recognized again by address. A device that was recognized by its MAC address or client ID when it asked keeps the group its queries were logged with, and the result notes it. So does a query answered under a node's group ([Groups by node](#groups-by-node-sites-that-share-one-range)) when another node decides it again, such as a controller replaying its resolver pods' logs; an unknown device's query logged with `default`, or with the group of the node that runs the simulation, that no network places is decided again for that node. A quick rule for a device named only by its MAC address (no address among its keys) isn't counted for it, because the log holds the address a query came from, not the MAC the device was recognized by.
 - **Bounds:** one simulation runs at a time per node (a second one gets `409 simulation_busy`, retry in a few seconds). Each node reads at most `[simulate] max_rows` queries, newest first, for at most `max_secs` seconds, at background priority; past either bound the answer says `partial`. The window is at most 7 days.
 - **Clusters:** every node replays its own log, and a controller also replays the logs its resolver pods ship to it. The counts are added up, and a node that didn't answer is listed in `missingNodes`.
 - **Local files:** a simulation run by someone who isn't an administrator can name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an upstream's `tls_ca`, `tls_client_cert` and `tls_client_key`) and plugin upstreams that the configuration in effect already names. Anything else is refused before it's read: `POST /api/v1/simulate` answers 422 naming the field, and a dry run's simulation answers `"available": false, "reason": "local_file"` (the dry run itself is unchanged). An administrator's simulation is unchanged (ADR-180).
@@ -4024,7 +4136,7 @@ Resources read the same REST routes with the agent's token, so scopes apply: a p
 | `plan_set_local_name`, `plan_remove_local_name` | answer a local name with your own records, or stop | `config:write:records` |
 | `plan_forward_domain` | send a domain to other DNS servers | `config:write:forwards` |
 | `plan_add_list` | add a filter list (URL or inline rules) | `config:write:lists` |
-| `plan_update_group` | change a group's networks, lists, blocked answer, priority, or schedules | `config:write:groups` (+ `config:read`) |
+| `plan_update_group` | change a group's networks, nodes, lists, blocked answer, priority, or schedules | `config:write:groups` (+ `config:read`) |
 | `plan_set_schedule` | make or change a weekly schedule (a bedtime, extra lists, blocked services) | `config:write:groups` |
 | `plan_set_anomaly_mute`, `plan_remove_anomaly_mute` | mute kinds of device anomaly for devices or groups (at least one device or group and one kind; give a note and prefer an end time), or remove the mute | `config:write:anomalies` (+ `config:read`) |
 | `plan_set_ratelimit` | change the per-client rate limit (queries per window, the action, exempt addresses, how clients are grouped) | `config:write:ratelimit` (+ `config:read`) |

@@ -72,7 +72,8 @@ A workload's group is the first that applies:
 3. the first matching `[[kubernetes.map]]` rule: `{ namespace = "media*", group = "iot" }` (glob on
    namespace; optional `kind`);
 4. `[kubernetes] default_group` if set;
-5. otherwise no group: the pod falls to its network group (ADR-050) or `default`, as any unknown device.
+5. otherwise no group: the pod falls to its network group (ADR-050), the group of the node that
+   answers it (`[[group]] nodes`, FLT-018, ADR-216) or `default`, as any unknown device.
 A group that doesn't exist is logged once per (label value) and treated as unset. Changing a label takes
 effect on the next watch event (seconds), with **no configuration version and no replication**: the
 workload table is node-local operational state like the neighbor table, distributed by the controller

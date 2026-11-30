@@ -66,6 +66,23 @@ name = "manual-allow"
 kind = "allow"
 rules = ["@@||cdn.example.com^"]
 
+# Client groups decide which lists apply to which devices (docs/running.md, "Groups and devices").
+# A group can own networks: every device on them belongs to it.
+# [[group]]
+# name = "iot"
+# networks = ["192.168.30.0/24"]
+# lists = ["hagezi-pro"]
+#
+# One cluster, several sites on the same private range: a group can name the cluster nodes whose
+# otherwise unplaced devices belong to it. An entry is a node's name or node ID, "kube:<name>"
+# (the Kubernetes node a pod runs on), or "site:<name>" (the node's cluster site). A device's
+# own groups, a workload's group and a network's group still win: this is the step before
+# "default". Shared across a cluster, so set it once every member is upgraded.
+# [[group]]
+# name = "aman"
+# nodes = ["kube:valinor"]
+# lists = ["hagezi-pro"]
+
 [cache]
 max_bytes = "32MiB"
 max_ttl = 86400

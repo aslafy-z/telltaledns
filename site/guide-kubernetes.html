@@ -86,6 +86,7 @@ kubectl -n telltale get svc telltale-dns     # EXTERNAL-IP: hand this out in DHC
   <ul>
     <li><b>Or answer on the node itself:</b> <code>hostNetwork: true</code> binds port 53 of the node (no LoadBalancer, and MAC addresses are visible). On Ubuntu nodes, turn off systemd-resolved's stub listener first.</li>
     <li>If every query seems to come from a few addresses, the web UI says <b>Client IPs appear masked</b>. The usual cause is <code>externalTrafficPolicy: Cluster</code>.</li>
+    <li><b>Sites that share one private range:</b> with <code>Local</code>, a query stays on the Kubernetes node that received it, so a group can take the devices that nothing else places by that node: <code>nodes = ["kube:&lt;node&gt;"]</code> on a <code>[[group]]</code> under <code>config:</code>. <code>&lt;node&gt;</code> is the Kubernetes node's name (<code>kubectl get nodes</code>), which the chart passes to every pod. In <code>mode: scaled</code> every pod of a release has the same site (<code>cluster.site</code>), so <code>site:</code> names them all. See <a href="guide-devices.html#sites">Sites that share one range</a>.</li>
   </ul>
 </section>
 
@@ -195,7 +196,7 @@ service:
     clusterIP: 10.43.0.53</code></pre>
     The controller gets a token that can only read pods and namespaces; resolver pods get none.</li>
     <li class="step"><b>Send the pods' DNS to TelltaleDNS</b>: one workload first, then the whole cluster through the kubelet. The <a href="#cluster-dns">next section</a> walks through it.</li>
-    <li class="step"><b>Group them.</b> Label a namespace (<code>kubectl label namespace media telltaledns.io/group=media</code>) or a pod the same way, list rules in <code>kubernetes.map</code> (<code>[{namespace: "media*", group: "iot"}]</code>), or use <b>Add to group…</b> on a workload in the web UI. Labels win, then rules, then <code>kubernetes.defaultGroup</code>, then the pod's network group.</li>
+    <li class="step"><b>Group them.</b> Label a namespace (<code>kubectl label namespace media telltaledns.io/group=media</code>) or a pod the same way, list rules in <code>kubernetes.map</code> (<code>[{namespace: "media*", group: "iot"}]</code>), or use <b>Add to group…</b> on a workload in the web UI. Labels win, then rules, then <code>kubernetes.defaultGroup</code>, then the pod's network group, then the group of the node that answers it (<a href="guide-devices.html#sites">a group by node</a>).</li>
   </ol>
   <div class="callout"><p><b>Through CoreDNS, every pod looks like CoreDNS.</b> If CoreDNS forwards to TelltaleDNS instead, all you see is CoreDNS's address. The API server being unreachable never affects answering: pods keep their last names, and the health level turns degraded after 15 minutes.</p></div>
 </section>

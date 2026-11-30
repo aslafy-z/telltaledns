@@ -20,6 +20,7 @@
   <ul class="onpage">
     <li><a href="#find">How a device finds its group</a></li>
     <li><a href="#vlans">A group per VLAN</a></li>
+    <li><a href="#sites">Sites that share one range</a></li>
     <li><a href="#name">Name your devices</a></li>
     <li><a href="#router">Names from your router and mDNS</a></li>
     <li><a href="#identify">What is this device?</a></li>
@@ -44,6 +45,7 @@
   <ul>
     <li><b>By network:</b> a device on a group's network belongs to that group, with no per-device setup. The most specific network wins.</li>
     <li><b>By device:</b> a <code>[[client]]</code> entry with its own <code>groups</code> wins over the network. Naming a device without giving it groups keeps it in its network's group.</li>
+    <li><b>By node:</b> a device that nothing else places (no groups of its own, no workload group, no network) takes the group of the node that answered it, when a group names that node: see <a href="#sites">Sites that share one range</a>. Otherwise it's in <code>default</code>.</li>
     <li><b>In several groups,</b> a device gets every list of all of them. Other settings, such as the blocked answer, come from its highest-priority group.</li>
   </ul>
   <div class="callout"><p><b>MAC addresses</b> survive DHCP changes and IPv6 privacy addresses, so they're the most dependable key at home. The kernel's neighbor table only sees real devices with host networking (as on a Pi). With a router integration on this node or on a full cluster member it hears, a device is also recognized by the MAC its router reports where the kernel can't see it: in Docker's bridge network (rootful Docker on Linux, which keeps the device's address; rootless Docker, Podman and Docker Desktop hide it), in Kubernetes with <code>externalTrafficPolicy: Local</code> (a pod through the primary's router), and on other VLANs. The kernel's table wins; the routers' lists are IPv4 only; and a client that is offline, a MAC reported at more than one address (a range extender or bridge) or a router silent for 15 minutes never identifies a device. <b>Name this device…</b> offers the MAC address when it knows it. A block on a device named by its MAC applies only while the MAC is vouched for (not through a private address that changes, an extender, 15 minutes of router silence or a restart): a restriction you must enforce belongs on its network's group, not on a MAC alone.</p></div>
@@ -106,9 +108,64 @@ block_mode = "nxdomain"</code></pre>
     <li><b>Which upstream answers,</b> most specific first: a <code>[[route]]</code> for a domain (such as <code>home.arpa</code> to your router, for every group), a <code>[[route]]</code> with <code>match_group</code>, the group's <code>upstreams</code>, then <code>default</code>.</li>
     <li><b>Caching is per upstream group,</b> so a family resolver's answers are never served to another group.</li>
     <li><b>Blocked services, safe search, and schedules</b> are group settings too: see <a href="guide-blocking.html">Block, allow, and explain</a>.</li>
-    <li><b>See the effect:</b> filter the query log by <b>Group</b>, or look at the group's card on the <b>Groups</b> page. In a cluster, every node attributes devices the same way.</li>
+    <li><b>See the effect:</b> filter the query log by <b>Group</b>, or look at the group's card on the <b>Groups</b> page. In a cluster, every node attributes devices the same way (a group's <code>nodes</code>, next, is the exception).</li>
   </ul>
   <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#groups-for-your-networks-vlans">Groups for your networks</a> and <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#upstream-servers-per-group">Upstream servers per group</a> in the docs.</p>
+</section>
+
+<section id="sites">
+  <h2>Sites that share one range</h2>
+  <p class="muted">A network group can't tell two sites apart when both use the same private range (<code>192.168.1.0/24</code> at each, say) behind one cluster: their devices all land in <code>default</code>. The node that answers a query does know its site, so a group can name <b>nodes</b>, and a device that nothing else places takes the group of the node that answered it. It helps when each site's devices reach their own node: a Pi at each site, or pods on a Kubernetes node at each site behind a LoadBalancer with <code>externalTrafficPolicy: Local</code>.</p>
+  <div class="tabs">
+    <div role="tablist" aria-label="Set up a group by node">
+      <button role="tab" type="button">Web UI</button>
+      <button role="tab" type="button">Config file</button>
+      <button role="tab" type="button">API</button>
+    </div>
+    <div class="panel" id="sites-ui"><h3>Web UI</h3>
+      <ol class="guide">
+        <li>Open <b>Groups → Manage groups</b>, and add a group for the site (or <b>Edit</b> one).</li>
+        <li>In the Advanced view, under <b>Nodes</b>, enter the nodes that serve the site, one per line (<code>kube:valinor</code>).</li>
+        <li>Tick its <b>Lists</b>. <b>Check</b> shows what the change does; nothing is saved until <b>Apply</b>.</li>
+      </ol>
+    </div>
+    <div class="panel" id="sites-file"><h3>Config file</h3>
+<pre><code>[[group]]
+name = "aman"
+nodes = ["kube:valinor"]      # the pods on the Kubernetes node "valinor"
+lists = ["hagezi-pro"]
+
+[[group]]
+name = "beleriand"
+nodes = ["site:beleriand"]    # every node of the cluster site "beleriand"
+lists = ["hagezi-pro", "family-extra"]
+
+[[group]]
+name = "numenor"
+nodes = ["pi-numenor"]        # one node, by its name (or by its node ID)</code></pre>
+      <p>Apply it with a reload (<code>SIGHUP</code>). A node that a group names says so in its log.</p>
+    </div>
+    <div class="panel" id="sites-api"><h3>API</h3>
+      <p><code>PUT /api/v1/groups/{name}</code> takes <code>nodes</code> like any other field of the group, and <code>GET /api/v1/groups</code> returns it. A device's <code>groupsFrom</code> is <code>node</code> when its group is the group of the node that answered the request. Agents plan the change with <code>plan_update_group</code>.</p>
+    </div>
+  </div>
+  <div class="table-wrap"><table class="std wrap">
+    <thead><tr><th>Entry</th><th>Names</th></tr></thead>
+    <tbody>
+      <tr><td><code>pi-numenor</code> (no prefix)</td><td>One node, by its name (<code>[node] name</code>, else the host name) or by its cluster node ID, in full: <code>telltale cluster status</code> prints it, and the <b>Cluster</b> page shows its first 8 characters and the whole ID on hover.</td></tr>
+      <tr><td><code>kube:&lt;name&gt;</code></td><td>The pods that run on that Kubernetes node (the name <code>kubectl get nodes</code> shows). The Helm chart passes it to every pod.</td></tr>
+      <tr><td><code>site:&lt;name&gt;</code></td><td>Every node of that cluster site: the site a node created or joined the cluster with (<code>--site</code>, by default <code>[cluster] site</code>).</td></tr>
+    </tbody>
+  </table></div>
+  <ul>
+    <li><b>The most specific entry wins</b> when a node matches several groups: its node ID, then its name, then <code>kube:</code>, then <code>site:</code>. Entries match exactly, and case matters.</li>
+    <li><b>It only places devices that nothing else places.</b> A <code>[[client]]</code> entry's own <code>groups</code>, a workload's group, and a network's group still win. The node's group is the step just before <code>default</code>.</li>
+    <li><b>An entry belongs to one group:</b> the same entry in two groups is a configuration error that names both. An entry that matches no node is accepted, because pods come and go: check the spelling.</li>
+    <li><b>A site's internal names:</b> a <code>[[route]]</code> with <code>match_suffix = ["corp.example"]</code> and <code>match_group = ["aman"]</code> sends that domain to the site's own server, for that site's devices only. The upstream is shared, so every node checks it.</li>
+    <li><b>See which rule placed a device:</b> every query-log row carries the group it was answered with. <b>Why?</b> and <code>telltale explain</code> answer for the node that runs them, and name the entry when the group is that node's own: <code>groups: aman (this node's group, by `kube:valinor` in its nodes)</code>.</li>
+    <li><b>In a cluster, upgrade every member first.</b> <code>nodes</code> is shared configuration, and a node on an earlier version refuses a shared configuration that sets it (it keeps the last one it had).</li>
+  </ul>
+  <p class="muted">Details: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#groups-by-node-sites-that-share-one-range">Groups by node</a> in the docs.</p>
 </section>
 
 <section id="name">
@@ -137,7 +194,7 @@ groups = ["kids"]
 
 [[client]]
 name = "Office"
-match = ["10.0.5.0/24"]       # no groups: its network's group, else "default"</code></pre>
+match = ["10.0.5.0/24"]       # no groups: its network's group, else its node's, else "default"</code></pre>
       <p>File entries win over names given in the UI, and the UI can't reuse their names. Changes apply on reload (<code>SIGHUP</code>).</p>
     </div>
     <div class="panel" id="name-api"><h3>API</h3>
@@ -335,6 +392,8 @@ exempt = ["127.0.0.0/8", "::1/128"]</code></pre>
       <tr><td>Every query comes from one address, or <b>Client IPs appear masked</b></td><td>Something rewrites the sender: see <a href="#reach">the causes above</a>. With Docker's bridge network, every query appears to come from the gateway.</td></tr>
       <tr><td>A device isn't in its VLAN's group</td><td>Check that it reaches TelltaleDNS with its own address, and that no <code>[[client]]</code> entry gives it other <code>groups</code> (those win over the network).</td></tr>
       <tr><td>The config is refused: a network in two groups</td><td>A CIDR can belong to one group only. Nested networks are fine.</td></tr>
+      <tr><td>A device isn't in its site's group (<a href="#sites">a group by node</a>)</td><td>Find the node that answered it (a query-log row's <code>node</code> in the API names it, or its site in a cluster-wide read) and run Explain there: it names the entry when the node's group applies. Entries match exactly (<code>kube:Valinor</code> isn't <code>valinor</code>), and a device's own <code>groups</code>, a workload's group, or a network's group win over the node's.</td></tr>
+      <tr><td>The config is refused: an entry in the <code>nodes</code> of two groups</td><td>An entry belongs to one group. To split a site, name one of its nodes on its own: a name or node ID wins over <code>kube:</code>, which wins over <code>site:</code>.</td></tr>
       <tr><td>You can't edit a device in the UI</td><td>It's defined in a config file; files win. Change it there. On a primary promoted after a failover, the devices of the cluster version it continues from are read-only in the same way.</td></tr>
       <tr><td>A device change is refused with "already identifies"</td><td>Every change is checked against the configuration this node applies, and an address can identify one device only: give the device a match the other one doesn't use. A stored device that isn't in effect can still be removed with <code>DELETE /api/v1/clients/{name}</code>; the log line <code>ignoring config made in the UI until this is fixed</code> names the ones its reasons point at. <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running.md#naming-devices-in-the-ui">Details</a>.</td></tr>
       <tr><td>Router or mDNS names don't appear</td><td>A router whose row says <b>key missing</b> needs its key pasted again (on the node that takes configuration changes); one that says <b>key file missing</b> needs its key file put back where the configuration names it; one that says <b>key not used</b> has a key file this node doesn't send for it (the log says why). On a replica, the page shows the primary's status: the replica's log says what it does. <code>[[router]]</code> changes in the file apply on reload (<code>SIGHUP</code>); <code>mdns</code> needs a restart and host networking. For a self-signed UniFi console, set <code>tls_ca</code> and <code>tls_server_name</code>.</td></tr>
