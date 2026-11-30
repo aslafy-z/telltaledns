@@ -369,6 +369,42 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
+// REQ: FLT-006 (ADR-212) — the forwarders whose EDNS Client Subnet address names the client.
+#[test]
+fn flt_006_trust_edns_ecs_from_parses() {
+    let loaded =
+        load_str("[clients]\ntrust_edns_ecs_from = [\"10.43.0.10/32\", \"fd00::10/128\"]\n")
+            .unwrap();
+    let ecs = &loaded.config.clients.trust_edns_ecs_from;
+    assert_eq!(ecs.len(), 2);
+    assert!(ecs[0].contains("10.43.0.10".parse().unwrap()));
+    assert!(!ecs[0].contains("10.43.0.11".parse().unwrap()));
+    assert!(ecs[1].contains("fd00::10".parse().unwrap()));
+    assert_eq!(Config::default().clients.trust_edns_ecs_from, []);
+
+    // Every peer trusted: allowed, but warned about.
+    let all = load_str("[clients]\ntrust_edns_ecs_from = [\"0.0.0.0/0\"]\n").unwrap();
+    assert!(
+        all.warnings
+            .iter()
+            .any(|w| w.starts_with("clients.trust_edns_ecs_from[0]")),
+        "{:?}",
+        all.warnings
+    );
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("trust_edns_ecs_from")),
+        "{:?}",
+        loaded.warnings
+    );
+
+    let errs = load_str("[clients]\ntrust_edns_ecs_from = [\"10.43.0.300/32\"]\n").unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].path, "clients.trust_edns_ecs_from[0]");
+}
+
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
 #[test]
 fn flt_005_group_networks_validation() {

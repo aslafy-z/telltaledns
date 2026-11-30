@@ -49,6 +49,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
+    ecs_trust(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -2221,6 +2222,15 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+// REQ: FLT-006 (ADR-212) — a /0 entry lets any peer claim any client address.
+fn ecs_trust(cfg: &Config, r: &mut Report<'_>) {
+    for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {
+        if n.prefix == 0 {
+            r.warn(format!("clients.trust_edns_ecs_from[{i}]: {n} trusts every peer's EDNS Client Subnet address (name the forwarders' hosts instead)"));
+        }
     }
 }
 

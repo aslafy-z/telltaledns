@@ -362,6 +362,33 @@ name = \"pi\"
         );
     }
 
+    // REQ: CLU-010, FLT-006 (ADR-212) — `[clients] trust_edns_ecs_from` is shared but not written
+    // while it is empty, so a primary at the default sends nothing an older replica refuses.
+    #[test]
+    fn clu_010_trust_edns_ecs_from_left_out_of_the_shared_part_when_empty() {
+        let shared = shared_part(&load("[clients]\ninfrastructure = [\"10.42.0.0/16\"]\n"));
+        assert!(
+            shared["clients"].get("trust_edns_ecs_from").is_none(),
+            "a primary at the default sends no key an older replica doesn't know"
+        );
+
+        let set = load("[clients]\ntrust_edns_ecs_from = [\"10.43.0.10/32\"]\n");
+        let shared_set = shared_part(&set);
+        assert_eq!(
+            shared_set["clients"]["trust_edns_ecs_from"],
+            serde_json::json!(["10.43.0.10/32"])
+        );
+        let merged = with_shared(&load("[node]\nname = \"pi\"\n"), &shared_set).unwrap();
+        assert_eq!(
+            merged.clients.trust_edns_ecs_from,
+            set.clients.trust_edns_ecs_from
+        );
+
+        // Emptied at the primary: not sent, and the replica reads it as empty again.
+        let back = with_shared(&merged, &shared).unwrap();
+        assert_eq!(back.clients.trust_edns_ecs_from, []);
+    }
+
     // REQ: CLU-010, DNS-019 (ADR-187) — `[special] resolver_arpa` is shared and, like
     // `router_macs`, not written while it is on: a replica one version behind refuses a
     // `[special]` key it doesn't know ("unknown field"), so a primary that changes another
