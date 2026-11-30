@@ -286,6 +286,11 @@ jobs:
       # a new address; the primary keeps its last answer when the router goes quiet (about 85 s).
       - name: Cluster router MACs
         run: bash deploy/cluster/router-macs-e2e.sh target/bench-fast/telltale
+      # REQ: FLT-018 (ADR-216, GitHub issue #135): a group by the node that receives the query. Three
+      # nodes of one cluster answer one client address each as its own group (by name, site and
+      # node ID), log and explain it so; networks and devices win; without `nodes`, `default`.
+      - name: Cluster node groups
+        run: bash deploy/cluster/node-groups-e2e.sh target/bench-fast/telltale
       # REQ: CLU-005 (T5.4b AC) — automatic failover with a witness: the replica is elected
       # within 30 s of the primary's death with 100% of DNS answered; the old primary follows.
       # OPS-010 (T13.4): a node in maintenance isn't elected; the primary hands over.
