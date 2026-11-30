@@ -536,8 +536,7 @@ pub struct ClientTable {
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
-    /// REQ: FLT-006 (ADR-212): forwarders whose EDNS Client Subnet host is the client. Off
-    /// the identification path, after its fields.
+    /// REQ: FLT-006 (ADR-212): forwarders whose EDNS Client Subnet host is the client.
     trust_ecs: Box<[Cidr]>,
 }
 
