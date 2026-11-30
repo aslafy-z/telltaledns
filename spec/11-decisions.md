@@ -4207,3 +4207,24 @@ REQ: DNS-003, CLU-001.
 **Verification:** in `crates/telltale-net/src/doh_deadline_tests.rs` (the limits scaled down under `cfg(test)`: 1 s, 3 s, 1 s of grace, a 50 ms tick), with a client that writes HTTP/2 frames by hand, and hyper's client: `dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays` (4 POSTs that send 1,000 bytes and stop: each gets 408, not before the deadline; a GET meanwhile and one after them are answered on the same connection), `dns_003_an_http1_post_whose_body_never_ends_gets_408`; `dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed` (20 GETs, stream window 0, PINGs answered), `dns_003_large_answers_the_client_never_makes_room_for_close_the_connection` (60,000-byte answers), `dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection` (1 byte of room once: the 16 KiB part, then the deadline), `dns_003_an_idle_connection_that_answers_pings_is_closed`: each ends its connection within the bound and not before its limits, the connection's state is dropped and the address's one place is free again; `dns_003_a_stopping_listener_gives_its_connections_the_grace`; `dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection`; `dns_003_the_doh_limits_follow_the_dot_listeners` (the real values); and `dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it`, `dns_003_a_connection_kept_between_requests_is_used_again`, and with the real limits, `dns_003_doh_connection_used_again_after_a_pause` in `crates/telltale-net/tests/tls.rs` and the 200-stream burst of ADR-212, are not cut off.
 
 REQ: DNS-003.
+
+## ADR-216 — A group by the node that receives the query: `[[group]] nodes` (Proposed)
+
+**Context:** GitHub issue #135, FLT-005, FLT-018. One cluster serves several sites, and each site's devices reach the resolver on their own site's node: a LoadBalancer with `externalTrafficPolicy: Local` per site, or a native node per site. Two sites use the same private range, so `[[group]] networks` (ADR-050) cannot tell their devices apart and they all land in `default`. The node that receives the query does know the site. A node's own file can carry `node_only` upstreams and routes (CLU-006), but groups are shared configuration (ADR-047), so a node's file cannot place devices: they get none of their site's lists, quick rules, rewrites, schedules or per-group statistics.
+
+**Decision:**
+- **`[[group]] nodes`:** a group lists the nodes whose otherwise unplaced devices belong to it. An entry is one of:
+  - a node's name (`[node] name`, else the hostname) or its node ID;
+  - `site:<name>`, the node's cluster site, written as in `[cluster.rollout] canaries`;
+  - `kube:<name>`, the Kubernetes node a pod runs on (`TELLTALE_KUBE_NODE`, which the Helm chart sets on every pod).
+- **Precedence:** nothing that places a device today changes. A `[[client]]` entry's own groups come first, then a workload's group, then the most specific network. The node's group is the step before `default`: it places a device with no matching network, a `[[client]]` entry without `groups`, and a workload that no label or rule places.
+- **The most specific entry wins:** a name or node ID, then `kube:`, then `site:`. The same entry in two groups is a configuration error that names both groups. An entry that matches no node is accepted: resolver pods come and go, and every node checks the same shared configuration.
+- **Worked out at load, never per query:** each node finds its own group once when it builds its client table (at start and on every configuration change). The query path gains one `Option::or`: no lookup, no allocation, no lock.
+- **Shared configuration only:** `nodes` replicates with its group (ADR-047). There is no node-local setting (`[node] default_group`) in this version: with the Helm chart every resolver pod reads the same files, so only a shared rule keyed on the node can tell pods apart, and it covers native nodes as well.
+- **Surfaces:** `GET /api/v1/groups` returns each group's `nodes`, a device's `groups_from` gains `node`, Explain names the node rule, and the Groups page edits `nodes` next to `networks`.
+- **Queries answered elsewhere:** Explain and what-if runs answer for the node that runs them. A logged query keeps the group recorded when it was answered.
+- **Mixed versions:** `GroupConfig` refuses unknown keys, so a node on an earlier version refuses a shared configuration that sets `nodes` and keeps the one it had: upgrade every member before setting it. `nodes` is not written while empty, so configurations without it read as before.
+
+**Consequences:** two sites on one private range each get their own group with one line per group and no file per node; routes can then use `match_group` with the site's group in shared configuration. A node that moves to another Kubernetes node, site or name changes the group of the devices it answers.
+
+REQ: FLT-018, FLT-005, CLU-006.
