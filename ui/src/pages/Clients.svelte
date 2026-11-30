@@ -29,6 +29,8 @@
   // The constants of the rows are read once, here: language is fixed for the life of the page.
   const fromText: Record<string, string> = {
     network: t('from its network'),
+    // REQ: FLT-018 (ADR-216): the group of the node that answered this page, by the group's `nodes`.
+    node: t('from this node: another node may place it in its own group'),
     default: t('default: no network group matches'),
   };
   const byUi = t('the UI / API');

@@ -2460,6 +2460,89 @@ test('ups_007 a group picks its upstream group from the UI', async () => {
   await expect(g).toContainText('config file');
 });
 
+// REQ: FLT-018 (ADR-216): a group's nodes. The test server's ipv6only group names this node
+// (`home-dns`): its card and its row list the entry, and Explain gives an address that no network
+// holds the group and names the entry. A device whose group is the node's says so (mocked). The
+// Nodes field (Advanced view only, next to Networks) saves an edit, and the group goes back to
+// the file's.
+test("flt_018 a group's nodes show on its card, Explain names the entry, and the Nodes field saves them", async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/groups');
+  const card = page.getByTestId('group-card').filter({ hasText: 'ipv6only' });
+  await expect(card.getByTestId('group-nodes')).toContainText('Nodes: home-dns');
+  await expect(card).toContainText('10.99.0.0/16');
+  // A group without nodes has no such line.
+  await expect(page.getByTestId('group-card').filter({ hasText: 'lab' }).first().getByTestId('group-nodes')).toHaveCount(0);
+  const row = page.getByTestId('editor-group').getByTestId('entry-row').filter({ hasText: 'ipv6only' });
+  await expect(row).toContainText('10.99.0.0/16, home-dns');
+  await card.getByTestId('group-nodes').getByRole('button').click();
+  await expect(page.getByTestId('help-panel')).toContainText('gets the group of the node that answered it');
+  await page.keyboard.press('Escape');
+
+  // An address that no network holds: Explain gives it this node's group and names the entry.
+  await page.goto('/#/explain?name=nas.e2e.test&client=192.0.2.51');
+  await expect(page.getByTestId('explain-node-entry')).toHaveText("(this node's group, by home-dns in its nodes)");
+  await expect(page.locator('.explain')).toContainText('ipv6only');
+  // An address in a network keeps its network's group, and says nothing of the node.
+  await page.goto('/#/explain?name=nas.e2e.test&client=127.0.0.1');
+  await expect(page.locator('.explain')).toContainText('lab');
+  await expect(page.getByTestId('explain-node-entry')).toHaveCount(0);
+
+  // A device whose group is the node's (`groupsFrom: node`). A device made through the API gets
+  // the group `default`, so only a device of a configuration file has no groups of its own: mocked.
+  await page.route('**/api/v1/clients', (route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({
+          json: { items: [{ name: 'e2e-node-dev', match: ['192.0.2.51'], groups: [], effectiveGroups: ['ipv6only'], groupsFrom: 'node', source: 'file', identity: null, kind: null }] },
+        })
+      : route.fallback(),
+  );
+  try {
+    await page.goto('/#/clients?tab=devices');
+    const device = page.locator('tbody tr').filter({ hasText: 'e2e-node-dev' });
+    await expect(device).toContainText('ipv6only');
+    await expect(device).toContainText('from this node: another node may place it in its own group');
+  } finally {
+    await page.unroute('**/api/v1/clients');
+  }
+
+  // The Simple view has Networks and no Nodes field; the Advanced view has both.
+  await page.goto('/#/groups');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await expect(page.getByRole('textbox', { name: 'Networks', exact: true })).toHaveValue('10.99.0.0/16');
+  await expect(page.getByRole('textbox', { name: 'Nodes', exact: true })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Advanced', exact: true }).click();
+  try {
+    await row.getByRole('button', { name: 'Edit' }).click();
+    const nodes = page.getByRole('textbox', { name: 'Nodes', exact: true });
+    await expect(nodes).toHaveValue('home-dns');
+    await nodes.fill('home-dns\nsite:attic');
+    const put = page.waitForRequest((r) => r.method() === 'PUT' && r.url().endsWith('/api/v1/groups/ipv6only'));
+    await page.getByRole('button', { name: 'Check' }).click();
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const body = (await put).postDataJSON() as { nodes: string[]; networks: string[] };
+    expect(body.nodes).toEqual(['home-dns', 'site:attic']);
+    expect(body.networks).toEqual(['10.99.0.0/16']);
+    await expect(row).toContainText('10.99.0.0/16, home-dns, site:attic');
+    await expect(row).toContainText('overrides the file');
+    await expect(async () => {
+      await page.reload();
+      await expect(card.getByTestId('group-nodes')).toContainText('Nodes: home-dns, site:attic', { timeout: 2000 });
+    }).toPass({ timeout: 30_000 });
+    const saved = ((await (await page.request.get('/api/v1/groups')).json()).items as { name: string; nodes: string[] }[]).find((x) => x.name === 'ipv6only');
+    expect(saved?.nodes).toEqual(['home-dns', 'site:attic']);
+  } finally {
+    await page.goto('/#/groups');
+    await row.waitFor();
+    if (await row.getByRole('button', { name: 'Revert to the file' }).count()) await row.getByRole('button', { name: 'Revert to the file' }).click();
+    await page.getByRole('button', { name: 'Simple', exact: true }).click();
+  }
+  await expect(row).toContainText('config file');
+  await expect(row).toContainText('10.99.0.0/16, home-dns');
+  await expect(row).not.toContainText('site:attic');
+});
+
 // REQ: OBS-022 (T12.1) — Settings → System keeps a name out of the log: it's still answered,
 // but only the other name is logged; then back to the file's (nothing excluded). Near the end:
 // its names get cached (the cache test counts what's cached).

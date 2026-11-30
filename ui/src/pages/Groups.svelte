@@ -75,6 +75,7 @@
     topBlocked: t('Top blocked'),
     nothingBlocked: t('nothing blocked'),
     workloads: t('Workloads:'),
+    nodes: t('Nodes:'),
     show: t("Show this group's queries"),
     on: t('on'),
   };
@@ -83,6 +84,9 @@
   const groupFields = $derived<Field[]>([
     { key: 'networks', label: t('Networks'), type: 'lines', placeholder: '192.168.2.0/24',
       help: t('One per line. Every device on these networks belongs to the group.') },
+    // REQ: FLT-018 (ADR-216)
+    { key: 'nodes', label: t('Nodes'), type: 'lines', placeholder: 'kube:valinor', advanced: true,
+      help: t('One per line. An entry is a node\u2019s name or node ID, site:west for every node at the cluster site west, or kube:valinor for the TelltaleDNS pods on the Kubernetes node valinor. A device that nothing else places (no group of its own, no workload group, no network) belongs to this group when one of these nodes answers it.') },
     { key: 'lists', label: t('Lists'), type: 'multi', options: listNames,
       help: t('Leave all unticked on a new group to use every enabled list.') },
     // REQ: UPS-007 (T9.25)
@@ -147,6 +151,20 @@
   }
   $effect(load);
   const advanced = $derived(currentMode() === 'advanced');
+  // REQ: FLT-018 (ADR-216): a server that does not send `nodes` has none.
+  const nodesOf = (g: { nodes?: string[] }) => g.nodes ?? [];
+  // What places devices in a group, on its card: its networks, else in words. A group that only
+  // names nodes has its nodes line and no words.
+  const placedBy = (g: S['GroupInfo']) =>
+    g.networks.length
+      ? g.networks.join(', ')
+      : g.name === 'default'
+        ? words.rest
+        : workloadsIn(g.name).length
+          ? words.mixed
+          : nodesOf(g).length
+            ? ''
+            : words.only;
   const total = $derived(groups.reduce((a, g) => a + g.queries24h, 0));
 </script>
 
@@ -168,15 +186,13 @@
             <span class="badge warn">{t('paused until {when}', { when: dateTime(g.pausedUntilUnixSeconds) })}</span>
           {/if}
         </div>
-        <div class="muted small mono">
-          {g.networks.length
-            ? g.networks.join(', ')
-            : g.name === 'default'
-              ? words.rest
-              : workloadsIn(g.name).length
-                ? words.mixed
-                : words.only}
-        </div>
+        {#if placedBy(g)}<div class="muted small mono">{placedBy(g)}</div>{/if}
+        <!-- REQ: FLT-018 (ADR-216): the nodes whose otherwise unplaced devices belong to the group. -->
+        {#if nodesOf(g).length}
+          <div class="muted small" data-testid="group-nodes">
+            {card.nodes} {#each nodesOf(g) as n, i (i)}{i ? ', ' : ''}<span class="mono" translate="no">{n}</span>{/each}<HelpButton id="group-nodes" />
+          </div>
+        {/if}
         {#if g.safeSearch}
           <div class="small" data-testid="group-safe-search">
             {g.youtubeRestrict === 'off' ? card.safeNotYt : g.youtubeRestrict === 'moderate' ? card.safeModerate : card.safeOn}<HelpButton id="safe-search" />
@@ -280,7 +296,7 @@
     </div>
   </section>
   <ConfigEditor kind="group" path="groups" title={t('Manage groups')} noun={t('group')} fields={groupFields}
-    summary={(d) => `${((d.networks as string[]) ?? []).join(', ') || words.only} · ${d.lists ? t('{n} lists', { n: (d.lists as string[]).length }) : words.every}`}
+    summary={(d) => `${[...((d.networks as string[]) ?? []), ...((d.nodes as string[]) ?? [])].join(', ') || words.only} · ${d.lists ? t('{n} lists', { n: (d.lists as string[]).length }) : words.every}`}
     onchanged={load} />
   <!-- REQ: FLT-010 (T9.7) — schedules made here; groups follow them through `schedules`. -->
   <ConfigEditor kind="schedule" path="schedules" title={t('Schedules')} noun={t('schedule')} help="schedules" fields={scheduleFields}

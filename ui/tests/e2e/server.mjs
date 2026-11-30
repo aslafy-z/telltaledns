@@ -52,10 +52,12 @@ name = "lab"
 networks = ["127.0.0.0/8"]
 color = "#22c55e"
 
-# T8.6 — a group no test device is in, carrying the answer settings the Groups page shows.
+# T8.6 — a group no test device on loopback is in, carrying the answer settings the Groups page shows.
 [[group]]
 name = "ipv6only"
 networks = ["10.99.0.0/16"]
+# REQ: FLT-018: the group names this node, so an address that no network holds is the group's.
+nodes = ["home-dns"]
 dns64 = true
 rebinding_protection = true
 block_answer_ips = ["203.0.113.0/24"]

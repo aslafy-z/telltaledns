@@ -259,6 +259,16 @@
       "docs": "groups-and-devices"
     },
     {
+      "id": "group-nodes",
+      "title": "A group for the devices a node answers",
+      "term": "Group nodes",
+      "summary": "A group can name nodes of the cluster. A device that nothing else places (no group of its own, no workload group, no network) gets the group of the node that answered it, before the default group.",
+      "when": "Two sites behind one cluster use the same private address range, so networks cannot tell their devices apart, but each site's devices reach their own site's node.",
+      "example": "The group aman names kube:valinor: a device answered by a TelltaleDNS pod on the Kubernetes node valinor, and placed by nothing else, gets aman's lists. An entry can also be a node's name or node ID, or site:west for every node at the cluster site west.",
+      "caution": "A device's own groups, a workload's group and a network always come first. Devices and Explain answer for the node you ask: another node may place the same address in its own group. Upgrade every node before you set this: a node on an earlier version refuses the configuration.",
+      "docs": "groups-by-node-sites-that-share-one-range"
+    },
+    {
       "id": "lists",
       "title": "Block or allow whole categories of sites",
       "term": "Filter lists (blocklists and allowlists)",

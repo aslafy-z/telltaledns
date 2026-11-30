@@ -370,6 +370,9 @@ test('api_012 pseudo locale leaves no literal text: cache explain and the error 
   expect(await leftovers(page), 'a cache lookup and flush').toEqual([]);
   await open(page, '/explain?name=ads.e2e.test&client=127.0.0.1', '[data-testid="explain-flow"]');
   expect(await leftovers(page), 'an explanation and its diagram').toEqual([]);
+  // REQ: FLT-018: an address that no network holds gets the test server's ipv6only group, which names this node.
+  await open(page, '/explain?name=ads.e2e.test&client=192.0.2.50', '[data-testid="explain-node-entry"]');
+  expect(await leftovers(page), "an explanation that says the group is this node's").toEqual([]);
   await open(page, '/analyze?tab=budget', '[data-testid="budget-summary"]');
   // The lists show the server's words (a status, an answer code, the upstream a query had none of) as they are.
   expect(await leftovers(page), 'the error budget with its lists as bars').toEqual([]);
@@ -1072,7 +1075,7 @@ const GROUP_CARDS = {
     { blockAnswerIps: [], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 2400, blockedServices: [], color: '#4c9ffe', devicesThisHour: 8, dns64: false, dns64Prefix: null, filterAaaa: false, lists: null, name: 'default', networks: [], pausedUntilUnixSeconds: null, priority: 0, queries24h: 12000, rebindingProtection: false, rewrites: [], safeSearch: false, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: null },
     {
       blockAnswerIps: ['203.0.113.0/24'], blockMode: 'nxdomain', blockTtlSeconds: 30, blocked24h: 1500, blockedServices: ['streamco', 'chatapp'], color: '#e8590c', devicesThisHour: 3, dns64: true, dns64Prefix: null, filterAaaa: true, lists: ['ads', 'porn'], name: 'kids',
-      networks: ['192.168.2.0/24'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
+      networks: ['192.168.2.0/24'], nodes: ['kube:valinor', 'site:west'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
     },
     { blockAnswerIps: ['10.0.0.0/8'], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 0, blockedServices: [], color: '#2f9e44', devicesThisHour: 0, dns64: true, dns64Prefix: '64:ff9b:1::/96', filterAaaa: false, lists: [], name: 'guests', networks: [], pausedUntilUnixSeconds: null, priority: 5, queries24h: 0, rebindingProtection: false, rewrites: [], safeSearch: true, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: 'off' },
   ],
@@ -1089,6 +1092,7 @@ test('api_012 pseudo locale leaves no literal text: clients, with workloads, rou
         { name: 'work-pc', match: ['192.168.1.20', 'a4:5e:60:12:34:56'], groups: ['kids'], effectiveGroups: ['kids'], groupsFrom: 'client', source: 'api', identity: null, kind: null },
         { name: 'den-tv', match: ['192.168.1.30'], groups: [], effectiveGroups: [], groupsFrom: 'network', source: 'file', identity: null, kind: null },
         { name: 'hall-cam', match: ['192.168.1.31'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'default', source: 'api', identity: null, kind: null },
+        { name: 'porch-light', match: ['192.168.1.32'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'node', source: 'api', identity: null, kind: null },
       ]),
     }),
   );
@@ -1154,7 +1158,7 @@ test('api_012 pseudo locale leaves no literal text: groups, every line of a card
   await page.route('**/api/v1/kubernetes/workloads**', (r) => r.fulfill({ json: { items: WL_MANY, nextCursor: null, total: WL_MANY.length } }));
   await signIn(page);
   await open(page, '/groups', '[data-testid="group-workloads"]');
-  for (const id of ['group-safe-search', 'group-schedules', 'group-services', 'group-answers', 'group-rewrites', 'group-upstreams', 'group-dns64', 'group-filter-aaaa']) await expect(page.getByTestId(id).first()).toBeVisible();
+  for (const id of ['group-safe-search', 'group-schedules', 'group-services', 'group-answers', 'group-rewrites', 'group-upstreams', 'group-dns64', 'group-filter-aaaa', 'group-nodes']) await expect(page.getByTestId(id).first()).toBeVisible();
   expect(await leftovers(page), 'the cards of three groups, the settings table').toEqual([]);
   await page.locator('[data-testid="editor-group"] .head > button').click();
   await expect(page.locator('.drawer form.form').first()).toBeVisible();

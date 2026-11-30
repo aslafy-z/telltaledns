@@ -65,6 +65,7 @@
 </script>
 
 {#snippet strong(s: string)}<strong translate="no">{s}</strong>{/snippet}
+{#snippet mono(s: string)}<span class="mono" translate="no">{s}</span>{/snippet}
 
 <div class="explain">
   <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' ? 'bad' : 'ok'}">
@@ -90,7 +91,13 @@
       <dt>{t('Device')}</dt>
       <dd>{x.client.device ?? t('not a configured device')} <span class="muted small" data-testid="explain-identified-by">{t('(by {by})', { by })}</span></dd>
       <dt>{t('Groups')}</dt>
-      <dd translate="no">{x.client.groups.join(', ') || '–'}</dd>
+      <!-- REQ: FLT-018 (ADR-216): the group of the node that ran this, and the entry of the group's `nodes` that names it. -->
+      <dd>
+        <span translate="no">{x.client.groups.join(', ') || '–'}</span>
+        {#if x.client.nodeEntry}
+          <span class="muted small" data-testid="explain-node-entry"><T ctx="explainView" msg={"(this node's group, by <mono>{entry}</mono> in its nodes)"} params={{ entry: x.client.nodeEntry }} {mono} /></span>
+        {/if}
+      </dd>
       <dt>{t('Query')}</dt>
       <dd translate="no"><span class="mono" translate="no">{x.name}</span> {x.qtype}</dd>
     </dl>
