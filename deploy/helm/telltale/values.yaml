@@ -3,12 +3,13 @@
 # Shape.
 # - `allInOne`: one StatefulSet (resolver, API, UI, query log).
 # - `scaled` (CLU-009): that StatefulSet becomes the cluster's controller (primary, with the
-#   volume), plus `resolvers.replicas` resolver pods. The pods join the controller
-#   automatically with a generated Secret, take its configuration and lists, ship their query
-#   log to it, and come and go freely (ephemeral members). DNS is spread over every pod; the
-#   UI and API stay on the controller. A node outside Kubernetes (a Pi) can join too: see
-#   `cluster.advertise`.
-# - `daemonSet` (host-network resolvers) comes later.
+#   volume), plus `resolvers.replicas` resolver pods, or one resolver pod on every node with
+#   `resolvers.kind: DaemonSet`. The pods join the controller automatically with a generated
+#   Secret, take its configuration and lists, ship their query log to it, and come and go
+#   freely (ephemeral members). DNS is spread over every pod; the UI and API stay on the
+#   controller. A node outside Kubernetes (a Pi) can join too: see `cluster.advertise`.
+# - `daemonSet` (resolvers on the host network of every node) comes later. `mode: scaled` with
+#   `hostNetwork` is refused.
 mode: allInOne
 
 # REQ: CLU-009 — clustering (mode: scaled).
@@ -50,8 +51,34 @@ cluster:
     # Versions kept for pinning back to (their files stay on the controller's volume).
     history: 20
 
+# REQ: CLU-009 — the resolver pods (mode: scaled).
 resolvers:
+  # REQ: OPS-002 (ADR-217) — the object that runs the resolver pods. `Deployment` (the
+  # default): `replicas` pods, placed by the scheduler. `DaemonSet`: one pod on every node that
+  # `nodeSelector`, `affinity` and `tolerations` allow, for a DNS Service with
+  # `externalTrafficPolicy: Local` where each node answers the devices in front of it; a node
+  # added to the cluster gets its pod without a values change. The pod is the same either way,
+  # and not on the host network. Changing the kind of an installed release makes Helm delete
+  # the one object and create the other: for a moment, until the new pods have joined, only
+  # the controller answers DNS.
+  kind: Deployment
+  # How many resolver pods the Deployment runs. Not used with `kind: DaemonSet`.
   replicas: 2
+  # The DaemonSet's update strategy (`kind: DaemonSet` only; the Deployment starts a new pod
+  # before it stops an old one). `RollingUpdate` with the default `maxSurge: 1` does the same
+  # on one node at a time: the node's new pod starts and joins, then the old one stops, so the
+  # node keeps answering; it runs two resolver pods for those seconds and needs room for both.
+  # With `rollingUpdate: {maxUnavailable: 1, maxSurge: 0}` the old pod stops first
+  # (`maxUnavailable` nodes at a time, a number or a percentage): the node then has no
+  # resolver pod for some seconds, and behind `externalTrafficPolicy: Local` it answers no DNS
+  # meanwhile unless the controller runs there too. Kubernetes takes exactly one of the two
+  # above zero, so set both keys; the chart refuses anything else.
+  # `OnDelete` replaces a pod only when you delete it.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
   resources:
@@ -64,7 +91,9 @@ resolvers:
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []
-  # e.g. spread the pods: podAntiAffinity on app.kubernetes.io/component: resolver
+  # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
+  # Not with `kind: DaemonSet`, which runs one pod per node already: a required anti-affinity
+  # between resolver pods leaves a rollout's new pod pending, and the chart refuses it.
   affinity: {}
 
 image:

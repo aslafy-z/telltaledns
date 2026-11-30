@@ -1,20 +1,61 @@
 {{- if include "telltale.scaled" . }}
+{{- $daemonSet := include "telltale.resolverDaemonSet" . }}
 # REQ: CLU-009 — resolver pods: they join the controller on start (ephemeral members), serve
 # its configuration and lists, ship their query log to it, and turn ready only once synced.
+{{- if $daemonSet }}
+# REQ: OPS-002 (ADR-217). resolvers.kind: DaemonSet runs one pod on every node that its
+# nodeSelector, affinity and tolerations allow; resolvers.replicas is not used.
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $daemonSet }}DaemonSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "telltale.fullname" . }}-resolver
   labels:
     {{- include "telltale.labels" . | nindent 4 }}
 spec:
+  {{- if not $daemonSet }}
   replicas: {{ .Values.resolvers.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "telltale.resolverLabels" . | nindent 6 }}
+  {{- if $daemonSet }}
+  {{- with .Values.resolvers.updateStrategy }}
+  updateStrategy:
+    {{- $type := .type | default "RollingUpdate" }}
+    type: {{ $type }}
+    {{- if and (eq $type "RollingUpdate") .rollingUpdate }}
+    {{- /* Kubernetes takes exactly one of the two above zero; unset, maxUnavailable is 1 and maxSurge 0. */}}
+    {{- $zero := list "0" "0%" }}
+    {{- $noSurge := has (.rollingUpdate.maxSurge | default 0 | toString) $zero }}
+    {{- $noGap := and (hasKey .rollingUpdate "maxUnavailable") (has (.rollingUpdate.maxUnavailable | toString) $zero) }}
+    {{- if eq $noSurge $noGap }}
+    {{- fail "resolvers.updateStrategy.rollingUpdate: a DaemonSet takes exactly one of maxUnavailable and maxSurge above zero, so set both (maxUnavailable: 0 with a maxSurge, or maxSurge: 0 with a maxUnavailable)" }}
+    {{- end }}
+    {{- /* A surge pod starts on the node of the pod it replaces: a required anti-affinity between resolver pods leaves it pending, and the rollout never finishes. */}}
+    {{- if not $noSurge }}
+    {{- range (dig "podAntiAffinity" "requiredDuringSchedulingIgnoredDuringExecution" list ($.Values.resolvers.affinity | default dict)) }}
+    {{- $selector := .labelSelector | default dict }}
+    {{- $apart := eq (dig "matchLabels" "app.kubernetes.io/component" "" $selector) "resolver" }}
+    {{- range ($selector.matchExpressions | default list) }}
+    {{- if and (eq .key "app.kubernetes.io/component") (eq .operator "In") (has "resolver" (.values | default list)) }}
+    {{- $apart = true }}
+    {{- end }}
+    {{- end }}
+    {{- if $apart }}
+    {{- fail "resolvers.affinity: a required podAntiAffinity between resolver pods (app.kubernetes.io/component: resolver) keeps a DaemonSet's new pod off the node of the pod it replaces, so a rollout with maxSurge never finishes. Remove it (a DaemonSet runs one pod per node already), or set resolvers.updateStrategy.rollingUpdate to maxUnavailable: 1 and maxSurge: 0" }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
+    rollingUpdate:
+      {{- toYaml .rollingUpdate | nindent 6 }}
+    {{- end }}
+  {{- end }}
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  {{- end }}
   template:
     metadata:
       labels:

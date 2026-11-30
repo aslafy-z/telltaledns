@@ -1,8 +1,8 @@
 {{- if not (has .Values.mode (list "allInOne" "scaled")) }}
-{{- fail "mode: allInOne or scaled (daemonSet comes later)" }}
+{{- fail "mode: allInOne or scaled (a resolver pod on every node: mode scaled with resolvers.kind DaemonSet; a daemonSet mode on the host network comes later)" }}
 {{- end }}
 {{- if and (include "telltale.scaled" .) .Values.hostNetwork }}
-{{- fail "mode: scaled with hostNetwork isn't supported yet: resolver pods would compete for port 53 on a node" }}
+{{- fail "mode: scaled with hostNetwork isn't supported yet: the controller and the resolver pods on a node would compete for port 53 (with resolvers.kind DaemonSet too)" }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap

@@ -57,6 +57,10 @@ app.kubernetes.io/component: all
 app.kubernetes.io/name: {{ include "telltale.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+{{/* REQ: OPS-002 (ADR-217). The resolver pods are a DaemonSet (resolvers.kind). */}}
+{{- define "telltale.resolverDaemonSet" -}}
+{{- if eq .Values.resolvers.kind "DaemonSet" }}true{{ end }}
+{{- end }}
 {{- define "telltale.resolverLabels" -}}
 {{ include "telltale.podLabels" . }}
 app.kubernetes.io/component: resolver
