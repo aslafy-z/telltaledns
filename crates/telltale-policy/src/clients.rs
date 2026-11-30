@@ -526,6 +526,8 @@ pub struct ClientTable {
     single: Vec<[u16; 1]>,
     single_names: Vec<[Box<str>; 1]>,
     trust_mac: Vec<Cidr>,
+    /// REQ: FLT-006 (ADR-212) — forwarders whose EDNS Client Subnet host is the client.
+    trust_ecs: Vec<Cidr>,
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
     router_macs: bool,
@@ -655,6 +657,7 @@ impl ClientTable {
             single: Vec::new(),
             single_names: Vec::new(),
             trust_mac: cfg.clients.trust_edns_mac_from.clone(),
+            trust_ecs: cfg.clients.trust_edns_ecs_from.clone(),
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
             default_names: vec!["default".into()],
@@ -755,10 +758,51 @@ impl ClientTable {
         self.group_index.get(name).copied()
     }
 
+    /// REQ: FLT-006 (ADR-212) — whether `peer` may name its client by EDNS Client Subnet.
+    #[inline]
+    pub fn trusts_ecs_from(&self, peer: IpAddr) -> bool {
+        !self.trust_ecs.is_empty() && self.trust_ecs.iter().any(|n| n.contains(peer))
+    }
+
+    /// REQ: FLT-006 (ADR-212) — the client's address: the host `ecs_host` reads from the
+    /// query's EDNS Client Subnet option when `peer` is a trusted forwarder and the host is
+    /// usable (not unspecified, loopback or multicast), else `peer`. `ecs_host` runs only for a
+    /// trusted peer.
+    #[inline]
+    pub fn effective_peer(
+        &self,
+        peer: IpAddr,
+        ecs_host: impl FnOnce() -> Option<IpAddr>,
+    ) -> IpAddr {
+        if !self.trusts_ecs_from(peer) {
+            return peer;
+        }
+        match ecs_host().map(|ip| ip.to_canonical()) {
+            Some(ip) if !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()) => ip,
+            _ => peer,
+        }
+    }
+
     /// Identifies the sender of a query.
+    #[inline]
     pub fn identify(
         &self,
         peer: IpAddr,
+        client_id: Option<&str>,
+        edns_mac: Option<[u8; 6]>,
+        neighbors: &Neighbors,
+        workloads: &crate::workloads::Workloads,
+    ) -> Identity {
+        self.identify_via(peer, peer, client_id, edns_mac, neighbors, workloads)
+    }
+
+    /// Identifies a query's client at `peer`, relayed by `via` (the socket peer; the same
+    /// address unless a trusted forwarder named the client, ADR-212). An EDNS MAC is trusted
+    /// by `via`, the forwarder that added it.
+    pub fn identify_via(
+        &self,
+        peer: IpAddr,
+        via: IpAddr,
         client_id: Option<&str>,
         edns_mac: Option<[u8; 6]>,
         neighbors: &Neighbors,
@@ -784,7 +828,7 @@ impl ClientTable {
         if !self.by_mac.is_empty() {
             // An EDNS MAC is only as trustworthy as whoever added it.
             if let Some(mac) = edns_mac
-                && self.trust_mac.iter().any(|n| n.contains(peer))
+                && self.trust_mac.iter().any(|n| n.contains(via))
                 && let Some(&c) = self.by_mac.get(&mac)
             {
                 return found(c, IdSource::EdnsMac);
@@ -1494,5 +1538,318 @@ match = [\"192.168.1.30\"]
             who(&t, "192.168.1.30", None, None, &n),
             ("tv".into(), IdSource::Ip)
         );
+    }
+
+    // REQ: FLT-006 (ADR-212) — clients behind trusted forwarders. 192.168.1.10 is trusted for
+    // both EDNS options, fd00::10 for the client subnet only, 192.168.1.20 for neither.
+    fn ecs_devices() -> ClientTable {
+        from_toml(
+            r#"
+[[group]]
+name = "kids"
+
+[[group]]
+name = "iot"
+networks = ["10.44.0.0/16"]
+
+[[client]]
+name = "tablet"
+match = ["aa:bb:cc:dd:ee:01"]
+groups = ["kids"]
+
+[[client]]
+name = "phone"
+match = ["aa:bb:cc:dd:ee:02"]
+
+[[client]]
+name = "tv"
+match = ["192.168.1.30", "fd00::30"]
+
+[[client]]
+name = "office"
+match = ["10.5.0.0/16"]
+
+[[client]]
+name = "laptop"
+match = ["id:laptop"]
+
+[clients]
+trust_edns_mac_from = ["192.168.1.10/32"]
+trust_edns_ecs_from = ["192.168.1.10/32", "fd00::10/128"]
+"#,
+        )
+    }
+
+    /// Identifies a query from `sock` carrying `ecs` as its client subnet host.
+    fn relayed(
+        t: &ClientTable,
+        sock: &str,
+        ecs: Option<&str>,
+        id: Option<&str>,
+        mac: Option<[u8; 6]>,
+        n: &Neighbors,
+        w: &Workloads,
+    ) -> (String, IdSource) {
+        let client = t.effective_peer(addr(sock), || ecs.map(addr));
+        let i = t.identify_via(client, addr(sock), id, mac, n, w);
+        (
+            t.client(i).map_or("-".into(), |c| c.name.to_string()),
+            i.source,
+        )
+    }
+
+    #[test]
+    fn flt_006_ecs_trust_empty_ignores_every_peer() {
+        let t = mac_devices("");
+        for sock in ["192.168.1.10", "::1", "fd00::10", "0.0.0.0"] {
+            assert!(!t.trusts_ecs_from(addr(sock)));
+            assert_eq!(
+                t.effective_peer(addr(sock), || panic!("the option is not read")),
+                addr(sock)
+            );
+        }
+    }
+
+    #[test]
+    fn flt_006_ecs_trusted_peer_gives_the_recovered_address() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        assert!(t.trusts_ecs_from(addr("192.168.1.10")));
+        assert_eq!(
+            t.effective_peer(addr("192.168.1.10"), || Some(addr("192.168.1.30"))),
+            addr("192.168.1.30")
+        );
+        assert_eq!(
+            relayed(
+                &t,
+                "192.168.1.10",
+                Some("192.168.1.30"),
+                None,
+                None,
+                &n,
+                Workloads::none()
+            ),
+            ("tv".into(), IdSource::Ip)
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_untrusted_peer_keeps_the_socket_address() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        for sock in ["192.168.1.20", "192.168.1.11", "fd00::11"] {
+            assert!(!t.trusts_ecs_from(addr(sock)));
+            assert_eq!(
+                t.effective_peer(addr(sock), || panic!("the option is not read")),
+                addr(sock)
+            );
+        }
+        assert_eq!(
+            relayed(
+                &t,
+                "192.168.1.20",
+                Some("192.168.1.30"),
+                None,
+                None,
+                &n,
+                Workloads::none()
+            ),
+            ("-".into(), IdSource::Default)
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_trusted_v4_mapped_peer() {
+        let t = ecs_devices();
+        assert!(t.trusts_ecs_from(addr("::ffff:192.168.1.10")));
+        assert_eq!(
+            t.effective_peer(addr("::ffff:192.168.1.10"), || Some(addr("192.168.1.30"))),
+            addr("192.168.1.30")
+        );
+        // A mapped recovered address is the IPv4 address.
+        assert_eq!(
+            t.effective_peer(addr("192.168.1.10"), || Some(addr("::ffff:192.168.1.30"))),
+            addr("192.168.1.30")
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_trusted_v6_forwarder() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        assert!(t.trusts_ecs_from(addr("fd00::10")));
+        assert_eq!(
+            relayed(
+                &t,
+                "fd00::10",
+                Some("fd00::30"),
+                None,
+                None,
+                &n,
+                Workloads::none()
+            ),
+            ("tv".into(), IdSource::Ip)
+        );
+        assert_eq!(
+            relayed(
+                &t,
+                "fd00::10",
+                Some("192.168.1.30"),
+                None,
+                None,
+                &n,
+                Workloads::none()
+            ),
+            ("tv".into(), IdSource::Ip)
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_absent_option_keeps_the_socket_address() {
+        let t = ecs_devices();
+        assert_eq!(
+            t.effective_peer(addr("192.168.1.10"), || None),
+            addr("192.168.1.10")
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_unspecified_loopback_multicast_fall_back() {
+        let t = ecs_devices();
+        for bad in [
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "::1",
+            "224.0.0.251",
+            "ff02::fb",
+        ] {
+            assert_eq!(
+                t.effective_peer(addr("192.168.1.10"), || Some(addr(bad))),
+                addr("192.168.1.10"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn flt_006_ecs_recovered_address_runs_the_whole_chain() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        n.swap(MacTable::from_sources(
+            [(addr("192.168.1.77"), TABLET)],
+            [(addr("10.9.0.5"), PHONE)],
+            [],
+            0,
+        ));
+        let w = Workloads::default();
+        w.replace(crate::workloads::WorkloadTable::new(vec![
+            crate::workloads::Workload {
+                namespace: "media".into(),
+                kind: "deploy".into(),
+                name: "jellyfin".into(),
+                text: "media/deploy/jellyfin".into(),
+                key: [1; 16],
+                group: Some("kids".into()),
+                origin: crate::workloads::GroupOrigin::None,
+                pods: vec![crate::workloads::Pod {
+                    name: "jellyfin-a".into(),
+                    ips: vec![addr("10.42.0.5")],
+                    deleted_s: None,
+                }],
+                labels: Vec::new(),
+            },
+        ]));
+        let via = |ecs: &str| relayed(&t, "192.168.1.10", Some(ecs), None, None, &n, &w);
+        assert_eq!(
+            via("192.168.1.77"),
+            ("tablet".into(), IdSource::NeighborMac)
+        );
+        assert_eq!(via("10.9.0.5"), ("phone".into(), IdSource::RouterMac));
+        assert_eq!(via("10.42.0.5"), ("-".into(), IdSource::Workload));
+        assert_eq!(via("192.168.1.30"), ("tv".into(), IdSource::Ip));
+        assert_eq!(via("10.5.1.1"), ("office".into(), IdSource::Cidr));
+        assert_eq!(via("172.16.0.1"), ("-".into(), IdSource::Default));
+        // Groups follow: the workload's group, and the recovered address's network.
+        let id = |ecs: &str| {
+            let client = t.effective_peer(addr("192.168.1.10"), || Some(addr(ecs)));
+            t.identify_via(client, addr("192.168.1.10"), None, None, &n, &w)
+        };
+        assert_eq!(&*t.primary_group(id("10.42.0.5")).name, "kids");
+        assert_eq!(&*t.primary_group(id("10.44.1.1")).name, "iot");
+        assert_eq!(&*t.primary_group(id("172.16.0.1")).name, "default");
+        // The forwarder's own queries (no option) stay its own.
+        assert_eq!(
+            relayed(&t, "192.168.1.10", None, None, None, &n, &w),
+            ("-".into(), IdSource::Default)
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_client_id_and_trusted_mac_keep_precedence() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        let w = Workloads::none();
+        assert_eq!(
+            relayed(
+                &t,
+                "192.168.1.10",
+                Some("192.168.1.30"),
+                Some("laptop"),
+                None,
+                &n,
+                w
+            ),
+            ("laptop".into(), IdSource::ClientId)
+        );
+        assert_eq!(
+            relayed(
+                &t,
+                "192.168.1.10",
+                Some("192.168.1.30"),
+                None,
+                Some(TABLET),
+                &n,
+                w
+            ),
+            ("tablet".into(), IdSource::EdnsMac)
+        );
+    }
+
+    #[test]
+    fn flt_006_ecs_mac_trust_is_the_forwarders_not_the_clients() {
+        let t = ecs_devices();
+        let n = Neighbors::default();
+        let w = Workloads::none();
+        // The MAC-trusted forwarder relays a client outside the MAC list: the MAC stands.
+        assert_eq!(
+            relayed(
+                &t,
+                "192.168.1.10",
+                Some("172.16.0.9"),
+                None,
+                Some(TABLET),
+                &n,
+                w
+            ),
+            ("tablet".into(), IdSource::EdnsMac)
+        );
+        // A forwarder trusted for the subnet only claims a MAC-trusted address: the MAC is not
+        // trusted, and the recovered address identifies by itself.
+        assert_eq!(
+            relayed(
+                &t,
+                "fd00::10",
+                Some("192.168.1.10"),
+                None,
+                Some(TABLET),
+                &n,
+                w
+            ),
+            ("-".into(), IdSource::Default)
+        );
+        // `identify` is the socket peer on both sides.
+        let i = t.identify(addr("192.168.1.10"), None, Some(TABLET), &n, w);
+        assert_eq!(i.source, IdSource::EdnsMac);
     }
 }

@@ -6,6 +6,10 @@
 //!
 //! REQ: FLT-006 (ADR-183) — the MAC step of the same function: a table of 2, 200 and 10,000
 //! entries (a Docker node, a home, a large site), read by a device named by its MAC.
+//!
+//! REQ: FLT-006 (ADR-212) — the client address a trusted forwarder names in EDNS Client Subnet:
+//! no trust list (the default: one branch), a trusted forwarder (a short network scan and one
+//! pass over the options), and a peer outside a set list (the scan only).
 
 // Made-up addresses from small counters; a bench's set-up may unwrap.
 #![allow(clippy::cast_possible_truncation, clippy::unwrap_used)]
@@ -178,5 +182,55 @@ fn identify_router_mac(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, identify, identify_mac, identify_router_mac);
+/// A query for `example. A` naming the client `192.168.1.20` in an EDNS Client Subnet option
+/// (/32, scope 0), after a cookie.
+fn relayed_query() -> Vec<u8> {
+    let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1];
+    q.extend_from_slice(b"\x07example\x00\x00\x01\x00\x01");
+    q.extend_from_slice(&[0, 0x00, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0, 24]);
+    q.extend_from_slice(&[0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+    q.extend_from_slice(&[0, 8, 0, 8, 0, 1, 32, 0, 192, 168, 1, 20]);
+    q
+}
+
+/// REQ: FLT-006 (ADR-212) — `effective_peer` with the option read from a parsed query.
+fn effective_peer(c: &mut Criterion) {
+    let none = ClientTable::from_config(&Config::default());
+    let listed = ClientTable::from_config(
+        &telltale_config::Loader::new()
+            .toml_str(
+                "bench.toml",
+                "[clients]\ntrust_edns_ecs_from = [\"10.43.0.10/32\", \"10.43.0.11/32\", \"fd00::10/128\"]\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config,
+    );
+    let wire = relayed_query();
+    let query = telltale_proto::parse_query(&wire).unwrap();
+    let edns = query.edns;
+    let forwarder = IpAddr::V4(Ipv4Addr::new(10, 43, 0, 10));
+    let stranger = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    let host = || edns.as_ref().and_then(telltale_proto::Edns::client_host);
+    let mut g = c.benchmark_group("flt_006_effective_peer");
+    g.bench_function("no trust list", |b| {
+        b.iter(|| none.effective_peer(black_box(forwarder), host));
+    });
+    g.bench_function("trusted, hit", |b| {
+        b.iter(|| listed.effective_peer(black_box(forwarder), host));
+    });
+    g.bench_function("listed, peer not trusted", |b| {
+        b.iter(|| listed.effective_peer(black_box(stranger), host));
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    identify,
+    identify_mac,
+    identify_router_mac,
+    effective_peer
+);
 criterion_main!(benches);
