@@ -151,6 +151,29 @@ impl Tap {
     }
 }
 
+/// A tap that copies every client query into a queue, with no writer, and a reader of the
+/// client addresses of the copies queued so far (tests outside this module).
+#[cfg(test)]
+pub(crate) fn capture() -> (std::sync::Arc<Tap>, impl Fn() -> Vec<IpAddr>) {
+    let (tx, rx) = sync_channel::<Copy>(64);
+    let tap = std::sync::Arc::new(Tap {
+        every: 1,
+        seen: AtomicU64::new(0),
+        seen_forwarder: AtomicU64::new(0),
+        tx,
+        dropped: std::sync::Arc::new(AtomicU64::new(0)),
+    });
+    let peers = move || {
+        rx.try_iter()
+            .filter_map(|c| match c.side {
+                Side::Client { peer, .. } => Some(peer),
+                Side::Forwarder { .. } => None,
+            })
+            .collect()
+    };
+    (tap, peers)
+}
+
 /// Starts the writer for `[telemetry.dnstap]`, if configured.
 pub(crate) fn start(cfg: &telltale_config::Config) -> Option<std::sync::Arc<Tap>> {
     let d = &cfg.telemetry.dnstap;

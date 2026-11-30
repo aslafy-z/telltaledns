@@ -465,3 +465,51 @@ async fn dns_015_incoming_ecs_is_not_forwarded() {
     ask(&p, FORWARDER, &relayed("c.example", "198.51.100.0", 24)).await;
     assert_eq!(rx.recv().await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn obs_007_dnstap_query_address_is_the_forwarder() {
+    let p = pipeline_from(&config(""));
+    let (tap, peers) = crate::dnstap::capture();
+    p.dnstap.set(tap).unwrap();
+    ask(&p, FORWARDER, &relayed("ads.example", "192.168.1.30", 32)).await;
+    assert_eq!(
+        peers(),
+        [ip(FORWARDER)],
+        "the message's sender, not the client it names"
+    );
+    assert_eq!(events(&p)[0].2, ip("192.168.1.30"));
+}
+
+#[tokio::test]
+async fn clu_014_drill_targets_the_recovered_client() {
+    let p = pipeline_from(&config(""));
+    p.drill.run_for_test(crate::drill::Targets {
+        ips: [ip("192.168.1.30")].into_iter().collect(),
+        refused: true,
+        ..crate::drill::Targets::default()
+    });
+    // The targeted client behind the forwarder is refused; another client of the same
+    // forwarder, and the forwarder's own queries, are answered.
+    for (client, refused) in [
+        (Some("192.168.1.30"), true),
+        (Some("192.168.1.31"), false),
+        (None, false),
+    ] {
+        let req = client.map_or_else(
+            || query_with("ads.example", &[]),
+            |c| relayed("ads.example", c, 32),
+        );
+        let answer = ask(&p, FORWARDER, &req).await;
+        let rcode = answer.get(3).map(|b| u16::from(b & 0x0f));
+        assert_eq!(rcode == Some(rcode::REFUSED), refused, "{client:?}");
+    }
+    let got: Vec<_> = events(&p).into_iter().map(|e| (e.1, e.2)).collect();
+    assert_eq!(
+        got,
+        [
+            (Status::Drilled, ip("192.168.1.30")),
+            (Status::Blocked, ip("192.168.1.31")),
+            (Status::Blocked, ip(FORWARDER)),
+        ]
+    );
+}

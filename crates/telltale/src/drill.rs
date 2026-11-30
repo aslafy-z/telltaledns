@@ -178,6 +178,12 @@ impl Gate {
         self.until_ms.store(0, Ordering::Release);
         self.targets.store(Arc::default());
     }
+
+    /// Runs a drill on `t` until it is cleared (tests outside this module).
+    #[cfg(test)]
+    pub(crate) fn run_for_test(&self, t: Targets) {
+        self.set(t, u64::MAX);
+    }
 }
 
 fn mapped(ip: IpAddr) -> [u8; 16] {
