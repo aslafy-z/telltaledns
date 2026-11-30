@@ -49,6 +49,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
+    group_nodes(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -2161,6 +2162,67 @@ impl MatchKey {
             return Ok(Self::Mac(mac));
         }
         Err(format!("`{s}` is not an IP, CIDR, MAC, or id:<client-id>"))
+    }
+}
+
+/// A `[[group]] nodes` entry, parsed (REQ: FLT-018, ADR-216). Entries are matched exactly, so
+/// parsing changes nothing in them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeEntry<'a> {
+    /// A node's name (`[node] name`, else the host name) or its cluster node ID.
+    Node(&'a str),
+    /// `kube:<name>`: the Kubernetes node the pod runs on.
+    Kube(&'a str),
+    /// `site:<name>`: the node's cluster site.
+    Site(&'a str),
+}
+
+impl<'a> NodeEntry<'a> {
+    /// Parses `pi-attic` (a name or node ID), `kube:<name>` or `site:<name>`. An empty entry,
+    /// a space at either end of the entry or of the name after a prefix, a prefix without a
+    /// name and any other `<prefix>:` are refused. A name may hold spaces, as a site can.
+    pub fn parse(s: &'a str) -> Result<Self, String> {
+        const FORMS: &str = "a node's name or node ID, `site:<name>`, or `kube:<name>`";
+        if s.is_empty() {
+            return Err(format!("must not be empty: {FORMS}"));
+        }
+        if s.trim() != s {
+            return Err(format!("`{s}`: must not start or end with a space"));
+        }
+        match s.split_once(':') {
+            None => Ok(Self::Node(s)),
+            Some(("kube" | "site", "")) => {
+                Err(format!("`{s}`: a name is missing after the prefix"))
+            }
+            Some(("kube" | "site", name)) if name.trim() != name => {
+                Err(format!("`{s}`: no space after the prefix"))
+            }
+            Some(("kube", name)) => Ok(Self::Kube(name)),
+            Some(("site", name)) => Ok(Self::Site(name)),
+            Some((prefix, _)) => Err(format!("`{s}`: unknown prefix `{prefix}:` (use {FORMS})")),
+        }
+    }
+}
+
+// REQ: FLT-018 (ADR-216): a `[[group]] nodes` entry names a node one way and belongs to one
+// group. One that matches no node is accepted: every node checks the same shared configuration,
+// and resolver pods come and go.
+fn group_nodes(cfg: &Config, r: &mut Report<'_>) {
+    let mut owner: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (i, g) in cfg.group.iter().enumerate() {
+        for (j, n) in g.nodes.iter().enumerate() {
+            if let Err(e) = NodeEntry::parse(n.as_str()) {
+                r.err(format!("group[{i}].nodes[{j}]"), e);
+            } else if let Some(other) = owner.insert(n.as_str(), g.name.as_str()) {
+                r.err(
+                    format!("group[{i}].nodes[{j}]"),
+                    format!(
+                        "`{n}` is in the nodes of group `{other}` and of group `{}`: an entry belongs to one group",
+                        g.name
+                    ),
+                );
+            }
+        }
     }
 }
 

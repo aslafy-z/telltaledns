@@ -2203,6 +2203,14 @@
             "type": "string"
           }
         },
+        "nodes": {
+          "description": "REQ: FLT-018 (ADR-216) — the cluster nodes whose otherwise unplaced devices belong to this\ngroup, e.g. `[\"kube:valinor\"]` for the devices of the site that Kubernetes node serves. A\ndevice that no `[[client]]` entry's `groups`, workload rule, or network places takes\nthe group of the node that answered it, before `default`. An entry is a node's name\n(`[node] name`, else the host name) or its node ID, `site:<name>` (the node's cluster\nsite), or `kube:<name>` (the Kubernetes node its pod runs on), matched exactly. When a\nnode matches several groups the most specific entry wins: a name or node ID, then\n`kube:`, then `site:`. An entry belongs to one group, has no space at either end, and\nmay match no node. Set it once every node knows it: an earlier version refuses a shared\nconfiguration that names it.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "priority": {
           "description": "When a client is in several groups, the union of their lists applies and other\nsettings come from the highest-priority group.",
           "type": "integer",

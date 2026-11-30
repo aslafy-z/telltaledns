@@ -117,6 +117,7 @@ const TABLE: &[(&str, Class)] = &[
     ("group[].lists[]", Plain),
     ("group[].name", Name(C::Group)),
     ("group[].networks[]", Scan),
+    ("group[].nodes[]", Name(C::Node)),
     ("group[].rebinding_allow[]", Free),
     ("group[].rewrite[].answer", Scan),
     ("group[].rewrite[].domain", Free),

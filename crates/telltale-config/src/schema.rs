@@ -804,6 +804,18 @@ pub struct GroupConfig {
     /// matching network; a `[[client]]` entry with its own `groups` still wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<Cidr>,
+    /// REQ: FLT-018 (ADR-216) — the cluster nodes whose otherwise unplaced devices belong to this
+    /// group, e.g. `["kube:valinor"]` for the devices of the site that Kubernetes node serves. A
+    /// device that no `[[client]]` entry's `groups`, workload rule, or network places takes
+    /// the group of the node that answered it, before `default`. An entry is a node's name
+    /// (`[node] name`, else the host name) or its node ID, `site:<name>` (the node's cluster
+    /// site), or `kube:<name>` (the Kubernetes node its pod runs on), matched exactly. When a
+    /// node matches several groups the most specific entry wins: a name or node ID, then
+    /// `kube:`, then `site:`. An entry belongs to one group, has no space at either end, and
+    /// may match no node. Set it once every node knows it: an earlier version refuses a shared
+    /// configuration that names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<SafeString>,
     /// Color for this group in charts and chips (`#rrggbb`); one is picked when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<SafeString>,

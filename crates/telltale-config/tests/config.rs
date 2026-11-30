@@ -399,6 +399,94 @@ color = "green"
     assert_eq!(text.len(), 2, "{text:?}");
 }
 
+// REQ: FLT-018 (ADR-216): `[[group]] nodes` reads a node's name or node ID, `site:<name>` and
+// `kube:<name>`; an entry no node matches is accepted, and an empty list is not written, so a
+// configuration without it reads as before on a node that doesn't know the key.
+#[test]
+fn flt_018_group_nodes_parse_and_are_not_written_while_empty() {
+    use telltale_config::NodeEntry;
+    let cfg = load_str(
+        r#"
+[[group]]
+name = "aman"
+nodes = ["kube:valinor", "site:west", "pi-attic", "n-7f3a9c"]
+
+[[group]]
+name = "iot"
+"#,
+    )
+    .unwrap()
+    .config;
+    let nodes: Vec<&str> = cfg.group[0]
+        .nodes
+        .iter()
+        .map(telltale_config::SafeString::as_str)
+        .collect();
+    assert_eq!(nodes, ["kube:valinor", "site:west", "pi-attic", "n-7f3a9c"]);
+    assert_eq!(cfg.group[1].nodes, Vec::new());
+    let written = serde_json::to_value(&cfg.group).unwrap();
+    assert_eq!(written[0]["nodes"].as_array().unwrap().len(), 4);
+    assert!(written[1].get("nodes").is_none(), "{written}");
+    let back: Vec<telltale_config::GroupConfig> = serde_json::from_value(written).unwrap();
+    assert_eq!(back, cfg.group);
+    // The entries, parsed.
+    assert_eq!(
+        NodeEntry::parse("pi-attic"),
+        Ok(NodeEntry::Node("pi-attic"))
+    );
+    assert_eq!(
+        NodeEntry::parse("kube:valinor"),
+        Ok(NodeEntry::Kube("valinor"))
+    );
+    assert_eq!(NodeEntry::parse("site:west"), Ok(NodeEntry::Site("west")));
+    // The `default` group may name nodes too.
+    assert!(load_str("[[group]]\nname = \"default\"\nnodes = [\"site:lab\"]\n").is_ok());
+}
+
+// REQ: FLT-018 (ADR-216): an entry is in one group only (the error names both groups, and a
+// repeat inside one group names it twice); an empty entry, a prefix without a name, a space at
+// either end of an entry or after a prefix, and an unknown prefix are refused, each with its
+// path. A name may hold spaces. Matching is exact, so entries that differ in case are two
+// entries.
+#[test]
+fn flt_018_group_nodes_validation() {
+    let errs = load_str(
+        r#"
+[[group]]
+name = "aman"
+nodes = ["kube:valinor", "site:west", "pi-attic", "site:west wing", "pi in the attic"]
+
+[[group]]
+name = "beleriand"
+nodes = ["kube:valinor", "site:West", "", "site:", "kube:", "site: west", " pi", "rack:7", "pi-cellar", "pi-cellar"]
+"#,
+    )
+    .unwrap_err();
+    let at = |path: &str| errors_at(&errs, path);
+    let dup = at("group[1].nodes[0]");
+    assert_eq!(dup.len(), 1, "{errs:?}");
+    assert!(
+        dup[0].contains("`kube:valinor`")
+            && dup[0].contains("`aman`")
+            && dup[0].contains("`beleriand`"),
+        "{dup:?}"
+    );
+    assert!(at("group[1].nodes[1]").is_empty(), "case differs: {errs:?}");
+    for j in 2..=7 {
+        assert_eq!(
+            at(&format!("group[1].nodes[{j}]")).len(),
+            1,
+            "{j}: {errs:?}"
+        );
+    }
+    assert!(at("group[1].nodes[7]")[0].contains("`rack:`"), "{errs:?}");
+    assert!(at("group[1].nodes[8]").is_empty(), "{errs:?}");
+    let twice = at("group[1].nodes[9]");
+    assert_eq!(twice.len(), 1, "{errs:?}");
+    assert_eq!(twice[0].matches("`beleriand`").count(), 2, "{twice:?}");
+    assert_eq!(errs.len(), 8, "{errs:?}");
+}
+
 #[test]
 fn flt_006_client_validation_errors() {
     let errs = load_str(

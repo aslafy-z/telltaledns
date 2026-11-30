@@ -288,6 +288,36 @@ name = \"pi\"
         );
     }
 
+    // REQ: FLT-018, CLU-003 (ADR-216): `[[group]] nodes` is shared configuration: it travels
+    // with its group and a replica takes the primary's. A group without it sends no `nodes`
+    // key, so a replica that doesn't know the key still reads the version.
+    #[test]
+    fn flt_018_group_nodes_are_shared_and_not_sent_while_empty() {
+        let primary = load(
+            "[[group]]\nname = \"aman\"\nnodes = [\"kube:valinor\", \"site:west\"]\n[[group]]\nname = \"iot\"\nnetworks = [\"192.168.2.0/24\"]\n",
+        );
+        let shared = shared_part(&primary);
+        assert_eq!(
+            shared["group"][0]["nodes"],
+            serde_json::json!(["kube:valinor", "site:west"])
+        );
+        assert!(shared["group"][1].get("nodes").is_none(), "{shared}");
+        let replica = load("[node]\nname = \"pi\"\n[cluster]\nsite = \"west\"\n");
+        let merged = with_shared(&replica, &shared).unwrap();
+        let nodes: Vec<&str> = merged.group[0]
+            .nodes
+            .iter()
+            .map(crate::SafeString::as_str)
+            .collect();
+        assert_eq!(nodes, ["kube:valinor", "site:west"]);
+        assert_eq!(merged.group[1].nodes, Vec::new());
+        // Taken away at the primary: nothing names it any more, and the replica follows.
+        let without = shared_part(&load("[[group]]\nname = \"aman\"\n"));
+        assert!(!without.to_string().contains("nodes"), "{without}");
+        let off = with_shared(&merged, &without).unwrap();
+        assert_eq!(off.group[0].nodes, Vec::new());
+    }
+
     // REQ: OBS-022, DNS-021, CLU-003 (regression 2026-10-09) — a replica whose own files leave
     // the M12 sections at their defaults takes the primary's: `[exclusions]` was skipped when
     // default, so the replica's merge didn't know the key and refused the whole version.
