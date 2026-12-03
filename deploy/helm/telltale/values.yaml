@@ -81,7 +81,7 @@ resolvers:
   nodeSelector: {}
   tolerations: []
   # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
-  # A DaemonSet refuses a required one that selects its pods: its rollout would never finish.
+  # Not a required one with a DaemonSet: its rollout's new pod would never be scheduled.
   affinity: {}
 
 image:

@@ -105,8 +105,7 @@ the chart's schema rejects a mistyped value with its path.
     `resolvers.tolerations` allow. Control-plane nodes usually carry a taint, so they get a pod
     only with a toleration for it. `resolvers.replicas` is not used. Leave out a required
     podAntiAffinity between resolver pods: a DaemonSet runs one pod per node already, and that
-    rule would leave a rollout's new pod pending on the node of the pod it replaces. The chart
-    refuses the combination.
+    rule would leave a rollout's new pod pending on the node of the pod it replaces.
   - **The same pods.** They join the controller, take its configuration and lists, and ship
     their query log, exactly as the Deployment's pods do, and the DNS Service, the
     NetworkPolicy, the metrics Service and the alert rules select them the same way. They are
