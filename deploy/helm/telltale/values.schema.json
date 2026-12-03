@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "mode": {
-      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009; resolvers.kind makes them a Deployment or a DaemonSet). Host-network resolvers come later.",
+      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009; resolvers.kind makes them a Deployment or a DaemonSet).",
       "enum": [
         "allInOne",
         "scaled"

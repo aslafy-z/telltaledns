@@ -8,7 +8,7 @@
 #   Secret, take its configuration and lists, ship their query log to it, and come and go
 #   freely (ephemeral members). DNS is spread over every pod; the UI and API stay on the
 #   controller. A node outside Kubernetes (a Pi) can join too: see `cluster.advertise`.
-# - `daemonSet` (host-network resolvers) comes later.
+#   The top-level `hostNetwork` is refused with `mode: scaled`.
 mode: allInOne
 
 # REQ: CLU-009 — clustering (mode: scaled).

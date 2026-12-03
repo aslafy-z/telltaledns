@@ -51,7 +51,8 @@ the chart's schema rejects a mistyped value with its path.
     DaemonSet (one on every node that `resolvers.nodeSelector`, `resolvers.affinity` and
     `resolvers.tolerations` allow) instead of a Deployment with `resolvers.replicas` pods. See
     [Scaling in Kubernetes](#scaling-in-kubernetes).
-  - `daemonSet` (host-network resolvers on every node) comes later.
+  - `mode: scaled` with `hostNetwork: true` is refused: the controller and a resolver pod on
+    one node would both bind port 53.
   - **Don't raise the replica count of a workload that shares one volume.** Every copy would
     share one node identity, `state.db`, and query log. Each TelltaleDNS process locks its data
     directory (`<data_dir>/telltale.lock`) for as long as it runs. A second process pointed at
