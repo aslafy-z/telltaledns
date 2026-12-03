@@ -84,7 +84,7 @@ kubectl -n telltale get svc telltale-dns     # EXTERNAL-IP: hand this out in DHC
       kube-vip.io/loadbalancerIPs: 192.168.1.53</code></pre></div>
   </div>
   <ul>
-    <li><b>Or answer on the node itself:</b> <code>hostNetwork: true</code> binds port 53 of the node (no LoadBalancer, and MAC addresses are visible). On Ubuntu nodes, turn off systemd-resolved's stub listener first.</li>
+    <li><b>Or answer on the node itself:</b> <code>hostNetwork: true</code> binds port 53 of the node (<code>service.dns.port</code>; no LoadBalancer, and MAC addresses are visible). On Ubuntu nodes, turn off systemd-resolved's stub listener first.</li>
     <li>If every query seems to come from a few addresses, the web UI says <b>Client IPs appear masked</b>. The usual cause is <code>externalTrafficPolicy: Cluster</code>.</li>
   </ul>
 </section>

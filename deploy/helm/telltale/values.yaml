@@ -93,10 +93,10 @@ config: |
   [node]
   # workers = 0  # auto: CPU limit or cores
 
-# Bind DNS on the node's network directly (port 53): real client IPs and MAC addresses, no
-# NAT, no LoadBalancer needed. Binding 53 on the host needs root with only NET_BIND_SERVICE
-# (all other capabilities dropped). On k3s this is fine (CoreDNS listens on cluster IPs only);
-# stop systemd-resolved's stub listener on the node first.
+# Bind DNS on the node's network directly (on `service.dns.port`, 53 by default): real client
+# IPs and MAC addresses, no NAT, no LoadBalancer needed. Binding 53 on the host needs root with
+# only NET_BIND_SERVICE (all other capabilities dropped). On k3s this is fine (CoreDNS listens
+# on cluster IPs only); stop systemd-resolved's stub listener on the node first.
 hostNetwork: false
 
 # Container port for DNS when not on the host network (the Service maps 53 to it).

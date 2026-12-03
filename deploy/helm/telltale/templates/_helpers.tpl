@@ -25,9 +25,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: all
 {{- end }}
 
-{{/* The DNS port inside the pod: 53 on the host network, else dnsPort. */}}
+{{/* REQ: OPS-003. The DNS port inside the pod: the Service port on the host network, else
+dnsPort. */}}
 {{- define "telltale.dnsPort" -}}
-{{- if .Values.hostNetwork }}53{{ else }}{{ .Values.dnsPort }}{{ end }}
+{{- if .Values.hostNetwork }}{{ .Values.service.dns.port }}{{ else }}{{ .Values.dnsPort }}{{ end }}
 {{- end }}
 
 {{/* REQ: DNS-002/003 — encrypted DNS is on, and the TLS Secret that serves it. */}}
