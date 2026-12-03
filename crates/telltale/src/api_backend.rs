@@ -2848,6 +2848,11 @@ impl Backend for ApiBackend {
             &self.src.config.load(),
             &self.src.pipeline.current().policy.clients,
         ));
+        // REQ: CLU-009 (ADR-233) — `TELLTALE_CLUSTER_SITE` gave no site where it was meant to.
+        reasons.extend(crate::site_scope::env_reasons(
+            crate::site_scope::site_env(),
+            &self.src.config.load(),
+        ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).
         let mut maintenance = Vec::new();

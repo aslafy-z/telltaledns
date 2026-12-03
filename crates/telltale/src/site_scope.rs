@@ -7,7 +7,8 @@
 //! decided when the policy is built (`ClientTable::for_site`), so nothing here runs per query.
 //!
 //! This module also says when that goes wrong without being invalid: a site that differs from
-//! `[cluster] site`, a `site:` that no node has, a node that no group selects.
+//! `[cluster] site`, a `site:` that no node has, a node that no group selects, and a site that
+//! `TELLTALE_CLUSTER_SITE` was meant to give and didn't (ADR-233).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -90,6 +91,38 @@ pub(crate) fn reasons(cfg: &Config, clients: &ClientTable) -> Vec<HealthReason> 
         Some((announced, configured)) => vec![site_differs(&announced, &configured)],
         None => Vec::new(),
     }
+}
+
+/// REQ: CLU-009 (ADR-233) — what this process's environment says of its site, read once: the
+/// environment of a process doesn't change.
+pub(crate) fn site_env() -> telltale_config::SiteEnv {
+    static ENV: OnceLock<telltale_config::SiteEnv> = OnceLock::new();
+    *ENV.get_or_init(telltale_config::SiteEnv::from_process)
+}
+
+/// REQ: CLU-009 (ADR-233) — the health reason a node has while `TELLTALE_CLUSTER_SITE` is empty:
+/// `site_empty`, with the site it uses instead.
+pub(crate) fn env_reasons(env: telltale_config::SiteEnv, cfg: &Config) -> Vec<HealthReason> {
+    if env.fell_back() {
+        vec![site_empty(&announced(cfg))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The reason itself (also made by the tests that hold every reason to its documentation).
+pub(crate) fn site_empty(site: &str) -> HealthReason {
+    crate::health::with(
+        crate::health::reason(
+            crate::health::DEGRADED,
+            "site_empty",
+            format!(
+                "TELLTALE_CLUSTER_SITE is empty: its site is `{site}`, from `[cluster] site`, and its devices get that site's groups"
+            ),
+            "#/cluster",
+        ),
+        [("site", site.into())],
+    )
 }
 
 /// The reason itself (also made by the tests that hold every reason to its documentation).
@@ -358,6 +391,29 @@ mod tests {
             .load()
             .unwrap_or_else(|e| panic!("{e:?}"))
             .config
+    }
+
+    // REQ: CLU-009 (ADR-233) — `site_empty` is said only while the site variable is empty, with
+    // the site the node uses instead; no group needs `nodes` for it.
+    #[test]
+    fn clu_009_the_site_variable_says_when_the_node_fell_back() {
+        use telltale_config::SiteEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), "edge", "");
+        let env = |vars: &[(&str, &str)]| SiteEnv::from_vars(vars.iter().copied());
+        assert!(env_reasons(env(&[]), &cfg).is_empty(), "no variable");
+        assert!(
+            env_reasons(env(&[("TELLTALE_CLUSTER_SITE", "space")]), &cfg).is_empty(),
+            "a site from the variable"
+        );
+        let r = env_reasons(env(&[("TELLTALE_CLUSTER_SITE", "")]), &cfg);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].code.as_str(), r[0].level.as_str()),
+            ("site_empty", "degraded")
+        );
+        assert_eq!(r[0].params.get("site"), Some(&"edge".into()));
+        assert!(r[0].summary.contains("`edge`"), "{}", r[0].summary);
     }
 
     const HOMES: &str = r#"
