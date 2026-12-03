@@ -67,7 +67,11 @@ pub(crate) fn start(
             );
         }
     }
-    if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
+    // REQ: CLU-009 — an ephemeral member (a resolver pod) only dials out: no peer dials it
+    // (it's never primary, eligible or a voter), so it opens no cluster port.
+    if cfg.cluster.ephemeral {
+        debug!("cluster port: not opened on an ephemeral member");
+    } else if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
         let (c, stop) = (Arc::clone(&cluster), stop.clone());
         tokio::spawn(async move {
             if let Err(e) = net::serve(c, addr, stop).await {
@@ -1994,5 +1998,51 @@ mod tests {
             init(&cfg, &mut out, "again", vec![], None, "api"),
             ExitCode::FAILURE
         );
+    }
+
+    /// REQ: CLU-009 — a member opens its cluster port; an ephemeral member (a resolver pod)
+    /// doesn't, as nothing dials it.
+    #[tokio::test]
+    async fn clu_009_an_ephemeral_member_opens_no_cluster_port() {
+        for ephemeral in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            Identity::init(
+                dir.path(),
+                "lab",
+                vec!["https://127.0.0.1:7443".to_owned()],
+                "k8s",
+            )
+            .unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let toml = format!(
+                "[node]\ndata_dir = {:?}\n[cluster]\nlisten = \"127.0.0.1:{port}\"\nephemeral = {ephemeral}\n",
+                dir.path().display().to_string()
+            );
+            let cfg = telltale_config::Loader::new()
+                .toml_str("t.toml", &toml)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config;
+            let (stop_tx, stop) = watch::channel(false);
+            assert!(start(&cfg, &stop).is_some());
+            let mut open = false;
+            for _ in 0..40 {
+                if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .is_ok()
+                {
+                    open = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(open, !ephemeral, "ephemeral = {ephemeral}");
+            let _ = stop_tx.send(true);
+        }
     }
 }
