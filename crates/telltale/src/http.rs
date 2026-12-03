@@ -511,18 +511,14 @@ fn render_maintenance(src: &Sources, w: &mut PromWriter) {
     );
 }
 
-/// REQ: CLU-009 (ADR-233) — `TELLTALE_CLUSTER_SITE` is empty.
+/// REQ: CLU-009 (ADR-233, ADR-234) — `TELLTALE_CLUSTER_SITE` is empty, or unset where required.
 fn render_site_env(w: &mut PromWriter, env: telltale_config::SiteEnv) {
     w.family(
         "telltale_cluster_site_empty",
         "gauge",
-        "1 while TELLTALE_CLUSTER_SITE is empty: this node uses its [cluster] site.",
+        "1 while TELLTALE_CLUSTER_SITE is empty (or unset where a site is required): this node uses its [cluster] site.",
     )
-    .sample(
-        "telltale_cluster_site_empty",
-        &[],
-        u8::from(env.fell_back()),
-    );
+    .sample("telltale_cluster_site_empty", &[], u8::from(env.fell_back()));
 }
 
 /// REQ: OPS-010 — peers' maintenance windows (kept while they're silent), so the chart's

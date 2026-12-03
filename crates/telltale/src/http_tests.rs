@@ -1803,6 +1803,8 @@ fn clu_009_the_site_fallback_is_a_metric() {
     assert!(text(SiteEnv::default()).contains("telltale_cluster_site_empty 0"));
     let empty = SiteEnv::from_vars([("TELLTALE_CLUSTER_SITE", "")]);
     assert!(text(empty).contains("telltale_cluster_site_empty 1"));
+    let missing = SiteEnv::from_vars([("TELLTALE_CLUSTER_SITE_REQUIRED", "true")]);
+    assert!(text(missing).contains("telltale_cluster_site_empty 1"));
     assert!(
         render(&sources()).contains("telltale_cluster_site_empty "),
         "rendered with the rest"
