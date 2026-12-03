@@ -1,18 +1,74 @@
 {{- if include "telltale.scaled" . }}
+{{- $daemonSet := include "telltale.resolverDaemonSet" . }}
 # REQ: CLU-009 — resolver pods: they join the controller on start (ephemeral members), serve
 # its configuration and lists, ship their query log to it, and turn ready only once synced.
+{{- if $daemonSet }}
+# REQ: OPS-002 (ADR-234). resolvers.kind: DaemonSet runs one pod on every node that its
+# nodeSelector, affinity and tolerations allow; resolvers.replicas is not used.
+{{- /* A surge pod starts on the node of the pod it replaces: a required anti-affinity that selects
+the resolver pods leaves it pending, and the rollout never finishes. Each term's selector is
+matched against the resolver pods' labels. A term whose label keys set the old pod apart, or
+whose namespaces may leave out this release's (a non-empty namespaceSelector, or namespaces
+without it), is not judged. */}}
+{{- $labels := merge (include "telltale.resolverLabels" . | fromYaml) (.Values.podLabels | default dict) }}
+{{- $anti := get (.Values.resolvers.affinity | default dict) "podAntiAffinity" | default dict }}
+{{- range (get $anti "requiredDuringSchedulingIgnoredDuringExecution" | default list) }}
+{{- $term := . | default dict }}
+{{- $selector := get $term "labelSelector" }}
+{{- $namespaces := get $term "namespaces" | default list }}
+{{- /* Kubernetes adds `key In (the new pod's value)` for each matchLabelKeys key and `key NotIn
+(its value)` for each mismatchLabelKeys key the new pod carries, and ignores the others. A
+DaemonSet's revision labels differ between the old and new pods; the chart's are the same. */}}
+{{- $revision := list "controller-revision-hash" "pod-template-generation" }}
+{{- $apart := false }}
+{{- range (get $term "matchLabelKeys" | default list) }}
+{{- if has (toString .) $revision }}{{ $apart = true }}{{ end }}
+{{- end }}
+{{- range (get $term "mismatchLabelKeys" | default list) }}
+{{- if hasKey $labels (toString .) }}{{ $apart = true }}{{ end }}
+{{- end }}
+{{- $nsSelector := get $term "namespaceSelector" }}
+{{- $allNamespaces := and (kindIs "map" $nsSelector) (empty $nsSelector) }}
+{{- $here := or $allNamespaces (and (not $nsSelector) (or (not $namespaces) (has $.Release.Namespace $namespaces))) }}
+{{- $judged := and (kindIs "map" $selector) (not $apart) $here }}
+{{- if $judged }}
+{{- $selects := true }}
+{{- range $key, $value := (get $selector "matchLabels" | default dict) }}
+{{- if or (not (hasKey $labels $key)) (ne (get $labels $key | toString) (toString $value)) }}{{ $selects = false }}{{ end }}
+{{- end }}
+{{- range (get $selector "matchExpressions" | default list) }}
+{{- $e := . | default dict }}
+{{- $key := get $e "key" | toString }}
+{{- $values := list }}
+{{- range (get $e "values" | default list) }}{{ $values = append $values (toString .) }}{{ end }}
+{{- $set := hasKey $labels $key }}
+{{- $in := and $set (has (get $labels $key) $values) }}
+{{- $op := get $e "operator" | toString }}
+{{- if or (and (eq $op "In") (not $in)) (and (eq $op "NotIn") $in) (and (eq $op "Exists") (not $set)) (and (eq $op "DoesNotExist") $set) }}
+{{- $selects = false }}
+{{- end }}
+{{- end }}
+{{- if $selects }}
+{{- fail "resolvers.affinity: a required podAntiAffinity that selects the resolver pods keeps a DaemonSet's new pod off the node of the pod it replaces, so a rollout never finishes. Remove it: a DaemonSet runs one pod per node already" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $daemonSet }}DaemonSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "telltale.fullname" . }}-resolver
   labels:
     {{- include "telltale.labels" . | nindent 4 }}
 spec:
+  {{- if not $daemonSet }}
   replicas: {{ .Values.resolvers.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "telltale.resolverLabels" . | nindent 6 }}
-  strategy:
+  {{- /* The new pod syncs and turns ready before the old one stops. */}}
+  {{ if $daemonSet }}updateStrategy{{ else }}strategy{{ end }}:
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   template:
