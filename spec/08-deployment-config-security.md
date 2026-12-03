@@ -26,8 +26,8 @@ Chart: `deploy/helm/telltale`.
 | Value `mode` | Objects | Use |
 |---|---|---|
 | `allInOne` (default) | 1× StatefulSet (role=all, PVC) + Services | Small clusters, single replica, simplest |
-| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `telltale_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity. With `resolvers.kind: DaemonSet` (ADR-236) the resolver pods are a DaemonSet instead: the same pod on every node that `resolvers.nodeSelector`, `affinity` and `tolerations` allow, no replica count. Not on the host network | Production, HA within the cluster; the DaemonSet where each node answers the devices in front of it (`externalTrafficPolicy: Local`, an address per node or per site) |
-| `daemonSet` | not a mode of its own: `mode: scaled` with `resolvers.kind: DaemonSet` (ADR-236), the controller StatefulSet beside it | Bare-metal clusters wanting true client IPs and node-local DNS |
+| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `telltale_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity. With `resolvers.kind: DaemonSet` (ADR-236) the resolver pods are a DaemonSet instead: the same pod on every node that `resolvers.nodeSelector`, `affinity` and `tolerations` allow, no replica count. `resolvers.hostNetwork: true` (ADR-237) puts them on the node's network; the controller stays off it (`hostNetwork` is refused with `mode: scaled`) | Production, HA within the cluster; the DaemonSet where each node answers the devices in front of it (`externalTrafficPolicy: Local`, an address per node or per site) |
+| `daemonSet` | not a mode of its own: `mode: scaled` with `resolvers.kind: DaemonSet` and `resolvers.hostNetwork: true` (ADR-236, ADR-237), the controller StatefulSet off the host network | Bare-metal clusters wanting true client IPs and node-local DNS |
 
 ### 3.2 Exposure and the client-IP problem (critical for analytics)
 Per-client analytics are worthless if every query appears to come from a node IP. The chart therefore:
@@ -43,7 +43,7 @@ Per-client analytics are worthless if every query appears to come from a node IP
 - NetworkPolicy: allow 53/udp+tcp from configured CIDRs; 8443 cluster port between TelltaleDNS pods and from external cluster members (configurable CIDR, e.g., the Pi); egress to upstreams.
 - Resources (defaults): resolver requests 50m/48Mi, limits 1 CPU/128Mi; controller requests 100m/96Mi, limits 2 CPU/512Mi (list compile). `GOMAXPROCS`-equivalent: worker threads default to `min(cpu limit, cores)`, read from the cgroup quota.
 - cert-manager: an optional `Certificate` for DoH/DoT; the binary hot-reloads mounted certs.
-- Upgrades: `maxUnavailable: 0, maxSurge: 1` for resolvers; `preStop` sleep 5 s plus graceful drain (OPS-007) so in-flight TCP/DoH finish.
+- Upgrades: `maxUnavailable: 0, maxSurge: 1` for resolvers off the host network, `maxUnavailable: 1, maxSurge: 0` on it (two pods can't bind port 53 on one node; ADR-237); `preStop` sleep 5 s plus graceful drain (OPS-007) so in-flight TCP/DoH finish.
 
 ### 3.4 Hybrid with an external Pi (the owner's topology)
 ```yaml

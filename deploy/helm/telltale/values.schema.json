@@ -293,6 +293,10 @@
           "type": "integer",
           "minimum": 0
         },
+        "hostNetwork": {
+          "description": "REQ: OPS-002 (ADR-237). The resolver pods on their node's network (port 53 on the node's address).",
+          "type": "boolean"
+        },
         "ephemeralTtlSeconds": {
           "type": "integer",
           "minimum": 60

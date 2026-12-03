@@ -11,9 +11,12 @@
 #      the outside node gets the next change only after the bake.
 # REQ: OPS-002, OPS-003 (ADR-236, T35.1 AC 4). `KIND=DaemonSet`: the same with a resolver pod
 # on each of three nodes, plus a rollout (5) and switching the kind both ways (7, 8).
+# REQ: OPS-002 (ADR-237, T35.2 AC 4). `HOST_NETWORK=1`: the resolver pods on the host network;
+# each node answers on port 53 of its own address (2a), and a rollout replaces pods in place (5).
 #
 #   deploy/helm/scaled-e2e.sh [path/to/telltale]   (default: target/debug/telltale)
 #   KIND=DaemonSet ...   the resolver pods as a DaemonSet, on three nodes
+#   KIND=DaemonSet HOST_NETWORK=1 ...   and on the host network
 #   KEEP=1 ...   leave the kind cluster running
 # Needs docker, kind, kubectl, helm, python3.
 set -euo pipefail
@@ -26,6 +29,13 @@ case "$KIND" in
   DaemonSet) name=telltale-scaled-ds; obj=ds/t-telltale-resolver ;;
   *) echo "KIND: Deployment or DaemonSet, not '$KIND'"; exit 2 ;;
 esac
+HOST_NETWORK=${HOST_NETWORK:-}
+dport=5353
+if [[ -n "$HOST_NETWORK" ]]; then
+  [[ "$KIND" == DaemonSet ]] || { echo "HOST_NETWORK=1 needs KIND=DaemonSet"; exit 2; }
+  name=telltale-scaled-ds-host
+  dport=53
+fi
 ns=dns
 image=telltale:scaled-e2e
 E=$(mktemp -d)
@@ -63,11 +73,11 @@ wait_port() { # local port: until a forward accepts connections (at most 20 s)
   done
   return 1
 }
-tcp_q() { # local port, name -> the first A record a pod answers over TCP ('' for none)
-  python3 - "$1" "$2" <<'PY'
+tcp_q() { # local port, name [address] -> the first A record a pod answers over TCP ('' for none)
+  python3 - "$1" "$2" "${3:-127.0.0.1}" <<'PY'
 import socket, struct, sys
 q = struct.pack('>HHHHHH', 7, 0x0100, 1, 0, 0, 0) + b''.join(bytes([len(l)]) + l.encode() for l in sys.argv[2].split('.')) + b'\0' + struct.pack('>HH', 1, 1)
-s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 3); s.sendall(struct.pack('>H', len(q)) + q)
+s = socket.create_connection((sys.argv[3], int(sys.argv[1])), 3); s.sendall(struct.pack('>H', len(q)) + q)
 n = struct.unpack('>H', s.recv(2))[0]; r = b''
 while len(r) < n: r += s.recv(n - len(r))
 print('.'.join(str(b) for b in r[-4:]) if struct.unpack('>H', r[6:8])[0] else '')
@@ -158,6 +168,7 @@ if [[ "$KIND" == DaemonSet ]]; then
   # The toleration puts a pod on the control-plane node too: every node of the cluster.
   printf '%s\n' 'resolvers:' '  kind: DaemonSet' '  ephemeralTtlSeconds: 60' '  tolerations:' \
     '    - { key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }' > "$E/resolvers.yaml"
+  [[ -n "$HOST_NETWORK" ]] && echo '  hostNetwork: true' >> "$E/resolvers.yaml"
   n=$(kubectl get nodes -o name | wc -l)
 else
   echo 'resolvers: { replicas: 2, ephemeralTtlSeconds: 60 }' > "$E/resolvers.yaml"
@@ -177,8 +188,16 @@ for _ in $(seq 30); do up=$(metric http://127.0.0.1:19153 telltale_cluster_peers
 if [[ "$KIND" == DaemonSet ]]; then
   [[ "$(resolver_pods | wc -l)" == "$n" && "$(resolver_pods | awk '{print $2}' | sort -u | wc -l)" == "$n" ]] \
     || fail "not one resolver pod on each of the $n nodes: $(resolver_pods | tr '\n' ';')"
-  [[ "$(k get "$obj" -o jsonpath='{.spec.replicas}/{.spec.updateStrategy.rollingUpdate.maxUnavailable}/{.spec.updateStrategy.rollingUpdate.maxSurge}')" == /0/1 ]] \
-    || fail "the DaemonSet has a replica count, or not the new-pod-first update strategy"
+  want=/0/1
+  [[ -n "$HOST_NETWORK" ]] && want=/1/0
+  [[ "$(k get "$obj" -o jsonpath='{.spec.replicas}/{.spec.updateStrategy.rollingUpdate.maxUnavailable}/{.spec.updateStrategy.rollingUpdate.maxSurge}')" == "$want" ]] \
+    || fail "the DaemonSet has a replica count, or not the update strategy $want"
+  if [[ -n "$HOST_NETWORK" ]]; then
+    # REQ: OPS-002 (ADR-237).
+    k get pods -l app.kubernetes.io/component=resolver -o jsonpath='{range .items[*]}{.status.podIP}={.status.hostIP}{"\n"}{end}' \
+      | awk -F= '$1 != $2 {bad = 1} END {exit bad}' || fail "a resolver pod isn't on its node's address"
+    [[ "$(k get pod t-telltale-0 -o jsonpath='{.spec.hostNetwork}')" != true ]] || fail "the controller is on the host network"
+  fi
   echo "ok ($n resolver pods joined, one on each node)"
 else
   echo "ok (2 resolver pods joined)"
@@ -186,7 +205,7 @@ fi
 
 echo "== 2. DNS through a resolver pod"
 pod=$(k get pods -l app.kubernetes.io/component=resolver -o jsonpath='{.items[0].metadata.name}')
-forward "pod/$pod" 15353:5353
+forward "pod/$pod" "15353:$dport"
 pod_fwd=$FWD
 wait_port 15353 || fail "the port-forward to $pod never came up"
 ans=$(tcp_q 15353 scaled.e2e.test) || ans=""
@@ -201,7 +220,7 @@ if [[ "$KIND" == DaemonSet ]]; then
   while read -r p node <&3; do
     [[ "$p" == "$pod" ]] && continue
     port=$((port + 1))
-    forward "pod/$p" "$port:5353"
+    forward "pod/$p" "$port:$dport"
     wait_port "$port" || fail "the port-forward to $p never came up"
     ans=$(tcp_q "$port" scaled.e2e.test) || ans=""
     [[ "$ans" == 10.9.8.7 ]] || fail "resolver pod $p on $node answered '$ans'"
@@ -209,7 +228,16 @@ if [[ "$KIND" == DaemonSet ]]; then
     checked=$((checked + 1))
   done 3< "$E/pods.txt"
   [[ "$checked" == $((n - 1)) ]] || fail "checked $checked other resolver pods, not $((n - 1))"
-  echo "ok ($n pods)"
+  if [[ -n "$HOST_NETWORK" ]]; then
+    # REQ: OPS-002 (ADR-237).
+    for ip in $(kubectl get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}'); do
+      ans=$(tcp_q 53 scaled.e2e.test "$ip") || ans=""
+      [[ "$ans" == 10.9.8.7 ]] || fail "node $ip answered '$ans' on port 53"
+    done
+    echo "ok ($n pods, each on port 53 of its node)"
+  else
+    echo "ok ($n pods)"
+  fi
 fi
 
 echo "== 2b. the controller knows each pod's name, Kubernetes node, and load (T6.14)"
@@ -313,9 +341,16 @@ fi
 echo "ok"
 
 if [[ "$KIND" == DaemonSet ]]; then
-  echo "== 5. a rollout starts each node's new pod before it stops the old one"
-  # REQ: OPS-002 (ADR-236). Pods are counted here: the DaemonSet's numberReady looks at the
-  # oldest pod of a node only, which is the one stopping.
+  if [[ -n "$HOST_NETWORK" ]]; then
+    echo "== 5. a rollout replaces each node's pod in place, one node at a time"
+    # REQ: OPS-002 (ADR-237).
+    floor=$((n - 1))
+  else
+    echo "== 5. a rollout starts each node's new pod before it stops the old one"
+    # REQ: OPS-002 (ADR-236). Pods are counted here: the DaemonSet's numberReady looks at the
+    # oldest pod of a node only, which is the one stopping.
+    floor=$n
+  fi
   resolver_pods | awk '{print $1}' | sort > "$E/before.txt"
   k rollout restart "$obj" >/dev/null
   low=$n
@@ -330,7 +365,7 @@ if [[ "$KIND" == DaemonSet ]]; then
   done
   [[ "$seen" == "$gen" && "${updated:-0}" == "$n" && "${available:-0}" == "$n" ]] \
     || fail "the rollout didn't finish (ready/updated/available/observed/generation $st)"
-  (( low >= n )) || fail "only $low of $n nodes had a ready resolver pod at one point of the rollout"
+  (( low >= floor )) || fail "only $low of $n nodes had a ready resolver pod at one point of the rollout (at least $floor)"
   resolver_pods | awk '{print $1}' | sort > "$E/after.txt"
   [[ -z "$(comm -12 "$E/before.txt" "$E/after.txt")" ]] || fail "the rollout kept a pod: $(comm -12 "$E/before.txt" "$E/after.txt")"
   api_names_every_pod || fail "after the rollout the cluster API doesn't place each pod on its node: pods $(tr '\n' ';' < "$E/pods.txt")"

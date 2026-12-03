@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# REQ: OPS-002, OPS-003, CLU-009 (ADR-236, T35.1). `resolvers.kind` with `helm template` only;
-# deploy/helm/scaled-e2e.sh runs the DaemonSet on kind.
+# REQ: OPS-002, OPS-003, CLU-009 (ADR-236, ADR-237, T35.1, T35.2). `resolvers.kind` and
+# `resolvers.hostNetwork` with `helm template` only; deploy/helm/scaled-e2e.sh runs them on kind.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -108,6 +108,42 @@ grep -q '^kind: PrometheusRule$' "$tmp/rest-ds.cut" && grep -q '^kind: NetworkPo
   && ! grep -q '^kind: DaemonSet$' "$tmp/rest-ds.cut" || bad "the comparison doesn't cover what it should"
 same "every other object is the same with either kind" "$tmp/rest-deploy.cut" "$tmp/rest-ds.cut"
 
+net_of() { grep -E '^      (hostNetwork|dnsPolicy):|^            (runAsUser|runAsNonRoot): |^              add: |containerPort: (53|5353)$' "$1" | sed -E 's/^ +//'; }
+for kind in Deployment DaemonSet; do
+  resolvers "${scaled[@]}" --set "resolvers.kind=$kind" --set resolvers.hostNetwork=true > "$tmp/host.yaml"
+  net_of "$tmp/host.yaml" > "$tmp/host.got"
+  printf '%s\n' 'hostNetwork: true' 'dnsPolicy: ClusterFirstWithHostNet' 'runAsUser: 0' 'runAsNonRoot: false' \
+    'add: [NET_BIND_SERVICE]' 'containerPort: 53' 'containerPort: 53' > "$tmp/host.want"
+  same "$kind on the host network: port 53, root with NET_BIND_SERVICE" "$tmp/host.want" "$tmp/host.got"
+  grep -q 'rollingUpdate: { maxUnavailable: 1, maxSurge: 0 }' "$tmp/host.yaml" \
+    && ok "$kind on the host network: the old pod stops first" || bad "$kind rollout: $(grep rollingUpdate "$tmp/host.yaml")"
+done
+# The pods' DNS from kubernetes.ownPodsUseClusterDns wins over ClusterFirstWithHostNet.
+resolvers "${scaled[@]}" --set resolvers.hostNetwork=true --set kubernetes.enabled=true --set kubernetes.clusterDns=10.96.0.10 > "$tmp/host-kdns.yaml"
+grep -q '^      dnsPolicy: None$' "$tmp/host-kdns.yaml" && ! grep -q 'ClusterFirstWithHostNet' "$tmp/host-kdns.yaml" \
+  && ok "on the host network, the pods' own cluster DNS is kept" || bad "dnsPolicy: $(grep dnsPolicy "$tmp/host-kdns.yaml")"
+# 20-resolver.toml's list replaces 00-chart.toml's: it must match an allInOne pod's on the host network.
+enc=(--set encrypted.dot.enabled=true --set encrypted.doh.enabled=true --set encrypted.doh.http3=true
+  --set encrypted.doq.enabled=true --set encrypted.tls.secretName=tls --set encrypted.proxyProtocol=true)
+listeners() { awk '/^    \[\[listen\]\]$/ {on = 1} /^    \[[a-z.]+\]$/ {on = 0} on && NF' ; }
+for e in "" all; do
+  set_enc=(); [[ -n "$e" ]] && set_enc=("${enc[@]}")
+  render "${scaled[@]}" "${set_enc[@]}" --set resolvers.hostNetwork=true --show-only templates/configmap.yaml \
+    | sed -n '/^  20-resolver.toml: |$/,$p' | listeners > "$tmp/res-listen.got"
+  render --set hostNetwork=true "${set_enc[@]}" --show-only templates/configmap.yaml \
+    | sed -n '/^  00-chart.toml: |$/,/^  [^ ]/p' | listeners > "$tmp/res-listen.want"
+  [[ "$(grep -c '^    \[\[listen\]\]$' "$tmp/res-listen.got")" -ge 2 ]] || bad "no listeners found in 20-resolver.toml"
+  same "the resolver pods' host listeners are an allInOne pod's on the host network (${e:-plain})" "$tmp/res-listen.want" "$tmp/res-listen.got"
+done
+render "${scaled[@]}" --show-only templates/configmap.yaml | sed -n '/^  20-resolver.toml: |$/,$p' | grep -q '\[\[listen\]\]' \
+  && bad "20-resolver.toml has listeners off the host network" || ok "off the host network the resolver pods keep 00-chart.toml's listeners"
+render "${scaled[@]}" > "$tmp/pod-net.yaml"
+render "${scaled[@]}" --set resolvers.hostNetwork=true > "$tmp/host-net.yaml"
+cut_cm() { rest "$1" | awk '/^# Source: /{skip = ($3 == "telltale/templates/configmap.yaml")} !skip' | grep -v 'checksum/config:'; }
+same "with resolvers.hostNetwork every other object is the same" <(cut_cm "$tmp/pod-net.yaml") <(cut_cm "$tmp/host-net.yaml")
+render "${scaled[@]}" --set resolvers.hostNetwork=false > "$tmp/false.yaml"
+same "resolvers.hostNetwork: false is the default render" "$tmp/pod-net.yaml" "$tmp/false.yaml"
+
 for k in StatefulSet daemonset ""; do
   if out=$(render "${scaled[@]}" --set "resolvers.kind=$k" 2>&1); then
     bad "resolvers.kind='$k' renders"
@@ -118,13 +154,25 @@ for k in StatefulSet daemonset ""; do
   fi
 done
 for kind in Deployment DaemonSet; do
-  if out=$(render "${scaled[@]}" --set "resolvers.kind=$kind" --set hostNetwork=true 2>&1); then
-    bad "mode: scaled with hostNetwork renders ($kind)"
-  elif grep -q "mode: scaled with hostNetwork isn't supported yet" <<<"$out"; then
-    ok "mode: scaled with hostNetwork is refused ($kind)"
-  else
-    bad "hostNetwork ($kind): unexpected error: $out"
-  fi
+  for rh in "" --set=resolvers.hostNetwork=true; do
+    label=$kind${rh:+, resolvers.hostNetwork true}
+    if out=$(render "${scaled[@]}" --set "resolvers.kind=$kind" --set hostNetwork=true $rh 2>&1); then
+      bad "mode: scaled with the top-level hostNetwork renders ($label)"
+    elif grep -q "mode: scaled with hostNetwork: the controller can't be on the host network" <<<"$out"; then
+      ok "mode: scaled with the top-level hostNetwork is refused ($label)"
+    else
+      bad "hostNetwork ($label): unexpected error: $out"
+    fi
+  done
+done
+for v in --set=resolvers.hostNetwork=yes --set=resolvers.hostNetwork=1; do
+if out=$(render "${scaled[@]}" "$v" 2>&1); then
+  bad "resolvers.hostNetwork takes $v"
+elif grep -q 'schema' <<<"$out" && grep -Eq "resolvers[./]hostNetwork" <<<"$out"; then
+  ok "resolvers.hostNetwork is a boolean (values.schema.json)"
+else
+  bad "resolvers.hostNetwork ($v): unexpected error: $out"
+fi
 done
 
 exit "$fail"
