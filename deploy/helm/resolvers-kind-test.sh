@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# REQ: OPS-002, OPS-003, CLU-009 (ADR-234, T35.1). `resolvers.kind` in `mode: scaled`:
-#   1. `Deployment` (the default) renders a Deployment with `resolvers.replicas` pods that
-#      starts a new pod before it stops an old one;
-#   2. `DaemonSet` renders a DaemonSet of the same name with the same pod template, no
-#      `replicas`, and the same rollout; nothing else in the release changes;
-#   3. the values schema refuses another kind, `hostNetwork` stays refused with either kind, and
-#      so does a required anti-affinity that selects the resolver pods.
-# `helm template` only: no cluster needed. deploy/helm/scaled-e2e.sh runs the DaemonSet on kind.
+# REQ: OPS-002, OPS-003, CLU-009 (ADR-234, T35.1). `resolvers.kind` with `helm template` only;
+# deploy/helm/scaled-e2e.sh runs the DaemonSet on kind.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -19,14 +13,12 @@ scaled=(--set mode=scaled --set cluster.bootstrapSecret.existingSecret=join)
 ds=("${scaled[@]}" --set resolvers.kind=DaemonSet)
 render() { helm template rk "$here/telltale" -n dns "$@"; }
 resolvers() { render "$@" --show-only templates/resolvers.yaml; }
-# The part of the resolver object above its pod template, and the pod template itself.
 head_of() { sed '/^  template:$/,$d' "$1"; }
 template_of() { sed -n '/^  template:$/,$p' "$1"; }
 same() { # label file file
   if diff -u "$2" "$3" > "$tmp/diff"; then ok "$1"; else bad "$1"; head -40 "$tmp/diff"; fi
 }
 
-# 1. The default kind.
 render > "$tmp/allinone.yaml"
 grep -q '^# Source: telltale/templates/resolvers.yaml$' "$tmp/allinone.yaml" && bad "allInOne renders a resolver object" || ok "allInOne renders no resolver object"
 render --set resolvers.kind=DaemonSet > "$tmp/allinone-ds.yaml"
@@ -69,7 +61,6 @@ head_of "$tmp/deploy.yaml" | sed -E -e 's|^(    helm.sh/chart: ).*|\1CHART|' \
   -e 's|^(    app.kubernetes.io/version: ).*|\1VERSION|' > "$tmp/deploy-head.got"
 same "the Deployment above its pod template: replicas, selector and strategy" "$tmp/deploy-head.want" "$tmp/deploy-head.got"
 
-# 2. The DaemonSet.
 resolvers "${ds[@]}" > "$tmp/ds.yaml"
 grep -q '^kind: DaemonSet$' "$tmp/ds.yaml" && ! grep -q '^kind: Deployment$' "$tmp/ds.yaml" \
   && ok "kind: DaemonSet renders a DaemonSet and no Deployment" || bad "kind: $(grep '^kind:' "$tmp/ds.yaml")"
@@ -86,7 +77,6 @@ same "the DaemonSet's pod template is the Deployment's" "$tmp/deploy-template.ya
 resolvers "${ds[@]}" --set resolvers.replicas=7 > "$tmp/ds-replicas.yaml"
 same "resolvers.replicas is not used with a DaemonSet" "$tmp/ds.yaml" "$tmp/ds-replicas.yaml"
 
-# The scheduling values reach both kinds alike.
 cat > "$tmp/sched.yaml" <<'EOF'
 resolvers:
   nodeSelector: { telltaledns.io/site: paris }
@@ -105,14 +95,12 @@ same "nodeSelector, tolerations and affinity are the same in both kinds" "$tmp/d
 grep -q 'telltaledns.io/site: paris' "$tmp/ds-sched.yaml" && grep -q 'node-role.kubernetes.io/control-plane' "$tmp/ds-sched.yaml" \
   && grep -q 'kubernetes.io/arch' "$tmp/ds-sched.yaml" && ok "the DaemonSet carries them" || bad "scheduling values missing from the DaemonSet"
 
-# Everything that isn't the resolver object: Services, the ConfigMap, the controller, the
-# NetworkPolicy, the ServiceMonitor and the alert rules select pods by label, never by kind.
+# Every other object selects the pods by label, so none may change with the kind.
 all=(--set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set prometheusRule.enabled=true
   --set grafanaDashboard.enabled=true --set upgradeHook.enabled=true --set upgradeHook.tokenSecret.name=tt-upgrade
   --set kubernetes.enabled=true --set kubernetes.clusterDns=10.96.0.10)
 render "${scaled[@]}" "${all[@]}" > "$tmp/rest-deploy.yaml"
 render "${ds[@]}" "${all[@]}" > "$tmp/rest-ds.yaml"
-# Drop the resolver object: from its "# Source:" line to the next one.
 rest() { awk '/^# Source: /{skip = ($3 == "telltale/templates/resolvers.yaml")} !skip' "$1"; }
 rest "$tmp/rest-deploy.yaml" > "$tmp/rest-deploy.cut"
 rest "$tmp/rest-ds.yaml" > "$tmp/rest-ds.cut"
@@ -120,7 +108,6 @@ grep -q '^kind: PrometheusRule$' "$tmp/rest-ds.cut" && grep -q '^kind: NetworkPo
   && ! grep -q '^kind: DaemonSet$' "$tmp/rest-ds.cut" || bad "the comparison doesn't cover what it should"
 same "every other object is the same with either kind" "$tmp/rest-deploy.cut" "$tmp/rest-ds.cut"
 
-# 3. What is refused.
 for k in StatefulSet daemonset ""; do
   if out=$(render "${scaled[@]}" --set "resolvers.kind=$k" 2>&1); then
     bad "resolvers.kind='$k' renders"
@@ -130,8 +117,7 @@ for k in StatefulSet daemonset ""; do
     bad "resolvers.kind='$k': unexpected error: $out"
   fi
 done
-# A surge pod starts on the node of the pod it replaces: a required anti-affinity that selects
-# the resolver pods (by any of their labels) would leave it pending, so the DaemonSet refuses it.
+# A surge pod starts next to the pod it replaces, so an anti-affinity that selects it blocks it.
 apart() { # the selector of a required anti-affinity between resolver pods
   printf '%s\n' 'resolvers:' '  affinity:' '    podAntiAffinity:' '      requiredDuringSchedulingIgnoredDuringExecution:' \
     '        - topologyKey: kubernetes.io/hostname' '          labelSelector:' "            $1"

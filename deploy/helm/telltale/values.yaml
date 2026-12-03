@@ -50,15 +50,11 @@ cluster:
     # Versions kept for pinning back to (their files stay on the controller's volume).
     history: 20
 
-# REQ: CLU-009 — the resolver pods (mode: scaled).
 resolvers:
-  # REQ: OPS-002 (ADR-234) — the object that runs the resolver pods. `Deployment` (the
-  # default): `replicas` pods, placed by the scheduler. `DaemonSet`: one pod on every node that
-  # `nodeSelector`, `affinity` and `tolerations` allow, for a DNS Service with
-  # `externalTrafficPolicy: Local` where each node answers the devices in front of it; a node
-  # added to the cluster gets its pod without a values change. The pod is the same either way.
-  # Changing the kind of an installed release makes Helm delete the one object and create the
-  # other: for a moment, until the new pods have joined, only the controller answers DNS.
+  # REQ: OPS-002 (ADR-234) — `Deployment`: `replicas` pods placed by the scheduler.
+  # `DaemonSet`: one pod on every node that `nodeSelector`, `affinity` and `tolerations` allow.
+  # Changing it on an installed release replaces the object: until the new pods have joined,
+  # only the controller answers DNS.
   kind: Deployment
   # How many resolver pods the Deployment runs. Not used with `kind: DaemonSet`.
   replicas: 2
@@ -85,8 +81,7 @@ resolvers:
   nodeSelector: {}
   tolerations: []
   # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
-  # Not with `kind: DaemonSet`, which runs one pod per node already: a required anti-affinity
-  # that selects the resolver pods leaves a rollout's new pod pending, and the chart refuses it.
+  # A DaemonSet refuses a required one that selects its pods: its rollout would never finish.
   affinity: {}
 
 image:

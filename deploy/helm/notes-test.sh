@@ -60,12 +60,10 @@ expect quiet "scaled, no resolver pods"                        "${scaled[@]}" --
 expect quiet "scaled, externalTrafficPolicy Cluster"           "${scaled[@]}" --set service.dns.externalTrafficPolicy=Cluster --set service.dns.alsoServe.cluster=true
 expect quiet "scaled, alsoServe off (the default)"             "${scaled[@]}"
 expect quiet "allInOne, the default mode"                      --set service.dns.alsoServe.cluster=true
-# REQ: OPS-002 (ADR-234). A DaemonSet has resolver pods whatever resolvers.replicas says.
+# REQ: OPS-002 (ADR-234).
 expect warn  "scaled, DaemonSet, replicas 0, alsoServe.cluster" "${scaled[@]}" --set resolvers.kind=DaemonSet --set resolvers.replicas=0 --set service.dns.alsoServe.cluster=true
 expect quiet "scaled, DaemonSet, alsoServe off"                "${scaled[@]}" --set resolvers.kind=DaemonSet
 
-# REQ: OPS-002 (ADR-234). The notes describe the DaemonSet, and only then; its warning doesn't
-# offer `resolvers.replicas: 0`, which a DaemonSet doesn't read.
 # text present|absent "label" "text" <helm --set arguments...>
 text() {
   local want=$1 label=$2 needle=$3 out got

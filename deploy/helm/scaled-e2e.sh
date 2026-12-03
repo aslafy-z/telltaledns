@@ -9,12 +9,8 @@
 #   6. staged rollouts (CLU-013): with nothing set, a change reaches the outside node at once;
 #      after `canaries = ["ephemeral"]` through the settings API, the pods are the canaries and
 #      the outside node gets the next change only after the bake.
-# REQ: OPS-002, OPS-003 (ADR-234, T35.1 AC 4). `KIND=DaemonSet`: the same on a three-node
-# cluster with `resolvers.kind: DaemonSet`. Every node runs one resolver pod that joined and
-# answers DNS (1, 2a), the cluster API names each pod's Kubernetes node (2c), a deleted pod
-# comes back on its node (4), a rollout leaves a ready pod on every node (5), and
-# `resolvers.kind: Deployment` on the installed release replaces the DaemonSet (7), and
-# `resolvers.kind: DaemonSet` replaces that Deployment (8).
+# REQ: OPS-002, OPS-003 (ADR-234, T35.1 AC 4). `KIND=DaemonSet`: the same with a resolver pod
+# on each of three nodes, plus a rollout (5) and switching the kind both ways (7, 8).
 #
 #   deploy/helm/scaled-e2e.sh [path/to/telltale]   (default: target/debug/telltale)
 #   KIND=DaemonSet ...   the resolver pods as a DaemonSet, on three nodes
@@ -98,8 +94,7 @@ resolver_pods() { # "pod node" per line, without the pods that are being deleted
     -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.metadata.deletionTimestamp}{"\n"}{end}' \
     | awk 'NF == 2'
 }
-# REQ: OPS-002, CLU-008 (ADR-234). One resolver pod on every Kubernetes node, and the cluster
-# API (what the Cluster page shows) lists exactly those pods, each on its node.
+# REQ: OPS-002, CLU-008 (ADR-234).
 api_names_every_pod() {
   local nodes
   nodes=$(kubectl get nodes -o name | wc -l)
@@ -315,9 +310,8 @@ echo "ok"
 
 if [[ "$KIND" == DaemonSet ]]; then
   echo "== 5. a rollout starts each node's new pod before it stops the old one"
-  # REQ: OPS-002 (ADR-234). The update strategy (maxUnavailable: 0, maxSurge: 1): every node
-  # has a ready resolver pod throughout the rollout. The pods are counted here: the DaemonSet's
-  # numberReady looks at the oldest pod of a node only, which is the one stopping.
+  # REQ: OPS-002 (ADR-234). Pods are counted here: the DaemonSet's numberReady looks at the
+  # oldest pod of a node only, which is the one stopping.
   resolver_pods | awk '{print $1}' | sort > "$E/before.txt"
   k rollout restart "$obj" >/dev/null
   low=$n
@@ -412,8 +406,7 @@ if [[ "$KIND" == DaemonSet ]]; then
   echo "ok (a Deployment with 2 pods, joined)"
 
   echo "== 8. and back: resolvers.kind DaemonSet on a release that runs the Deployment"
-  # REQ: OPS-002 (ADR-234). The switch an installed release makes: its Deployment goes, and
-  # every node gets a resolver pod that joins.
+  # REQ: OPS-002 (ADR-234).
   helm upgrade t deploy/helm/telltale -n "$ns" -f "$E/values.yaml" -f "$E/resolvers.yaml" --wait --timeout 300s >/dev/null \
     || fail "helm upgrade to resolvers.kind=DaemonSet"
   for _ in $(seq 60); do k get deploy/t-telltale-resolver >/dev/null 2>&1 || break; sleep 1; done

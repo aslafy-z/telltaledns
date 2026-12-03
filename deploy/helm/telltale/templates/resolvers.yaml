@@ -3,22 +3,17 @@
 # REQ: CLU-009 — resolver pods: they join the controller on start (ephemeral members), serve
 # its configuration and lists, ship their query log to it, and turn ready only once synced.
 {{- if $daemonSet }}
-# REQ: OPS-002 (ADR-234). resolvers.kind: DaemonSet runs one pod on every node that its
-# nodeSelector, affinity and tolerations allow; resolvers.replicas is not used.
-{{- /* A surge pod starts on the node of the pod it replaces: a required anti-affinity that selects
-the resolver pods leaves it pending, and the rollout never finishes. Each term's selector is
-matched against the resolver pods' labels. A term whose label keys set the old pod apart, or
-whose namespaces may leave out this release's (a non-empty namespaceSelector, or namespaces
-without it), is not judged. */}}
+{{- /* REQ: OPS-002 (ADR-234). A surge pod starts next to the pod it replaces, so a required
+anti-affinity that selects the resolver pods leaves it pending forever. Terms whose label keys or
+namespaces may leave the old pod out are not judged. */}}
 {{- $labels := merge (include "telltale.resolverLabels" . | fromYaml) (.Values.podLabels | default dict) }}
 {{- $anti := get (.Values.resolvers.affinity | default dict) "podAntiAffinity" | default dict }}
 {{- range (get $anti "requiredDuringSchedulingIgnoredDuringExecution" | default list) }}
 {{- $term := . | default dict }}
 {{- $selector := get $term "labelSelector" }}
 {{- $namespaces := get $term "namespaces" | default list }}
-{{- /* Kubernetes adds `key In (the new pod's value)` for each matchLabelKeys key and `key NotIn
-(its value)` for each mismatchLabelKeys key the new pod carries, and ignores the others. A
-DaemonSet's revision labels differ between the old and new pods; the chart's are the same. */}}
+{{- /* The scheduler adds `key In`/`NotIn (the new pod's value)` for matchLabelKeys/mismatchLabelKeys
+keys the pod carries; only the revision labels differ between the old and new pods. */}}
 {{- $revision := list "controller-revision-hash" "pod-template-generation" }}
 {{- $apart := false }}
 {{- range (get $term "matchLabelKeys" | default list) }}
@@ -67,7 +62,6 @@ spec:
   selector:
     matchLabels:
       {{- include "telltale.resolverLabels" . | nindent 6 }}
-  {{- /* The new pod syncs and turns ready before the old one stops. */}}
   {{ if $daemonSet }}updateStrategy{{ else }}strategy{{ end }}:
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
