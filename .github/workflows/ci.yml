@@ -233,8 +233,8 @@ jobs:
       # REQ: OPS-003 (GitHub issue #2) — the install notes warn about alsoServe next to resolver pods.
       - name: Install notes warn about alsoServe
         run: bash deploy/helm/notes-test.sh
-      # REQ: OPS-002 (ADR-236) — resolvers.kind renders and refusals.
-      - name: Resolver pods as a Deployment or a DaemonSet
+      # REQ: OPS-002 (ADR-236, ADR-237) — resolvers.kind and resolvers.hostNetwork renders and refusals.
+      - name: Resolver pods as a Deployment or a DaemonSet, on the host network or not
         run: bash deploy/helm/resolvers-kind-test.sh
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
@@ -371,6 +371,9 @@ jobs:
       # REQ: OPS-002, OPS-003 (ADR-236) — the scaled flow with a DaemonSet on three nodes.
       - name: Helm scaled mode on kind, resolver pods as a DaemonSet
         run: KIND=DaemonSet bash deploy/helm/scaled-e2e.sh target/bench-fast/telltale
+      # REQ: OPS-002 (ADR-237) — the same on the host network.
+      - name: Helm scaled mode on kind, resolver pods as a DaemonSet on the host network
+        run: KIND=DaemonSet HOST_NETWORK=1 bash deploy/helm/scaled-e2e.sh target/bench-fast/telltale
 
   # REQ: API-007 — moving to and between TelltaleDNS installs: importers against the real
   # Pi-hole and Technitium images (Docker), and backup/restore across two nodes. A job of its

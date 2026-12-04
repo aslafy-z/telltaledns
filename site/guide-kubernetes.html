@@ -36,7 +36,7 @@
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th></th><th><code>mode: allInOne</code> (the default)</th><th><code>mode: scaled</code></th></tr></thead>
     <tbody>
-      <tr><td>What runs</td><td>One StatefulSet pod with a volume for lists, the query log, and users.</td><td>That pod becomes the <b>controller</b>, plus <b>resolver pods</b> that hold no state and join it by themselves: a Deployment of <code>resolvers.replicas</code> pods, or a DaemonSet with <a href="#daemonset">one pod on each selected node</a>.</td></tr>
+      <tr><td>What runs</td><td>One StatefulSet pod with a volume for lists, the query log, and users.</td><td>That pod becomes the <b>controller</b>, plus <b>resolver pods</b> that hold no state and join it by themselves: a Deployment of <code>resolvers.replicas</code> pods, or a DaemonSet with <a href="#daemonset">one pod on each selected node</a>, on the <a href="#resolver-host-network">host network</a> or not.</td></tr>
       <tr><td>Good for</td><td>A home network: one pod answers tens of thousands of queries a second.</td><td>Availability: a pod can restart or move while the others keep answering.</td></tr>
       <tr><td>Where you manage it</td><td colspan="2">The controller serves the web UI and API, keeps the volume, and publishes the configuration. Resolver pods take its configuration and compiled lists, and ship their query log to it.</td></tr>
     </tbody>
@@ -154,11 +154,27 @@ service:
     externalTrafficPolicy: Local</code></pre>
   <ul>
     <li><b>Which nodes:</b> every node that <code>resolvers.nodeSelector</code>, <code>resolvers.affinity</code> and <code>resolvers.tolerations</code> allow. Control-plane nodes usually need a toleration. <code>resolvers.replicas</code> is not used. Leave out a required podAntiAffinity between resolver pods: it would leave a rollout's new pod pending.</li>
-    <li><b>The same pods:</b> they join the controller and are selected by the DNS Service exactly as a Deployment's pods are. They are not on the host network, so a namespace under the <code>restricted</code> Pod Security Standard can run them.</li>
+    <li><b>The same pods:</b> they join the controller and are selected by the DNS Service exactly as a Deployment's pods are.</li>
     <li><b>An address per site:</b> with <code>externalTrafficPolicy: Local</code>, each node answers with its own pods and devices keep their addresses. For one address per site, add a LoadBalancer Service of your own for each site, with the selector of the chart's DNS Service and <code>externalTrafficPolicy: Local</code>, announced from that site's nodes only.</li>
     <li><b>Rollouts, the new pod first:</b> a rollout goes one node at a time, and the node's new pod starts and joins before the old one stops, so every node has a ready resolver pod throughout. A node runs two resolver pods for a few seconds.</li>
     <li><b>Node maintenance:</b> <code>kubectl drain --ignore-daemonsets</code> leaves DaemonSet pods in place; put the node's pod in maintenance, or label the node out of <code>resolvers.nodeSelector</code>, to take its DNS away first.</li>
     <li><b>Changing the kind of an installed release:</b> Helm deletes the one object and creates the other, so for a moment only the controller answers DNS.</li>
+  </ul>
+  <h3 id="resolver-host-network">Resolver pods on the host network</h3>
+  <p>With <code>resolvers.hostNetwork: true</code> each resolver pod answers on port 53 of its node's own address: no LoadBalancer, and DHCP can hand out the node addresses.</p>
+<pre><code>mode: scaled
+resolvers:
+  kind: DaemonSet
+  hostNetwork: true
+  nodeSelector:
+    telltaledns.io/resolver: "true"
+service:
+  dns:
+    type: ClusterIP          # the devices ask the nodes, not a LoadBalancer</code></pre>
+  <ul>
+    <li><b>What it costs:</b> the pods run as root with only <code>NET_BIND_SERVICE</code>, so the namespace needs the <code>privileged</code> Pod Security Standard, and on k3s a LoadBalancer DNS Service would take port 53 on every node through ServiceLB (use <code>service.dns.type: ClusterIP</code>); their API, metrics and cluster ports are on the node's address too, and a NetworkPolicy doesn't apply to them. Off the host network, <code>externalTrafficPolicy: Local</code> already keeps the devices' addresses.</li>
+    <li><b>The controller stays off it:</b> on a node that runs both, the controller and a resolver pod would both bind port 53, so the top-level <code>hostNetwork</code> is refused with <code>mode: scaled</code>.</li>
+    <li><b>Rollouts, the old pod first:</b> two pods can't bind port 53 on one node, so a rollout stops a node's old pod, after <code>drainDelaySeconds</code>, before it starts the new one, one node at a time. That node answers no DNS for some seconds: give devices a second DNS server.</li>
   </ul>
   <p class="muted">More in <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/kubernetes.md#scaling-in-kubernetes">Scaling in Kubernetes</a>.</p>
 </section>

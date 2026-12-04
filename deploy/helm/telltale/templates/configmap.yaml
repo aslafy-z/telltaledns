@@ -2,7 +2,8 @@
 {{- fail "mode: allInOne or scaled" }}
 {{- end }}
 {{- if and (include "telltale.scaled" .) .Values.hostNetwork }}
-{{- fail "mode: scaled with hostNetwork isn't supported yet: resolver pods would compete for port 53 on a node" }}
+{{- /* REQ: OPS-002 (ADR-237). */}}
+{{- fail "mode: scaled with hostNetwork: the controller can't be on the host network, as it and a resolver pod on one node would both bind port 53. Put the resolver pods on it with resolvers.hostNetwork: true" }}
 {{- end }}
 {{- /* REQ: CLU-009 (ADR-234) — checked in every mode, not only scaled. */}}
 {{- if hasKey .Values.resolvers "siteFromNode" }}
@@ -171,4 +172,52 @@ data:
     # The query log goes to the controller's volume (CLU-007).
     [telemetry]
     mode = "ship"
+    {{- if .Values.resolvers.hostNetwork }}
+    {{- $tls := printf "{ cert = \"/etc/telltale-tls/tls.crt\", key = \"/etc/telltale-tls/tls.key\" }" }}
+
+    # REQ: OPS-002 (ADR-237). A later file's list replaces the earlier one: these replace
+    # 00-chart.toml's listeners.
+    [[listen]]
+    proto = "udp"
+    addr = "0.0.0.0:53"
+
+    [[listen]]
+    proto = "tcp"
+    addr = "0.0.0.0:53"
+    {{- if .Values.encrypted.proxyProtocol }}
+    proxy_protocol = true
+    {{- end }}
+    {{- if .Values.encrypted.dot.enabled }}
+
+    [[listen]]
+    proto = "dot"
+    addr = "0.0.0.0:{{ .Values.encrypted.dot.port }}"
+    tls = {{ $tls }}
+    proxy_protocol = {{ .Values.encrypted.proxyProtocol }}
+    {{- end }}
+    {{- if .Values.encrypted.doh.enabled }}
+
+    [[listen]]
+    proto = "doh"
+    addr = "0.0.0.0:{{ .Values.encrypted.doh.port }}"
+    path = {{ .Values.encrypted.doh.path | quote }}
+    tls = {{ $tls }}
+    proxy_protocol = {{ .Values.encrypted.proxyProtocol }}
+    {{- end }}
+    {{- if and .Values.encrypted.doh.enabled .Values.encrypted.doh.http3 }}
+
+    [[listen]]
+    proto = "doh3"
+    addr = "0.0.0.0:{{ .Values.encrypted.doh.port }}"
+    path = {{ .Values.encrypted.doh.path | quote }}
+    tls = {{ $tls }}
+    {{- end }}
+    {{- if .Values.encrypted.doq.enabled }}
+
+    [[listen]]
+    proto = "doq"
+    addr = "0.0.0.0:{{ .Values.encrypted.doq.port }}"
+    tls = {{ $tls }}
+    {{- end }}
+    {{- end }}
   {{- end }}

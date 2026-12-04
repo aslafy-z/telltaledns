@@ -1,6 +1,18 @@
 {{- if include "telltale.scaled" . }}
 {{- /* REQ: OPS-002 (ADR-236). resolvers.kind picks a Deployment or a DaemonSet. */}}
 {{- $daemonSet := eq .Values.resolvers.kind "DaemonSet" }}
+{{- $hostNetwork := .Values.resolvers.hostNetwork }}
+{{- /* REQ: OPS-002 (ADR-237). On the host network, the Service ports (20-resolver.toml's). */}}
+{{- $dnsPort := include "telltale.dnsPort" . }}
+{{- $dotPort := include "telltale.dotPort" . }}
+{{- $dohPort := include "telltale.dohPort" . }}
+{{- $doqPort := include "telltale.doqPort" . }}
+{{- if $hostNetwork }}
+{{- $dnsPort = 53 }}
+{{- $dotPort = .Values.encrypted.dot.port }}
+{{- $dohPort = .Values.encrypted.doh.port }}
+{{- $doqPort = .Values.encrypted.doq.port }}
+{{- end }}
 # REQ: CLU-009 — resolver pods: they join the controller on start (ephemeral members), serve
 # its configuration and lists, ship their query log to it, and turn ready only once synced.
 apiVersion: apps/v1
@@ -16,9 +28,14 @@ spec:
   selector:
     matchLabels:
       {{- include "telltale.resolverLabels" . | nindent 6 }}
+  {{- /* On the host network two pods can't bind port 53 on one node: the old pod stops first. */}}
   {{ if $daemonSet }}updateStrategy{{ else }}strategy{{ end }}:
     type: RollingUpdate
+    {{- if $hostNetwork }}
+    rollingUpdate: { maxUnavailable: 1, maxSurge: 0 }
+    {{- else }}
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+    {{- end }}
   template:
     metadata:
       labels:
@@ -36,8 +53,15 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $hostNetwork }}
+      hostNetwork: true
+      {{- end }}
       {{- with include "telltale.podDns" . | trim }}
       {{- . | nindent 6 }}
+      {{- else }}
+      {{- if $hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       {{- end }}
       enableServiceLinks: false
       automountServiceAccountToken: false
@@ -53,7 +77,11 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["run", "-c", "/etc/telltale/00-chart.toml", "-c", "/etc/telltale/10-values.toml", "-c", "/etc/telltale/20-resolver.toml"]
           securityContext:
+            {{- if $hostNetwork }}
+            {{- include "telltale.hostNetworkSecurityContext" . | nindent 12 }}
+            {{- else }}
             {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- end }}
           env:
             - name: TELLTALE_LOG
               value: info
@@ -97,29 +125,29 @@ spec:
             {{- end }}
           ports:
             - name: dns-udp
-              containerPort: {{ include "telltale.dnsPort" . }}
+              containerPort: {{ $dnsPort }}
               protocol: UDP
             - name: dns-tcp
-              containerPort: {{ include "telltale.dnsPort" . }}
+              containerPort: {{ $dnsPort }}
               protocol: TCP
             {{- if .Values.encrypted.dot.enabled }}
             - name: dns-dot
-              containerPort: {{ include "telltale.dotPort" . }}
+              containerPort: {{ $dotPort }}
               protocol: TCP
             {{- end }}
             {{- if .Values.encrypted.doh.enabled }}
             - name: dns-doh
-              containerPort: {{ include "telltale.dohPort" . }}
+              containerPort: {{ $dohPort }}
               protocol: TCP
             {{- end }}
             {{- if and .Values.encrypted.doh.enabled .Values.encrypted.doh.http3 }}
             - name: dns-doh3
-              containerPort: {{ include "telltale.dohPort" . }}
+              containerPort: {{ $dohPort }}
               protocol: UDP
             {{- end }}
             {{- if .Values.encrypted.doq.enabled }}
             - name: dns-doq
-              containerPort: {{ include "telltale.doqPort" . }}
+              containerPort: {{ $doqPort }}
               protocol: UDP
             {{- end }}
             - name: metrics

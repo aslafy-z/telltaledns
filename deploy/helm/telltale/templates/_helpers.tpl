@@ -102,3 +102,14 @@ dnsPolicy: ClusterFirstWithHostNet
 {{- define "telltale.clusterURL" -}}
 https://{{ include "telltale.fullname" . }}-cluster.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}
 {{- end }}
+{{- define "telltale.hostNetworkSecurityContext" -}}
+# Binding 53 on the host needs root; it keeps only NET_BIND_SERVICE.
+runAsUser: 0
+runAsGroup: 0
+runAsNonRoot: false
+readOnlyRootFilesystem: true
+allowPrivilegeEscalation: false
+capabilities:
+  drop: [ALL]
+  add: [NET_BIND_SERVICE]
+{{- end }}

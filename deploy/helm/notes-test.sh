@@ -79,5 +79,18 @@ text absent  "allInOne: no DaemonSet paragraph"            "DaemonSet" --set res
 text present "Deployment: the warning offers replicas: 0"  "resolvers.replicas: 0" "${scaled[@]}" --set service.dns.alsoServe.cluster=true
 text absent  "DaemonSet: the warning doesn't"              "resolvers.replicas: 0" "${scaled[@]}" --set resolvers.kind=DaemonSet --set service.dns.alsoServe.cluster=true
 text present "DaemonSet: a rollout surges"                 "needs room for two" "${scaled[@]}" --set resolvers.kind=DaemonSet
+# REQ: OPS-002 (ADR-236).
+text present "host network: the notes describe it"         "privileged Pod" "${scaled[@]}" --set resolvers.hostNetwork=true
+text present "host network, DaemonSet: both paragraphs"    "privileged Pod" "${scaled[@]}" --set resolvers.kind=DaemonSet --set resolvers.hostNetwork=true
+text absent  "host network, DaemonSet: no surge"           "needs room for two" "${scaled[@]}" --set resolvers.kind=DaemonSet --set resolvers.hostNetwork=true
+text absent  "allInOne on the host network"                "privileged Pod" --set hostNetwork=true
+text present "host network, LoadBalancer: ServiceLB note"  "ServiceLB" "${scaled[@]}" --set resolvers.hostNetwork=true --set service.dns.type=LoadBalancer
+text absent  "host network, ClusterIP: no ServiceLB note"  "ServiceLB" "${scaled[@]}" --set resolvers.hostNetwork=true --set service.dns.type=ClusterIP
+text present "allInOne on the host, LoadBalancer: ServiceLB note" "ServiceLB" --set hostNetwork=true --set service.dns.type=LoadBalancer
+text absent  "pod network, LoadBalancer: no ServiceLB note" "ServiceLB" "${scaled[@]}" --set service.dns.type=LoadBalancer
+text present "allInOne, Cluster: suggests hostNetwork"     "or hostNetwork: true." --set service.dns.type=LoadBalancer --set service.dns.externalTrafficPolicy=Cluster
+text present "scaled, Cluster: suggests resolvers.hostNetwork" "or resolvers.hostNetwork: true." "${scaled[@]}" --set service.dns.type=LoadBalancer --set service.dns.externalTrafficPolicy=Cluster
+text absent  "resolvers on the host: no host network advice" "hostNetwork: true." "${scaled[@]}" --set resolvers.hostNetwork=true --set service.dns.type=LoadBalancer --set service.dns.externalTrafficPolicy=Cluster
+text absent  "allInOne on the host network: no Cluster warning" "externalTrafficPolicy is Cluster" --set hostNetwork=true --set service.dns.type=LoadBalancer --set service.dns.externalTrafficPolicy=Cluster
 
 exit "$fail"

@@ -21,7 +21,7 @@ kubectl -n telltale get svc telltale-dns          # EXTERNAL-IP: point clients (
 with its default). Keep only what you change in your own file and install with `-f my-values.yaml`;
 the chart's schema rejects a mistyped value with its path.
 - **One LoadBalancer Service, UDP and TCP 53**, with `externalTrafficPolicy: Local` so the query log and per-device rules see real client addresses (verified in CI: a query through the LoadBalancer is logged with the sender's address). `Cluster` hides clients behind node addresses, and the install notes warn about it. Use your LB's annotation for a fixed IP: MetalLB `metallb.universe.tf/loadBalancerIPs`, Cilium `io.cilium/lb-ipam-ips`, kube-vip `kube-vip.io/loadbalancerIPs`.
-- **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict.
+- **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict, but its ServiceLB does: for a LoadBalancer DNS Service it takes port 53 on every node, so set `service.dns.type: ClusterIP` with any pod on the host network. Not with `mode: scaled`: there `resolvers.hostNetwork` puts the resolver pods on it, and the controller stays off it (see [Scaling in Kubernetes](#scaling-in-kubernetes)).
 - **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted).
 - **Configuration**: `config:` is merged after the chart's own settings (listeners, data directory, ports): upstreams, lists, groups, `[auth.oidc]`, everything in `docs/configuration.md`.
 - **Secrets**: `auth.bootstrapAdmin.existingSecret` creates the first admin (keys `username` and `password` or `password-hash`); `secretMounts` mounts Secrets at `/etc/telltale-secrets/<name>` (for example an OIDC `client_secret_file`).
@@ -49,10 +49,9 @@ the chart's schema rejects a mistyped value with its path.
   - With Argo CD (which can't keep a generated Secret stable), create the join Secret yourself and set `cluster.bootstrapSecret.existingSecret`. A changed secret applies without restarting the controller.
   - **One resolver pod on every node:** `resolvers.kind: DaemonSet` runs the resolver pods as a
     DaemonSet (one on every node that `resolvers.nodeSelector`, `resolvers.affinity` and
-    `resolvers.tolerations` allow) instead of a Deployment with `resolvers.replicas` pods. See
+    `resolvers.tolerations` allow) instead of a Deployment with `resolvers.replicas` pods, and
+    `resolvers.hostNetwork: true` has them answer on port 53 of their node's address. See
     [Scaling in Kubernetes](#scaling-in-kubernetes).
-  - `mode: scaled` with `hostNetwork: true` is refused: the controller and a resolver pod on
-    one node would both bind port 53.
   - **Don't raise the replica count of a workload that shares one volume.** Every copy would
     share one node identity, `state.db`, and query log. Each TelltaleDNS process locks its data
     directory (`<data_dir>/telltale.lock`) for as long as it runs. A second process pointed at
@@ -107,20 +106,19 @@ the chart's schema rejects a mistyped value with its path.
   - **Which nodes.** Every node that `resolvers.nodeSelector`, `resolvers.affinity` and
     `resolvers.tolerations` allow. Control-plane nodes usually carry a taint, so they get a pod
     only with a toleration for it. `resolvers.replicas` is not used. Leave out a required
-    podAntiAffinity between resolver pods: a DaemonSet runs one pod per node already, and that
-    rule would leave a rollout's new pod pending on the node of the pod it replaces.
+    podAntiAffinity between resolver pods: a DaemonSet runs one pod per node already, and off
+    the host network that rule would leave a rollout's new pod pending on the node of the pod
+    it replaces.
   - **The same pods.** They join the controller, take its configuration and lists, and ship
     their query log, exactly as the Deployment's pods do, and the DNS Service, the
-    NetworkPolicy, the metrics Service and the alert rules select them the same way. They are
-    not on the host network: they listen on `dnsPort` and the DNS Service maps port 53 to it,
-    so a namespace under the `restricted` Pod Security Standard can run them.
-  - **Rollouts: the new pod first.** A rollout goes one node at a time: the node's new pod
-    starts and joins, then the old one stops, as with the Deployment, so every node has a
-    ready resolver pod throughout. A node runs two resolver pods for a few seconds and needs
-    room for both; where it has none, the new pod stays pending, the old one keeps answering,
-    and the rollout waits there. A pod that is deleted or crashes still leaves its node
-    without one until it's back: give devices a second DNS server (another node's address, or
-    a node outside Kubernetes) if that matters.
+    NetworkPolicy, the metrics Service and the alert rules select them the same way.
+  - **Rollouts: the new pod first.** Off the host network a rollout goes one node at a time:
+    the node's new pod starts and joins, then the old one stops, as with the Deployment, so
+    every node has a ready resolver pod throughout. A node runs two resolver pods for a few
+    seconds and needs room for both; where it has none, the new pod stays pending, the old one
+    keeps answering, and the rollout waits there. A pod that is deleted or crashes still leaves
+    its node without one until it's back: give devices a second DNS server (another node's
+    address, or a node outside Kubernetes) if that matters.
   - **Node maintenance.** `kubectl drain --ignore-daemonsets` leaves DaemonSet pods in place
     (without the flag drain stops at them), so a drained node keeps its resolver pod and keeps
     answering until it goes down. To take a node's DNS away first, put its pod in
@@ -144,6 +142,43 @@ the chart's schema rejects a mistyped value with its path.
     it when a short interruption is acceptable. A tool that applies the manifests without
     pruning (Argo CD with pruning off) leaves the old object next to the new one, two resolver
     pods per node: delete it by hand.
+- **Resolver pods on the host network (`resolvers.hostNetwork`).**
+  ```yaml
+  mode: scaled
+  resolvers:
+    kind: DaemonSet
+    hostNetwork: true        # false (the default): the pod network
+    nodeSelector:
+      telltaledns.io/resolver: "true"
+  service:
+    dns:
+      type: ClusterIP          # the devices ask the nodes, not a LoadBalancer
+  ```
+  - **What it does.** Each resolver pod answers on port 53 of its node's own address: no
+    LoadBalancer is needed, and DHCP can hand out the node addresses. Like the top-level
+    `hostNetwork`, it runs the pods as root with only `NET_BIND_SERVICE` kept, with
+    `dnsPolicy: ClusterFirstWithHostNet`, so the namespace needs the `privileged` Pod Security
+    Standard; turn off systemd-resolved's stub listener on those nodes first. Keep the DNS
+    Service off port 53 of the nodes: on k3s, ServiceLB's pods for a LoadBalancer Service take
+    that host port on every node, so set `service.dns.type: ClusterIP` (or give the
+    LoadBalancer an address your load balancer announces without host ports). Their API,
+    metrics and cluster ports are on the node's address too, and a NetworkPolicy doesn't apply
+    to pods on the host network. It is optional: with `externalTrafficPolicy: Local` the pods
+    off the host network already see the devices' addresses, and keep the non-root security
+    context, the NetworkPolicy and the rollouts that start the new pod first.
+  - **The controller stays off it.** On a node that runs both, the controller and a resolver
+    pod would both bind port 53, so the top-level `hostNetwork` (the controller's) is refused
+    with `mode: scaled`. The resolver pods' listeners on the Service ports are in their own
+    settings file (`/etc/telltale/20-resolver.toml`), which replaces the chart's listener list;
+    a `listen` list in `config` doesn't reach them.
+  - **Rollouts: the old pod first.** Two pods can't bind port 53 on one node, so a rollout
+    stops a node's old pod before it starts the new one (`maxUnavailable: 1, maxSurge: 0`), one
+    node at a time, with either kind. The old pod reports not ready and keeps answering for
+    `drainDelaySeconds` while the address moves away; then that node has no resolver pod until
+    the new one has joined (some seconds, longer when the image has to be pulled), and a device
+    that asks that node's address meanwhile gets no answer. Give devices a second DNS server.
+    A Deployment on the host network places at most one pod per node (the scheduler sees port
+    53 taken), so keep `resolvers.replicas` at or under the number of nodes it may use.
 - **What one Kubernetes node protects against:** a pod crash, an upgrade, or a pod being
   rescheduled. The other pods keep answering. It doesn't protect against the node itself going
   down. For that, run pods on several nodes, or add a node outside Kubernetes (a Pi) as a

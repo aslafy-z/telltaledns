@@ -12,8 +12,14 @@ DNS:
 
 WARNING: service.dns.externalTrafficPolicy is Cluster. Queries will appear to come from node
 addresses, so per-device blocking, the query log, and client statistics can't tell devices
-apart. Use Local (the default) or hostNetwork: true.
+apart. Use Local (the default){{ if not (include "telltale.scaled" .) }} or hostNetwork: true{{ else if not .Values.resolvers.hostNetwork }} or resolvers.hostNetwork: true{{ end }}.
 TelltaleDNS also checks at runtime and shows a "client IPs appear masked" banner in the UI.
+{{- end }}
+{{- if and (or .Values.hostNetwork (and (include "telltale.scaled" .) .Values.resolvers.hostNetwork)) (eq .Values.service.dns.type "LoadBalancer") }}
+
+NOTE: pods on the host network bind port 53 on their nodes, and the DNS Service is a
+LoadBalancer: on k3s, ServiceLB's pods want port 53 on every node too, and on a node where both
+run one of them stays Pending. Use service.dns.type: ClusterIP there.
 {{- end }}
 
 Web UI and API:
@@ -37,14 +43,25 @@ Maintenance: a pod in maintenance (Cluster page, or `telltale ctl maintenance st
 not ready, so it leaves every Service that selects it, and keeps answering what still arrives.
 See "Taking a node down for maintenance" in docs/running.md.
 {{- if include "telltale.scaled" . }}
-{{- /* REQ: OPS-002 (ADR-236). Resolver pods as a DaemonSet. */}}
+{{- /* REQ: OPS-002 (ADR-236, ADR-237). Resolver pods as a DaemonSet, on the host network. */}}
+{{- $resolverHostNetwork := .Values.resolvers.hostNetwork }}
 {{- if eq .Values.resolvers.kind "DaemonSet" }}
 
 Resolver pods (mode: scaled, resolvers.kind: DaemonSet): one on every node that
 resolvers.nodeSelector, resolvers.affinity and resolvers.tolerations allow. resolvers.replicas
-is not used. A rollout starts a node's new pod before it stops the old one, so the node
+is not used.
+{{- if not $resolverHostNetwork }} A rollout starts a node's new pod before it stops the old one, so the node
 needs room for two resolver pods for some seconds.
+{{- end }}
   kubectl -n {{ .Release.Namespace }} get daemonset {{ include "telltale.fullname" . }}-resolver
+{{- end }}
+{{- if $resolverHostNetwork }}
+
+Resolver pods on the host network (resolvers.hostNetwork): each answers on port 53 of its
+node's address, as root with only NET_BIND_SERVICE; the namespace needs the privileged Pod
+Security Standard. Their API, metrics and cluster ports are on the node's address too, and a
+NetworkPolicy doesn't apply to them. A rollout stops a node's old pod before it starts the new
+one: for some seconds that node answers no DNS (drainDelaySeconds: {{ .Values.drainDelaySeconds }}).
 {{- end }}
 {{- if or (eq .Values.service.api.type "LoadBalancer") (eq .Values.cluster.service.type "LoadBalancer") }}
 
