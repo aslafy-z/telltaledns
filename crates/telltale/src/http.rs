@@ -959,6 +959,8 @@ pub(crate) fn render(src: &Sources) -> String {
     crate::failover_test::render(src, &mut w);
     // REQ: OBS-005 (ADR-267) — the lease files of `[[dnsmasq_leases]]`: up, leases held, age.
     src.pipeline.lease_files.render(&mut w, Instant::now());
+    // REQ: API-015 (ADR-275) — the reverse-DNS lookups of devices' addresses, by result.
+    src.pipeline.reverse_names.render(&mut w);
     render_slo(&mut w, &src.config.load().slo);
     render_probes(&mut w, &src.probes);
     crate::watchdog::render(&mut w);
