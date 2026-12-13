@@ -5962,6 +5962,7 @@ REQ: API-014, API-002, AGT-004, CLU-003.
 REQ: NFR-001, OPS-001, API-014.
 
 ## ADR-270 — Device names from reverse DNS: asked like a client's PTR query, in the background, last in the naming order, and only a name (Accepted)
+_Amended by ADR-275 (Proposed): only a plain name (letters, digits, `.`, `_`, `-`) names a device, and the lookups are counted in `/metrics`._
 
 **Context:** API-015 (community request 2026-12-10), API-010, FLT-006, `spec/06` "Client naming". Many networks already name their devices in reverse DNS: an Active Directory or BIND server keeps a PTR record for every DHCP client. Devices nobody named in TelltaleDNS, and that no router or mDNS names, show only as addresses. `spec/06` listed "reverse PTR via the conditional-forwarding upstream" as a naming source, ahead of mDNS, but it was never built. A device's address is private information: sent to a public resolver, it says what is on the network, so the lookups must stay where the operator says.
 
@@ -6070,6 +6071,28 @@ REQ: UPS-007, OBS-015, API-002.
 - Alternatives, not chosen: (a) keep the page one more release behind the address (it costs 8.6 KiB of a 400 KiB budget that the next UI work needs, and the tests and strings that go with it); (b) redirect the old address to a notice (a second page to explain the first, for an address no page links to).
 
 REQ: API-005.
+
+## ADR-275 — Reverse-DNS names: only a plain name is kept, and the lookups are counted (Proposed)
+
+**Context:** API-015, ADR-270, FLT-006, OBS-001. The review of the reverse-DNS change (PR #199, 2026-12-12) suggested two follow-ups: keep only the characters the dnsmasq lease reader keeps (ADR-267), and a lookup counter; and a test of the lookup task itself. ADR-270 kept any name of up to 253 characters as `NameBuf::display` shows it, so a PTR target with a space, a quote, a control character or markup was shown with `\ddd` escapes, as whoever controls the record wrote it. Nothing showed how many lookups a node made or how they ended.
+
+**Decision:**
+- **Only a plain name names a device:** at most 253 characters, each a letter, a digit, `.`, `_` or `-` (`routers::plain_name`, the lease reader's rule). Any other name counts as no name: the address stays unnamed for the answer's TTL (an hour to a day) and is asked again after that.
+- **`telltale_reverse_dns_lookups_total{result}`**, a counter of each node's lookups: `named` (a name was kept), `unnamed` (no PTR record, or a name that isn't kept), `failed` (no usable answer: asked again after five minutes). Three series, always present.
+- **A test of the task itself** (`rdns::run`): its pacing after an idle stretch, and the check of a queued address against the configuration in effect when its turn comes.
+
+**Alternatives considered:**
+- *Drop the other characters and keep the rest.* The name shown would not be the record's, and two records could show as one name. Not chosen: the lease reader drops such a name too.
+- *Letters outside ASCII.* A PTR target is ASCII on the wire, and an internationalized name in its `xn--` form is plain, so it is kept. Not needed.
+- *Count queue drops and the table's size too.* Not asked for; both are bounded and documented. Can follow.
+
+**Consequences:**
+- A device whose PTR name has other characters, which ADR-270 showed escaped, is shown by its address. A name with an underscore (`_dc1`) is still kept.
+- No configuration, API or UI change; one new metric family.
+
+**Checks that pin the decision:** `api_015_only_a_plain_name_is_kept`, `api_015_lookups_are_counted_by_result`, `api_015_the_task_paces_lookups_and_checks_each_address_again`.
+
+REQ: API-015, FLT-006, OBS-001.
 
 ## ADR-276 — How long a group stays on its backups after a member recovers (`backup_hold_secs`), and how long a benched upstream waits between checks (`max_backoff_secs`) (Proposed)
 
