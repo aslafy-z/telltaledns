@@ -367,7 +367,15 @@ pub trait Backend: Send + Sync + 'static {
     fn list_hits(&self) -> std::collections::BTreeMap<String, u64> {
         self.lists().into_iter().map(|l| (l.name, l.hits)).collect()
     }
+    /// Client groups; `GET /api/v1/groups` fills each one's counts from
+    /// [`Backend::group_counts`].
     fn groups(&self) -> Vec<GroupInfo>;
+    /// REQ: API-005, CLU-002 — queries, blocks and devices per group, by group name: this
+    /// node's, and in a cluster every node's merged (the nodes serving DNS needn't be the one
+    /// serving the API).
+    fn group_counts(&self) -> std::collections::BTreeMap<String, model::GroupCount> {
+        std::collections::BTreeMap::new()
+    }
     fn clients(&self) -> Vec<ClientInfo>;
     /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
     /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
@@ -2618,11 +2626,27 @@ async fn services(State(b): State<Shared>) -> Json<Items<model::ServiceInfo>> {
 /// null means every enabled list; `pausedUntilUnixSeconds` is set while blocking is paused.
 #[utoipa::path(get, path = "/api/v1/groups", tag = "config",
     responses((status = 200, body = Items<GroupInfo>, description = "The result.")))]
-async fn groups(State(b): State<Shared>) -> Json<Items<GroupInfo>> {
-    Json(Items {
-        missing_nodes: Vec::new(),
-        items: b.groups(),
+async fn groups(State(b): State<Shared>) -> Result<Json<Items<GroupInfo>>, Problem> {
+    let bk = Arc::clone(&b);
+    // REQ: API-005, CLU-002 — counts from every node: in a cluster the API's node may answer
+    // few or no queries itself.
+    let items = blocking(move || {
+        let counts = bk.group_counts();
+        let mut items = bk.groups();
+        for g in &mut items {
+            if let Some(c) = counts.get(&g.name) {
+                g.queries_24h = c.queries_24h;
+                g.blocked_24h = c.blocked_24h;
+                g.devices_this_hour = u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX);
+            }
+        }
+        Ok(items)
     })
+    .await?;
+    Ok(Json(Items {
+        missing_nodes: b.missing_nodes(),
+        items,
+    }))
 }
 
 /// REQ: AGT-004 — the group a group-restricted agent is limited to (`None`: no such limit).

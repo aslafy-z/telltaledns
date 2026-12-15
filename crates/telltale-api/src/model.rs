@@ -934,6 +934,16 @@ pub struct GroupInfo {
     pub upstreams: Option<String>,
 }
 
+/// REQ: API-005, CLU-002 — what one node counted for one group (what a cluster adds up).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupCount {
+    pub queries_24h: u64,
+    pub blocked_24h: u64,
+    /// The devices seen this hour, not their number: one device can ask several nodes.
+    pub devices_this_hour: std::collections::BTreeSet<String>,
+}
+
 /// A group's rewrite: `domain` (or `*.domain`) answered with `answer`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

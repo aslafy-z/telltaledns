@@ -2719,12 +2719,9 @@ impl Backend for ApiBackend {
         self.src.shadow.decided()
     }
 
-    fn groups(&self) -> Vec<GroupInfo> {
-        let cfg = self.src.config.load();
-        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
+    // REQ: API-005, CLU-002 — this node's counts per group, by name.
+    fn group_counts(&self) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
         let now = crate::pipeline::unix_now();
-        let pauses = self.src.pipeline.pause.active(now);
-        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
         let policy = &self.src.pipeline.current().policy;
         // Last 24 hours from the minute series, per group: (queries, blocked).
         let agg = self.src.pipeline.telemetry.aggregates();
@@ -2752,6 +2749,40 @@ impl Backend for ApiBackend {
             .groups()
             .iter()
             .enumerate()
+            .map(|(i, g)| {
+                let devices = agg.top_names_in_group(
+                    telltale_telemetry::agg::TopKind::Clients,
+                    telltale_telemetry::agg::HourSel::Current,
+                    u16::try_from(i).unwrap_or(u16::MAX),
+                    usize::MAX,
+                );
+                (
+                    g.name.to_string(),
+                    telltale_api::model::GroupCount {
+                        queries_24h: day.0.get(i).copied().unwrap_or(0),
+                        blocked_24h: day.1.get(i).copied().unwrap_or(0),
+                        devices_this_hour: devices.into_iter().map(|d| d.key).collect(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn groups(&self) -> Vec<GroupInfo> {
+        let cfg = self.src.config.load();
+        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
+        let now = crate::pipeline::unix_now();
+        let pauses = self.src.pipeline.pause.active(now);
+        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
+        let policy = &self.src.pipeline.current().policy;
+        // Before the lock below: it takes the same one.
+        let counts = self.group_counts();
+        let agg = self.src.pipeline.telemetry.aggregates();
+        policy
+            .clients
+            .groups()
+            .iter()
+            .enumerate()
             .map(|(i, g)| GroupInfo {
                 networks: g.networks.iter().map(ToString::to_string).collect(),
                 nodes: Vec::new(),
@@ -2759,8 +2790,8 @@ impl Backend for ApiBackend {
                     .color
                     .as_deref()
                     .map_or_else(|| palette(i, &g.name), str::to_owned),
-                queries_24h: day.0.get(i).copied().unwrap_or(0),
-                blocked_24h: day.1.get(i).copied().unwrap_or(0),
+                queries_24h: counts.get(&*g.name).map_or(0, |c| c.queries_24h),
+                blocked_24h: counts.get(&*g.name).map_or(0, |c| c.blocked_24h),
                 devices_this_hour: u64::try_from(agg.group_devices(
                     telltale_telemetry::agg::HourSel::Current,
                     u16::try_from(i).unwrap_or(u16::MAX),

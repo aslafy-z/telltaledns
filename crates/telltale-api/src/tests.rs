@@ -437,7 +437,44 @@ impl Backend for Fake {
         BTreeMap::from([("ads".to_owned(), 42)])
     }
     fn groups(&self) -> Vec<GroupInfo> {
-        Vec::new()
+        let group = |name: &str| GroupInfo {
+            name: name.into(),
+            priority: 0,
+            lists: None,
+            block_mode: "null_ip".into(),
+            block_ttl_seconds: 60,
+            paused_until_unix_seconds: None,
+            networks: Vec::new(),
+            nodes: Vec::new(),
+            color: "#4c9ffe".into(),
+            // This node's own counts (the cluster's, from `group_counts`, are what the API shows).
+            queries_24h: 1,
+            blocked_24h: 1,
+            devices_this_hour: 1,
+            blocked_services: Vec::new(),
+            schedules: Vec::new(),
+            schedules_on: Vec::new(),
+            safe_search: false,
+            youtube_restrict: None,
+            rebinding_protection: false,
+            block_answer_ips: Vec::new(),
+            rewrites: Vec::new(),
+            dns64: false,
+            dns64_prefix: None,
+            filter_aaaa: false,
+            upstreams: None,
+        };
+        vec![group("home"), group("default")]
+    }
+    fn group_counts(&self) -> BTreeMap<String, crate::model::GroupCount> {
+        BTreeMap::from([(
+            "home".to_owned(),
+            crate::model::GroupCount {
+                queries_24h: 900,
+                blocked_24h: 90,
+                devices_this_hour: ["192.168.1.2", "192.168.1.3"].map(str::to_owned).into(),
+            },
+        )])
     }
     fn clients(&self) -> Vec<ClientInfo> {
         self.client_reads
@@ -1192,6 +1229,21 @@ async fn obs_009_list_hits_are_the_clusters() {
     assert_eq!(v["items"][0]["hits"], 42);
     assert_eq!(v["items"][1]["name"], "quiet");
     assert_eq!(v["items"][1]["hits"], 0, "no node used it");
+}
+
+// REQ: API-005, CLU-002 — a group's counts are the cluster's (the backend's `group_counts`), not
+// the API node's own: with the resolvers answering every query, the controller serving the UI
+// showed 0 for every group.
+#[tokio::test]
+async fn api_005_group_counts_are_the_clusters() {
+    let (app, _) = app();
+    let (s, _, v) = get(&app, "/api/v1/groups").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"][0]["name"], "home");
+    assert_eq!(v["items"][0]["queries24h"], 900);
+    assert_eq!(v["items"][0]["blocked24h"], 90);
+    assert_eq!(v["items"][0]["devicesThisHour"], 2);
+    assert_eq!(v["items"][1]["queries24h"], 1, "no node sent counts for it");
 }
 
 // REQ: OBS-016 — the objectives over HTTP: worked out from the last 6 hours' minutes and the
