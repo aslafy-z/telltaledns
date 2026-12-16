@@ -56,6 +56,28 @@ test('flt_004 an operator checks a list now: the answer under its row, from the 
   await expect(answerOf(page, 'e2e-block').getByTestId('list-now-notice')).toHaveCount(0);
 });
 
+// REQ: OBS-009, CLU-002 — hits are the cluster's: the page names the nodes they leave out, and doesn't say "none yet" of a
+// list one of those nodes may have used.
+test('obs_009 the Lists page names the nodes that did not answer', async ({ page }) => {
+  let missingNodes: string[] = ['home1', 'home2'];
+  await page.route('**/api/v1/lists', async (r) => {
+    const body = await (await r.fetch()).json();
+    const items = body.items.map((l: { name: string }) => (l.name === 'e2e-block' ? { ...l, state: 'ok', entries: 1, hits: 0 } : l));
+    await r.fulfill({ json: { items, missingNodes } });
+  });
+  await signIn(page);
+  await page.goto('/#/lists');
+  const row = rowOf(page, 'e2e-block');
+  await expect(page.getByTestId('lists-missing')).toHaveText("Without home1, home2: they didn't answer.");
+  await expect(row).toBeVisible();
+  await expect(row).not.toContainText('none yet');
+  // Every node answered: no notice, and the list is said to have no hits.
+  missingNodes = [];
+  await page.reload();
+  await expect(row).toContainText('none yet');
+  await expect(page.getByTestId('lists-missing')).toHaveCount(0);
+});
+
 test('flt_004 a failed check shows the error as the server gave it, and the buttons wait while it runs', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   let release: () => void = () => {};
