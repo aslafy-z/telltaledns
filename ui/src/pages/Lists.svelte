@@ -61,7 +61,7 @@
   let lists = $state<S['ListInfo'][]>([]);
   // REQ: OBS-009, CLU-002 — the nodes whose hits are not in the table's figures.
   let missing = $state<string[]>([]);
-  function take(l: Awaited<ReturnType<typeof api.lists>>) {
+  function applyLists(l: S['Items_ListInfo']) {
     lists = l.items;
     missing = l.missingNodes ?? [];
   }
@@ -101,7 +101,7 @@
           api.shadowLists().catch(() => ({ items: [] as S['ShadowListStats'][] })),
           api.overblocking(20).catch(() => ({ items: [] as S['OverblockSuspect'][] })),
         ]);
-        take(l);
+        applyLists(l);
         info = i;
         shadow = sh.items;
         suspects = ob.items;
@@ -176,11 +176,11 @@
     presetBusy = true;
     presetError = null;
     try {
-      take(await api.lists());
+      applyLists(await api.lists());
       if (configured(p)) return;
       await api.putEntry('lists', p.name, { url: p.url, mode });
       editorRevision++;
-      take(await api.lists());
+      applyLists(await api.lists());
     } catch (e) {
       presetError = e;
     } finally {
@@ -205,7 +205,7 @@
     // (every 15 s) bring them; the answer above stays as it is.
     if (op === 'refresh' && nowResult[name]) {
       try {
-        take(await api.lists());
+        applyLists(await api.lists());
       } catch {
         // see above
       }
@@ -429,7 +429,7 @@
     onopen={ensurePresets}
     extraTab={{ id: 'suggested', label: t('Suggested lists'), count: presetsLoaded ? presets.length : null, onselect: ensurePresets, content: suggestedTab }}
     summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : d.path ? String(d.path) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
-    onchanged={async () => take(await api.lists())}
+    onchanged={async () => applyLists(await api.lists())}
     formAction={tryList}
   />
   <ConfigEditor
