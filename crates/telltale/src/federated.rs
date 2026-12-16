@@ -1590,6 +1590,14 @@ impl Backend for Federated {
     // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
     // standalone node or a primary exports them, a replica refuses and names the primary (it is
     // not forwarded: what a replica shows is the primary's).
+    fn settings_diff(
+        &self,
+        kinds: &[String],
+        admin: bool,
+    ) -> Result<telltale_api::model::SettingsDiff, Problem> {
+        self.local.settings_diff(kinds, admin)
+    }
+
     fn settings_export(
         &self,
         kinds: &[String],

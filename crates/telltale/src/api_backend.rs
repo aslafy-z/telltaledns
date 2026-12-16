@@ -1895,6 +1895,36 @@ impl Backend for ApiBackend {
         })
     }
 
+    // REQ: OPS-005, API-014 (ADR-287; GitHub issue #201, slice B) — what the settings stored on this
+    // node change relative to the config files, as names of fields. Read-only: it reads the stored
+    // rows and the files, takes no configuration lock and starts no reload. The files are read when
+    // asked (the node's copy is the files as last loaded), and the stored version is read before and
+    // after: a change in between makes it read once more.
+    fn settings_diff(
+        &self,
+        kinds: &[String],
+        admin: bool,
+    ) -> Result<telltale_api::model::SettingsDiff, Problem> {
+        let kinds = crate::settings_diff::select(kinds).map_err(Problem::invalid)?;
+        if let Some(refusal) = self.replica_refusal(|at| {
+            format!(
+                "compare the settings on the primary ({at}): what a replica shows is the primary's, and it does not apply settings stored here"
+            )
+        }) {
+            return Err(refusal);
+        }
+        let Some(auth) = self.src.auth.get() else {
+            return Err(Problem::unavailable(
+                "this node has no settings database to compare",
+            ));
+        };
+        let out = self.diff_once(auth.state(), &kinds, admin);
+        if self.config_version() == out.config_version {
+            return Ok(out);
+        }
+        Ok(self.diff_once(auth.state(), &kinds, admin))
+    }
+
     // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: a preview, or
     // one change of every new entry. A replica (and a cluster whose configuration comes from Git)
     // refuses as a configuration change does, in both modes; a pinned cluster refuses an apply
@@ -5445,7 +5475,12 @@ struct WriteBase {
 /// start-up (ADR-179), the running configuration stands in for them and nothing is inherited, as at
 /// start-up.
 fn write_base(src: &Sources) -> WriteBase {
-    let own = src.file_config.load_full();
+    write_base_of(src, src.file_config.load_full())
+}
+
+/// REQ: OPS-005, API-014 (ADR-287) — [`write_base`] for config files read just now (`own`): the
+/// settings comparison reads them fresh, as the next reload would, and builds the base from those.
+fn write_base_of(src: &Sources, own: Arc<telltale_config::Config>) -> WriteBase {
     let inherited = if src.files_unread.load(std::sync::atomic::Ordering::Acquire) {
         None
     } else {
@@ -7085,7 +7120,10 @@ fn redacted_outbound_json(o: &telltale_config::OutboundConfig) -> serde_json::Va
 }
 
 /// The section a one-of kind replaces, as JSON.
-fn singleton_section(kind: ManagedKind, cfg: &telltale_config::Config) -> serde_json::Value {
+pub(crate) fn singleton_section(
+    kind: ManagedKind,
+    cfg: &telltale_config::Config,
+) -> serde_json::Value {
     let mut val = match kind {
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
@@ -8947,6 +8985,123 @@ impl ApiBackend {
             return crate::rollout::surface::pinned_problem(&self.src);
         }
         None
+    }
+
+    /// REQ: OPS-005, API-014 (ADR-287) — one reading of the comparison ([`Backend::settings_diff`]).
+    #[allow(clippy::too_many_lines)] // the files, the role, the reasons, the comparison, the answer
+    fn diff_once(
+        &self,
+        state: &telltale_store::state::State,
+        kinds: &[&'static str],
+        admin: bool,
+    ) -> telltale_api::model::SettingsDiff {
+        use std::sync::atomic::Ordering;
+        use telltale_api::model::{
+            SettingsDiff, SettingsDiffEntry, SettingsDiffLeftOut, SettingsDiffNotCompared,
+        };
+        let src = &self.src;
+        let version = self.config_version();
+        let stored = crate::managed::entries(state);
+        // The files as they are now: the node keeps the ones it last loaded, and a change on disk
+        // takes a reload (or a restart) to be in effect.
+        let held = src.file_config.load_full();
+        let (own, files_error, reload_pending) = if src.config_files.is_empty() {
+            (held, None, false)
+        } else {
+            match crate::server::load_files_quiet(&src.config_files) {
+                Some(fresh) => {
+                    let pending = fresh != *held;
+                    (Arc::new(fresh), None, pending)
+                }
+                None => (
+                    held,
+                    Some(
+                        "the config files could not be read now; the comparison is with the ones the node last read"
+                            .to_owned(),
+                    ),
+                    false,
+                ),
+            }
+        };
+        let base = write_base_of(src, Arc::clone(&own));
+        // Why the stored settings are not in effect on this node, if they are not: the comparison
+        // then says nothing about what runs, and says so.
+        let reason: Option<&'static str> = if src.files_unread.load(Ordering::Acquire) {
+            Some("files_unread")
+        } else if let Some(r) = crate::replication::stored_not_applied(&own) {
+            Some(r)
+        } else {
+            src.stored_refused().map(|_| "stored_refused")
+        };
+        // Rows are compared where the settings are merged at all (a refused merge still has rows
+        // worth reading: they are why the node runs without them).
+        let compared = matches!(reason, None | Some("stored_refused"));
+        let diff = if compared {
+            crate::settings_diff::build(&crate::settings_diff::Input {
+                entries: &stored,
+                own: &own,
+                base: &base.base,
+                inherited: base.inherited,
+                admin,
+                kinds,
+                now: i64::try_from(self.now_unix_seconds()).unwrap_or(i64::MAX),
+            })
+        } else {
+            crate::settings_diff::Diff::default()
+        };
+        let as_of = src.files_as_of.load(Ordering::Acquire);
+        SettingsDiff {
+            node: src.config.load().node.name.to_string(),
+            against: if base.inherited {
+                "file_and_inherited"
+            } else {
+                "file"
+            }
+            .to_owned(),
+            applied: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            inherited: base.inherited,
+            files_as_of: (as_of != 0).then(|| {
+                let full = telltale_api::time::format_us(as_of.saturating_mul(1_000_000));
+                format!("{}Z", full.get(..19).unwrap_or(&full))
+            }),
+            reload_pending,
+            files_error,
+            config_version: version,
+            counts: diff.counts,
+            entries: diff
+                .rows
+                .into_iter()
+                .map(|r| SettingsDiffEntry {
+                    kind: r.kind.to_owned(),
+                    name: r.name,
+                    state: r.state.name().to_owned(),
+                    against: r.against.map(str::to_owned),
+                    fields: r.fields,
+                    expired: r.expired,
+                    case_only: r.case_only,
+                })
+                .collect(),
+            file_only: diff.file_only,
+            not_compared: diff
+                .not_compared
+                .into_iter()
+                .map(|n| SettingsDiffNotCompared {
+                    kind: n.kind.to_owned(),
+                    reason: n.reason.to_owned(),
+                })
+                .collect(),
+            left_out: diff
+                .left_out
+                .into_iter()
+                .map(|l| SettingsDiffLeftOut {
+                    kind: l.kind.to_owned(),
+                    name: l.name,
+                    reason: l.reason.to_owned(),
+                })
+                .collect(),
+            truncated: diff.truncated,
+        }
     }
 
     /// REQ: CLU-003, API-014 — the refusal of a replica that follows the primary (`None` on any
@@ -11063,6 +11218,9 @@ mod managed_base_tests;
 
 // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
 // stored on this node, with what the files define set aside, on a primary and never on a replica.
+#[cfg(test)]
+#[path = "api_backend_settings_diff_tests.rs"]
+mod settings_diff_tests;
 #[cfg(test)]
 #[path = "api_backend_settings_export_tests.rs"]
 mod settings_export_tests;

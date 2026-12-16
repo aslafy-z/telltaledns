@@ -187,7 +187,7 @@ const ALLOWED: &[Allowed] = &[
         file: "telltale/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 14,
+        count: 16,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
