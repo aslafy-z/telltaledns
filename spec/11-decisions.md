@@ -6073,7 +6073,7 @@ REQ: UPS-007, OBS-015, API-002.
 
 REQ: API-005.
 
-## ADR-275 — Reverse-DNS names: only a plain name is kept, and the lookups are counted (Proposed)
+## ADR-275 — Reverse-DNS names: only a plain name is kept, and the lookups are counted (Accepted)
 
 **Context:** API-015, ADR-270, FLT-006, OBS-001. The review of the reverse-DNS change (PR #199, 2026-12-12) suggested two follow-ups: keep only the characters the dnsmasq lease reader keeps (ADR-267), and a lookup counter; and a test of the lookup task itself. ADR-270 kept any name of up to 253 characters as `NameBuf::display` shows it, so a PTR target with a space, a quote, a control character or markup was shown with `\ddd` escapes, as whoever controls the record wrote it. Nothing showed how many lookups a node made or how they ended.
 
