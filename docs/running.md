@@ -264,12 +264,12 @@ The same build identity, and how the node was installed (`native`, `container`, 
 - **What's inside:** each binary carries its dependency list (`cargo audit bin telltale` reads it), and every release has a CycloneDX SBOM per binary (`telltale-<arch>-linux.cdx.json`, listed in the signed `SHA256SUMS`).
 - **Rebuilding:** a release builds the same bytes from the same commit. The build date in `--version` is the commit's time. To compare, build the Dockerfile's `bin` stage with the build arguments `--version` shows (`TELLTALE_BUILD_VERSION`, `TELLTALE_BUILD_COMMIT`, `TELLTALE_BUILD_DATE`, `TELLTALE_BUILD_CHANNEL`) and `SOURCE_DATE_EPOCH` set to the commit's Unix time, then compare checksums. A nightly job builds every commit twice from scratch and fails if the two differ.
 
-The UI never replaces a node's binary itself. The panel shows the step for your install:
-- **Native:** `sudo telltale self-update --restart` (`--channel edge` for edge).
+The node never replaces its own binary: a root update service does it on request. The panel shows the step for your install:
+- **Native:** `sudo telltale self-update --restart` (`--channel edge` for edge). On a standalone node whose update service is on (`sudo sh install.sh --cluster-updates`, with `--edge` on an edge node), an administrator also sees **Update to {version}** there: a dry run, a confirmation, the request, and up to 16 minutes of following it. The node restarts, which interrupts DNS on this node for a moment; a build that does not come up healthy is rolled back and held for 24 hours.
 - **Container:** `docker compose pull && docker compose up -d`.
 - **Helm:** `helm upgrade`, or bump the chart version in your GitOps values.
 
-In a cluster, upgrade replicas first. A cluster can do this for its native nodes: see [Upgrading from the cluster](#upgrading-from-the-cluster).
+In a cluster, upgrade replicas first; the panel shows no button there, and `telltale ctl upgrade` does it for the native nodes: see [Upgrading from the cluster](#upgrading-from-the-cluster).
 
 ## Backups and moving to a new machine
 ```sh

@@ -54,7 +54,7 @@ telltale 0.1.0-edge.64 (commit 3f46fd4, built 2026-10-05T12:00:00Z, channel edge
 
 <section id="checks">
   <h2>Update checks</h2>
-  <p>Each node checks for a newer build of its channel by itself. <b>Nothing is installed:</b> TelltaleDNS never updates itself from the UI.</p>
+  <p>Each node checks for a newer build of its channel by itself. <b>Nothing is installed by the check.</b> On a standalone native node whose root update service is on, an administrator can start the update from <b>Settings → System → Version and updates</b> (<b>Update to …</b>: a dry run, a confirmation, then up to 16 minutes of progress); the node restarts, which interrupts DNS on this node for a moment. Otherwise the panel shows the step to run.</p>
   <ul>
     <li><b>When:</b> a minute after the node starts, then every 24 hours (an hour after a failed check).</li>
     <li><b>How:</b> the node reads its channel's <code>releases.json</code>, which is published with every release and signed with the release key. An index whose signature doesn't verify is ignored.</li>
