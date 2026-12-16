@@ -1034,6 +1034,103 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
 }
 
 impl ApiBackend {
+    /// REQ: API-005, CLU-002 — the group rows. The numbers of a group `over` names are its;
+    /// those of any other group (all of them, without `over`) are this node's own. Called once
+    /// per read: `GET /api/v1/groups` hands in the counts it already holds, so this node's are
+    /// not counted a second time.
+    fn group_rows(
+        &self,
+        over: Option<&std::collections::BTreeMap<String, telltale_api::model::GroupCount>>,
+    ) -> Vec<GroupInfo> {
+        let cfg = self.src.config.load();
+        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
+        let now = crate::pipeline::unix_now();
+        let pauses = self.src.pipeline.pause.active(now);
+        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
+        let policy = &self.src.pipeline.current().policy;
+        let groups = policy.clients.groups();
+        let need_local = over.is_none_or(|o| groups.iter().any(|g| !o.contains_key(&*g.name)));
+        // Before the lock below: it takes the same one.
+        let local = need_local.then(|| self.group_counts());
+        let agg = need_local.then(|| self.src.pipeline.telemetry.aggregates());
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let (queries_24h, blocked_24h, devices_this_hour) =
+                    if let Some(c) = over.and_then(|o| o.get(&*g.name)) {
+                        (
+                            c.queries_24h,
+                            c.blocked_24h,
+                            u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX),
+                        )
+                    } else {
+                        let c = local.as_ref().and_then(|l| l.get(&*g.name));
+                        (
+                            c.map_or(0, |c| c.queries_24h),
+                            c.map_or(0, |c| c.blocked_24h),
+                            agg.as_ref().map_or(0, |a| {
+                                u64::try_from(a.group_devices(
+                                    telltale_telemetry::agg::HourSel::Current,
+                                    u16::try_from(i).unwrap_or(u16::MAX),
+                                ))
+                                .unwrap_or(0)
+                            }),
+                        )
+                    };
+                GroupInfo {
+                    networks: g.networks.iter().map(ToString::to_string).collect(),
+                    nodes: Vec::new(),
+                    color: g
+                        .color
+                        .as_deref()
+                        .map_or_else(|| palette(i, &g.name), str::to_owned),
+                    queries_24h,
+                    blocked_24h,
+                    devices_this_hour,
+                    name: g.name.to_string(),
+                    blocked_services: g.services.iter().map(ToString::to_string).collect(),
+                    schedules: cfg
+                        .group
+                        .iter()
+                        .find(|x| x.name.as_str() == &*g.name)
+                        .map(|x| x.schedules.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default(),
+                    schedules_on: schedules_on(&cfg, &g.name, now_s),
+                    safe_search: g.safe_search.is_some(),
+                    youtube_restrict: g.safe_search.map(|y| {
+                        match y {
+                            telltale_config::YoutubeRestrict::Strict => "strict",
+                            telltale_config::YoutubeRestrict::Moderate => "moderate",
+                            telltale_config::YoutubeRestrict::Off => "off",
+                        }
+                        .to_owned()
+                    }),
+                    priority: g.priority,
+                    lists: g
+                        .lists
+                        .as_ref()
+                        .map(|l| l.iter().map(ToString::to_string).collect()),
+                    block_mode: label(&g.block.mode),
+                    block_ttl_seconds: g.block.ttl,
+                    paused_until_unix_seconds: pauses
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(&*g.name))
+                        .map(|(_, u)| *u)
+                        .max(global),
+                    rebinding_protection: false,
+                    block_answer_ips: Vec::new(),
+                    rewrites: Vec::new(),
+                    dns64: false,
+                    dns64_prefix: None,
+                    filter_aaaa: false,
+                    upstreams: None,
+                }
+            })
+            .map(|info| with_group_config(info, &cfg))
+            .collect()
+    }
+
     /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
     /// force (what the aggregator keys by).
     pub(crate) fn id_names(&self) -> crate::client_ids::Names {
@@ -2723,6 +2820,7 @@ impl Backend for ApiBackend {
     fn group_counts(&self) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
         let now = crate::pipeline::unix_now();
         let policy = &self.src.pipeline.current().policy;
+        let groups = policy.clients.groups();
         // Last 24 hours from the minute series, per group: (queries, blocked).
         let agg = self.src.pipeline.telemetry.aggregates();
         let mut day = (Vec::<u64>::new(), Vec::<u64>::new());
@@ -2744,18 +2842,24 @@ impl Backend for ApiBackend {
                 day.1[i] += u64::from(*n);
             }
         }
-        policy
-            .clients
-            .groups()
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                let devices = agg.top_names_in_group(
+        // Under the lock: only the ranking of each group's devices (the aggregator's own call);
+        // the names and the sets are built after it is released.
+        let seen: Vec<_> = (0..groups.len())
+            .map(|i| {
+                agg.top_names_in_group(
                     telltale_telemetry::agg::TopKind::Clients,
                     telltale_telemetry::agg::HourSel::Current,
                     u16::try_from(i).unwrap_or(u16::MAX),
                     usize::MAX,
-                );
+                )
+            })
+            .collect();
+        drop(agg);
+        groups
+            .iter()
+            .zip(seen)
+            .enumerate()
+            .map(|(i, (g, devices))| {
                 (
                     g.name.to_string(),
                     telltale_api::model::GroupCount {
@@ -2769,74 +2873,17 @@ impl Backend for ApiBackend {
     }
 
     fn groups(&self) -> Vec<GroupInfo> {
-        let cfg = self.src.config.load();
-        let now_s = i64::try_from(crate::pipeline::unix_now()).unwrap_or(i64::MAX);
-        let now = crate::pipeline::unix_now();
-        let pauses = self.src.pipeline.pause.active(now);
-        let global = pauses.iter().find(|(g, _)| g.is_none()).map(|(_, u)| *u);
-        let policy = &self.src.pipeline.current().policy;
-        // Before the lock below: it takes the same one.
-        let counts = self.group_counts();
-        let agg = self.src.pipeline.telemetry.aggregates();
-        policy
-            .clients
-            .groups()
-            .iter()
-            .enumerate()
-            .map(|(i, g)| GroupInfo {
-                networks: g.networks.iter().map(ToString::to_string).collect(),
-                nodes: Vec::new(),
-                color: g
-                    .color
-                    .as_deref()
-                    .map_or_else(|| palette(i, &g.name), str::to_owned),
-                queries_24h: counts.get(&*g.name).map_or(0, |c| c.queries_24h),
-                blocked_24h: counts.get(&*g.name).map_or(0, |c| c.blocked_24h),
-                devices_this_hour: u64::try_from(agg.group_devices(
-                    telltale_telemetry::agg::HourSel::Current,
-                    u16::try_from(i).unwrap_or(u16::MAX),
-                ))
-                .unwrap_or(0),
-                name: g.name.to_string(),
-                blocked_services: g.services.iter().map(ToString::to_string).collect(),
-                schedules: cfg
-                    .group
-                    .iter()
-                    .find(|x| x.name.as_str() == &*g.name)
-                    .map(|x| x.schedules.iter().map(ToString::to_string).collect())
-                    .unwrap_or_default(),
-                schedules_on: schedules_on(&cfg, &g.name, now_s),
-                safe_search: g.safe_search.is_some(),
-                youtube_restrict: g.safe_search.map(|y| {
-                    match y {
-                        telltale_config::YoutubeRestrict::Strict => "strict",
-                        telltale_config::YoutubeRestrict::Moderate => "moderate",
-                        telltale_config::YoutubeRestrict::Off => "off",
-                    }
-                    .to_owned()
-                }),
-                priority: g.priority,
-                lists: g
-                    .lists
-                    .as_ref()
-                    .map(|l| l.iter().map(ToString::to_string).collect()),
-                block_mode: label(&g.block.mode),
-                block_ttl_seconds: g.block.ttl,
-                paused_until_unix_seconds: pauses
-                    .iter()
-                    .find(|(n, _)| n.as_deref() == Some(&*g.name))
-                    .map(|(_, u)| *u)
-                    .max(global),
-                rebinding_protection: false,
-                block_answer_ips: Vec::new(),
-                rewrites: Vec::new(),
-                dns64: false,
-                dns64_prefix: None,
-                filter_aaaa: false,
-                upstreams: None,
-            })
-            .map(|info| with_group_config(info, &cfg))
-            .collect()
+        self.group_rows(None)
+    }
+
+    // REQ: API-005, CLU-002 — the same rows, with the numbers of the groups `counts` names taken
+    // from it: the caller already holds them (a cluster's, merged), so this node's own are not
+    // counted again.
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, telltale_api::model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        self.group_rows(Some(counts))
     }
 
     fn clients(&self) -> Vec<ClientInfo> {

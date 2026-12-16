@@ -376,6 +376,25 @@ pub trait Backend: Send + Sync + 'static {
     fn group_counts(&self) -> std::collections::BTreeMap<String, model::GroupCount> {
         std::collections::BTreeMap::new()
     }
+    /// REQ: API-005, CLU-002 — [`Backend::groups`] with the numbers of every group `counts`
+    /// names (by group name) taken from `counts`, the caller's own [`Backend::group_counts`]:
+    /// the counts are made once per request, not again for the rows. A group `counts` does not
+    /// name keeps the numbers `groups` gives it. A backend that counts its groups' numbers
+    /// itself should override this to skip that work.
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        let mut items = self.groups();
+        for g in &mut items {
+            if let Some(c) = counts.get(&g.name) {
+                g.queries_24h = c.queries_24h;
+                g.blocked_24h = c.blocked_24h;
+                g.devices_this_hour = u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX);
+            }
+        }
+        items
+    }
     fn clients(&self) -> Vec<ClientInfo>;
     /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
     /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
@@ -2631,16 +2650,9 @@ async fn groups(State(b): State<Shared>) -> Result<Json<Items<GroupInfo>>, Probl
     // REQ: API-005, CLU-002 — counts from every node: in a cluster the API's node may answer
     // few or no queries itself.
     let items = blocking(move || {
+        // Counted once: the rows take the numbers from `counts`, they don't count them again.
         let counts = bk.group_counts();
-        let mut items = bk.groups();
-        for g in &mut items {
-            if let Some(c) = counts.get(&g.name) {
-                g.queries_24h = c.queries_24h;
-                g.blocked_24h = c.blocked_24h;
-                g.devices_this_hour = u64::try_from(c.devices_this_hour.len()).unwrap_or(u64::MAX);
-            }
-        }
-        Ok(items)
+        Ok(bk.groups_with_counts(&counts))
     })
     .await?;
     Ok(Json(Items {

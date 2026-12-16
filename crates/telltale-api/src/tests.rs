@@ -37,6 +37,8 @@ struct Fake {
     /// REQ: OPS-005 (ADR-284) — what `system_info` says of where the configuration comes from:
     /// `(false, _)` is the default (`file`); `(true, x)` says `x` (`None`: nothing).
     config_source: Mutex<(bool, Option<String>)>,
+    /// REQ: API-005, CLU-002 — the cluster nodes the fake says it couldn't read (`missingNodes`).
+    missing: Mutex<Vec<String>>,
 }
 
 /// The one finding the fake reports.
@@ -465,6 +467,12 @@ impl Backend for Fake {
             upstreams: None,
         };
         vec![group("home"), group("default")]
+    }
+    fn missing_nodes(&self) -> Vec<String> {
+        self.missing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     fn group_counts(&self) -> BTreeMap<String, crate::model::GroupCount> {
         BTreeMap::from([(
@@ -1244,6 +1252,30 @@ async fn api_005_group_counts_are_the_clusters() {
     assert_eq!(v["items"][0]["blocked24h"], 90);
     assert_eq!(v["items"][0]["devicesThisHour"], 2);
     assert_eq!(v["items"][1]["queries24h"], 1, "no node sent counts for it");
+    // Nobody is missing: the field is left out.
+    assert!(v.get("missingNodes").is_none(), "{v}");
+}
+
+// REQ: API-005, CLU-002 — a node that didn't answer is named in `missingNodes`, and the numbers
+// are still those of the nodes that did (the backend's `group_counts`), not an error.
+#[tokio::test]
+async fn api_005_group_counts_name_the_node_that_did_not_answer() {
+    let (app, fake) = app();
+    fake.missing
+        .lock()
+        .unwrap()
+        .extend(["replica-2".to_owned(), "pi".to_owned()]);
+    let (s, _, v) = get(&app, "/api/v1/groups").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["missingNodes"],
+        serde_json::json!(["replica-2", "pi"]),
+        "{v}"
+    );
+    assert_eq!(v["items"][0]["name"], "home");
+    assert_eq!(v["items"][0]["queries24h"], 900);
+    assert_eq!(v["items"][0]["blocked24h"], 90);
+    assert_eq!(v["items"][0]["devicesThisHour"], 2);
 }
 
 // REQ: OBS-016 — the objectives over HTTP: worked out from the last 6 hours' minutes and the

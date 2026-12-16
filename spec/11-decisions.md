@@ -6383,3 +6383,26 @@ REQ: API-002, API-005, OPS-005.
 - The next change of that size needs E first, or another decision.
 
 REQ: NFR-001, OPS-001.
+
+
+## ADR-286 — Group counts are read from every node and merged by group name (Proposed)
+
+**Context:** API-005, CLU-002, CLU-004, ADR-174. The Groups page showed each group's queries, blocks and devices from the node that serves the API. In a cluster where other nodes answer the DNS queries (the controller of a scaled Kubernetes install, a replica at another site), that node counts few or none, and the page showed zeros for every group.
+
+**Decision:**
+1. **A new cluster read, `GroupCounts`.** Each node answers with its own counts, per group name: the queries and blocks of the last 24 hours, and the set of device addresses seen in the current hour. At most 256 addresses per group per node (the aggregator's client table bound) and at most 64 groups, so the answer is far below the 1 MiB RPC limit.
+2. **Merge rules.** Queries and blocks add up. The devices are a set union, so a device that asked two nodes counts once. Groups are matched by exact name; a group a node does not know is ignored when the counts are laid over the group rows, and a group no node sent counts for keeps the numbers of this node's own backend.
+3. **A node that does not answer is listed in `missingNodes`.** That includes an older peer that does not know the read (it replies `bad read`). The numbers are those of the nodes that answered; the request does not fail.
+4. **The counts are made once per request.** The handler of `GET /api/v1/groups` reads the merged counts, then asks the backend for the rows with those counts laid over them (`groups_with_counts`); this node's own counts are not made a second time for the rows.
+5. **Read permission is unchanged.** The route needs the same permission as before, and the read crosses the cluster channel the other reads use.
+6. **Off the DNS path.** The read runs in `blocking(..)` on the API side, with the cluster's 2 s deadline; DNS answering never waits for it or depends on the cluster (CLU-004).
+
+**Alternatives considered:**
+- *Counts only, with the devices as a number:* rejected; a device that asked two nodes would be counted twice.
+
+**Consequences:**
+- The same 24 hours of numbers reach the page whichever node serves the API.
+- The wire shape is new and additive; an older peer is shown as a node that did not answer until it is updated.
+- Follow-up not done: `GET /api/v1/groups` has no `scope` parameter, so a caller that only needs the group names also waits for the fan-out (bounded by the 2 s cluster deadline). An optional `scope=node:local` could skip it.
+
+REQ: API-005, CLU-002.

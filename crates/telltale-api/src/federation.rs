@@ -416,6 +416,31 @@ mod tests {
     // REQ: OBS-009 (T7.14) — list hits add up by name over nodes; a list only one node has
     // used keeps its count, and a node with none (the API's own, say) adds nothing.
     #[test]
+    fn obs_009_list_hits_merge() {
+        let node = |rows: &[(&str, u64)]| {
+            rows.iter()
+                .map(|(l, n)| ((*l).to_owned(), *n))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let m = merge_list_hits(vec![
+            node(&[("ads", 0), ("trackers", 0)]),
+            node(&[("ads", 40), ("trackers", 2)]),
+            node(&[("ads", 9), ("malware", 1)]),
+        ]);
+        assert_eq!(
+            m.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("ads".to_owned(), 49),
+                ("malware".to_owned(), 1),
+                ("trackers".to_owned(), 2)
+            ]
+        );
+        assert!(merge_list_hits(Vec::new()).is_empty());
+    }
+
+    // REQ: API-005, CLU-002 — a group's counts add up by name over nodes (queries, blocks), and a
+    // device that asked two nodes is one device (the devices are a set, not a number).
+    #[test]
     fn api_005_group_counts_add_up_and_a_device_counts_once() {
         let part = |group: &str, queries, blocked, devices: &[&str]| {
             BTreeMap::from([(
@@ -437,29 +462,6 @@ mod tests {
         assert_eq!(m["home"].devices_this_hour.len(), 2);
         assert_eq!((m["kids"].queries_24h, m["kids"].blocked_24h), (7, 7));
         assert!(merge_group_counts(Vec::new()).is_empty());
-    }
-
-    #[test]
-    fn obs_009_list_hits_merge() {
-        let node = |rows: &[(&str, u64)]| {
-            rows.iter()
-                .map(|(l, n)| ((*l).to_owned(), *n))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let m = merge_list_hits(vec![
-            node(&[("ads", 0), ("trackers", 0)]),
-            node(&[("ads", 40), ("trackers", 2)]),
-            node(&[("ads", 9), ("malware", 1)]),
-        ]);
-        assert_eq!(
-            m.into_iter().collect::<Vec<_>>(),
-            vec![
-                ("ads".to_owned(), 49),
-                ("malware".to_owned(), 1),
-                ("trackers".to_owned(), 2)
-            ]
-        );
-        assert!(merge_list_hits(Vec::new()).is_empty());
     }
 
     // REQ: CLU-002 (regression 2026-11-16) — 48 hours of minutes go to a peer as 12 windows of

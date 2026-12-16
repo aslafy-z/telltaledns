@@ -2130,6 +2130,14 @@ impl Backend for Federated {
     fn groups(&self) -> Vec<GroupInfo> {
         self.local.groups()
     }
+    // REQ: API-005, CLU-002 — the rows with the cluster's counts the caller already merged: this
+    // node's own backend lays them over its rows (it asks no peer).
+    fn groups_with_counts(
+        &self,
+        counts: &std::collections::BTreeMap<String, telltale_api::model::GroupCount>,
+    ) -> Vec<GroupInfo> {
+        self.local.groups_with_counts(counts)
+    }
     // REQ: API-005, CLU-002 — every node's counts, merged by group name: the node serving the
     // API may answer few or no queries itself (the controller of a scaled Kubernetes install).
     fn group_counts(&self) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
@@ -5058,6 +5066,20 @@ mod bridge_tests {
         fn config_version(&self) -> u64 {
             7
         }
+        // REQ: API-005, CLU-002 — what this node counted itself: the group `kids`, which no
+        // peer of these tests knows.
+        fn group_counts(
+            &self,
+        ) -> std::collections::BTreeMap<String, telltale_api::model::GroupCount> {
+            std::collections::BTreeMap::from([(
+                "kids".to_owned(),
+                telltale_api::model::GroupCount {
+                    queries_24h: 4,
+                    blocked_24h: 1,
+                    devices_this_hour: ["192.168.2.2".to_owned()].into(),
+                },
+            )])
+        }
     }
 
     /// A replica's federated backend, and the primary it asks (which answers one read: its
@@ -5158,8 +5180,10 @@ mod bridge_tests {
         }
     }
 
-    /// REQ: API-005, CLU-002 — a node that answers no DNS itself (its own backend has no counts)
-    /// gets its groups' counts from the peer that does, over the cluster channel.
+    /// REQ: API-005, CLU-002 — a group's counts are this node's and each peer's, merged by group
+    /// name: a group only the peer has (`home`, which this node, answering no DNS for it, doesn't
+    /// count) comes from the peer over the cluster channel, and one only this node has (`kids`)
+    /// stays its own.
     #[test]
     fn clu_002_group_counts_come_from_the_peers() {
         let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
@@ -5183,13 +5207,47 @@ mod bridge_tests {
         let nodes = two_nodes_answering(handler);
         let _in = nodes.rt.enter();
         let counts = nodes.fed.group_counts();
-        assert_eq!(counts.len(), 1);
+        assert_eq!(counts.len(), 2);
         assert_eq!(
             (counts["home"].queries_24h, counts["home"].blocked_24h),
             (12, 3)
         );
         assert_eq!(counts["home"].devices_this_hour.len(), 1);
+        assert_eq!(
+            (counts["kids"].queries_24h, counts["kids"].blocked_24h),
+            (4, 1)
+        );
         assert_eq!(nodes.fed.missing_nodes(), Vec::<String>::new());
+    }
+
+    /// REQ: API-005, CLU-002 — a peer that doesn't answer the read (an older one replies
+    /// `bad read`: it doesn't know `GroupCounts`) is named in `missing_nodes`, and the counts are
+    /// those of the nodes that did answer: here this node's own, not an error.
+    #[test]
+    fn clu_002_group_counts_name_a_peer_that_does_not_answer() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::GroupCounts) => {
+                        Err("bad read: unknown variant `GroupCounts`".to_owned())
+                    }
+                    _ => Err("a read this test doesn't ask".to_owned()),
+                }
+            })
+        });
+        let nodes = two_nodes_answering(handler);
+        let _in = nodes.rt.enter();
+        let counts = nodes.fed.group_counts();
+        assert_eq!(counts.keys().collect::<Vec<_>>(), ["kids"]);
+        assert_eq!(
+            (counts["kids"].queries_24h, counts["kids"].blocked_24h),
+            (4, 1)
+        );
+        assert_eq!(counts["kids"].devices_this_hour.len(), 1);
+        assert_eq!(
+            nodes.fed.missing_nodes(),
+            [nodes.fed.label_of(&nodes.primary)]
+        );
     }
 
     /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,
