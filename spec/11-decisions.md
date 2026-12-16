@@ -655,7 +655,7 @@ Workspace crates set `publish = false`, so the short prefix can't collide on cra
 **Amended 2026-10-08 (review 05-04; amendment Proposed):** the takeover promised above now works by hand: `promote` is allowed over a running primary only when it is the emergency primary of the version this node applied and this node would publish; its newer epoch fences the emergency primary, which had no writes. The Cluster page offers it on a Git-managed replica. The automatic takeover is still open (an owner question).
 
 ## ADR-049 — Git as the cluster's config source: the primary fetches, the cluster distributes (Accepted)
-**Amended by ADR-251 (Proposed):** what a commit defines reaches every node, as the guardrails below say; a plugin upstream in it (`exec://`, `unix://`) runs on the node that fetches it, as one in that node's config files does (ADR-180), and on the other nodes only when their own configuration file defines the same upstream or has `[cluster] accept_shared_plugins = true`.
+**Amended by ADR-251:** what a commit defines reaches every node, as the guardrails below say; a plugin upstream in it (`exec://`, `unix://`) runs on the node that fetches it, as one in that node's config files does (ADR-180), and on the other nodes only when their own configuration file defines the same upstream or has `[cluster] accept_shared_plugins = true`.
 **Context:** owner idea 2026-10-04, building on ADR-048: let nodes that aren't in Kubernetes (the Pi) also take their configuration from the Git repository, an "external control plane" every node sources from. Two shapes were weighed:
 1. **Every node pulls Git.** Rejected as the default:
    - nodes poll on their own schedules, so they run different commits for a while and "which config is live?" has no single answer;
@@ -1082,7 +1082,7 @@ In hickory 0.26 the chain-of-trust logic (`DnssecDnsHandle`, with NSEC/NSEC3 den
 - The e2e found a real-data bug: concurrent forwarding with a single usable forwarder produced an invalid `parallel` group. Fixed and tested.
 
 ## ADR-063 — Backups v1: a checked archive of config and local data, without the cluster key (Accepted)
-_Amended by ADR-256 (Proposed): the download over HTTP (`GET /api/v1/backup`) needs a signed-in session; the `telltale backup` commands are unchanged._
+_Amended by ADR-256: the download over HTTP (`GET /api/v1/backup`) needs a signed-in session; the `telltale backup` commands are unchanged._
 **Context:** T6.7 (API-007, P0) asks for Teleporter parity: one archive with config and local data, optionally with query history. `spec/08` §8 sketches `telltale ctl backup create [--include-qlog]` writing a `.ttbk` (tar.zst + manifest + signature) restored onto a new primary. `ctl` (the API-wrapping CLI, API-008) doesn't exist yet. The spec doesn't say what the signature is signed with or whether cluster identity is included.
 
 **Decision:**
@@ -3158,7 +3158,7 @@ A list the configuration disables (`enabled = false`) is left out of the `tellta
 **Consequences:** before rolling this out, each live node's registry must list every node (a read-only check), or the change could demote one. A pod scale-out of more than 30 in a minute takes a little longer.
 
 ## ADR-142 — Account changes need a signed-in session (Proposed)
-_Amended by ADR-254 (Proposed): `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}` join the list below. Amended by ADR-256 (Proposed): `GET /backup` joins it too._
+_Amended by ADR-254: `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}` join the list below. Amended by ADR-256: `GET /backup` joins it too._
 **Context:** T10.7 security review (finding A1). Any credential (an API token, an agent token, HTTP Basic) could change its account's password and two-factor sign-in, and create or revoke the account's tokens. A leaked token could then take the account over, or mint tokens that outlive its own revocation.
 **Decision (owner, 2026-10-17: "Signed-in sessions only"):**
 - `POST /auth/password`, `POST /auth/totp/{setup,enable,disable}`, `POST /tokens`, `DELETE /tokens/{id}`, and `POST /displays` answer `403` unless the request comes from a signed-in session (cookie and CSRF token). Revoking a display (`DELETE /displays/{id}`) stays open to admin tokens: it only takes access away.
@@ -3726,7 +3726,7 @@ _Amended by ADR-254 (Proposed): `POST /users`, `PATCH /users/{id}` and `DELETE /
 - No built-in preset uses stamps.
 
 ## ADR-092 — Aggressive NSEC (RFC 8198): NSEC ranges per upstream group, NSEC3 later (Accepted)
-_Amended by ADR-257 (Proposed): a DS question is never answered from the NSEC at a zone's own apex, a name with names below it is not answered here, and ANY is not answered from a range._
+_Amended by ADR-257: a DS question is never answered from the NSEC at a zone's own apex, a name with names below it is not answered here, and ANY is not answered from a range._
 **Context:** ADR-086 deferred RFC 8198. The owner asked for the deferred features that make TelltaleDNS a more complete DNS product. Unbound and BIND both do this by default, and on a home network the root zone's NSEC records cover the steady trickle of made-up TLDs (`.lan`, `.home`, `.localdomain`).
 
 **Decision:**
@@ -5204,7 +5204,7 @@ Protecting session keys against later decryption takes precedence over the image
 
 REQ: DNS-002, DNS-003, DNS-004, DNS-011, UPS-001, UPS-002, FLT-004, OBS-010, CLU-001, CLU-003, NFR-001, NFR-005, OPS-001.
 
-## ADR-248 — DHCP leases pushed from another host (Proposed)
+## ADR-248 — DHCP leases pushed from another host (Accepted)
 
 **Context:** GitHub issue #150, and the design of its first implementation by airart320 (PR #189). A `dnsmasq` on another host than TelltaleDNS (a plain OpenWrt access point, a second router) has no `[[router]]` type, and TelltaleDNS reads no lease file (ADR-091: it runs no DHCP server). Its devices show as addresses. The issue's script posted one lease at a time to an endpoint that only answered `GET`. A pushed lease reaches the same places a router's lease does: the query log and the clients list, the names other cluster members use, and, when a device is named by its MAC, device identification (FLT-006). That makes three questions the push has to answer: what a pushed row may do, who may push, and how far a set travels. The reading of a lease file on the same host (the other half of #150) stays open: a local source of the router task, admin-configured. **Amended by ADR-267 (Accepted):** it is no longer open; a node-local `[[dnsmasq_leases]]` reader keeps its sets in the same store, under `file:<name>`.
 
@@ -5232,7 +5232,7 @@ REQ: DNS-002, DNS-003, DNS-004, DNS-011, UPS-001, UPS-002, FLT-004, OBS-010, CLU
 
 REQ: API-010, FLT-006, AGT-004, CLU-002.
 
-## ADR-249 — A Kubernetes resolver pod is ready once it has the workload table, for 30 seconds at most (Proposed)
+## ADR-249 — A Kubernetes resolver pod is ready once it has the workload table, for 30 seconds at most (Accepted)
 
 **Context:** FLT-017 (ADR-150) names a pod address by its workload, and a workload's group can come from a `[[kubernetes.map]]` rule alone. Resolver pods (ephemeral members, CLU-009) never watch the API server: they take the table from the controller, which pushes it when it changes and answers a pull every 60 s. A resolver pod turned ready as soon as the cluster's configuration was applied (`syncing`), with no table yet, so until the next push or pull its pod addresses were no workloads and their queries took the group of the pod's network or site. Seen on a homelab DaemonSet (`resolvers.site` from the node's zone, groups `nodes = ["site:<zone>"]`): a CoreDNS for VPN clients, put in group `vpn` only by a `[[kubernetes.map]]` rule on its namespace, had its queries land in the site's default group for about a minute after every resolver restart, since the first pull at start found no connected peer and the next came 60 s later. Every resolver rollout or configuration change that restarts the pods repeats it.
 
@@ -5262,7 +5262,7 @@ REQ: API-010, FLT-006, AGT-004, CLU-002.
 
 REQ: FLT-017, CLU-009, OPS-006, OBS-015.
 
-## ADR-250 — The per-client rate limit table has a fixed size (Proposed)
+## ADR-250 — The per-client rate limit table has a fixed size (Accepted)
 
 **Context:** Base `defaae5d`. `RateLimiter` (`crates/telltale-policy/src/ratelimit.rs`) keeps one token bucket per `(client prefix, Counted)` key in 32 sharded maps, and a forwarder named in `[clients] trust_edns_ecs_from` (ADR-238, `Counted::Forwarder`) takes a second key beside its own. A shard was pruned only when it reached 4,096 buckets, by one `retain` over the whole shard under its lock, and the new key was then inserted whether or not the prune had freed anything. So the table had no bound: while every bucket is still in use (not yet full again) it kept growing, and each new key past 4,096 in a shard paid a scan of that whole shard on the DNS worker thread. The first version of this change kept 4,096 as the cap (131,072 buckets in all, 20.2 MiB at the cap); after review it is 1,024 a shard (32 × 1,024 = 32,768 buckets in all), and the shard is chosen by a keyed hash (decisions 1 and 5).
 
@@ -5294,7 +5294,7 @@ REQ: FLT-017, CLU-009, OPS-006, OBS-015.
 
 REQ: DNS-014, NFR-001.
 
-## ADR-251 — A node runs a plugin upstream from the cluster's shared configuration only when its own configuration allows it (Proposed)
+## ADR-251 — A node runs a plugin upstream from the cluster's shared configuration only when its own configuration allows it (Accepted)
 
 **Context:** Base `83d7c640`.
 - A plugin upstream is an `[[upstream]]` whose `url` is `exec://<program>` (the node starts the program, with `args`, and supervises it) or `unix://<socket>` (the node connects to a local socket): UPS-011, ADR-075. ADR-180 keeps the API from making one and says they are defined in the config files, the Helm values or Git, which the administrator controls.
@@ -5337,7 +5337,7 @@ REQ: DNS-014, NFR-001.
 
 REQ: UPS-011, CLU-003, CLU-006.
 
-## ADR-252 — Cluster requests are answered within a bound, a resolver pod reads only what its cache warm-up needs, and a node that cannot store the primary role steps down (Proposed)
+## ADR-252 — Cluster requests are answered within a bound, a resolver pod reads only what its cache warm-up needs, and a node that cannot store the primary role steps down (Accepted)
 
 **Context:** Base `83d7c640`.
 1. **Requests.** Each request frame a peer sent on a cluster stream started a task of its own (`Cluster::on_rpc`) and nothing counted the tasks: not per stream, not for the node. Most handlers then moved to the blocking pool. A task kept its request body until it had put its answer in the stream's outbox, a channel of 64 frames that the stream's writer empties as the peer reads, so a peer that sent requests and read nothing kept every one of its tasks, and the memory they held, for as long as the stream stayed open. Votes, lease renewals and the other kinds of request were answered by the same code, so there was also no way for a busy node to keep answering the cluster's own upkeep first.
@@ -5390,7 +5390,7 @@ What the transport bounds, and what it doesn't: the cluster port's HTTP/2 allows
 
 REQ: CLU-002, CLU-004, CLU-005, CLU-009.
 
-## ADR-253 — A Git source's pack is read within a size budget (Proposed)
+## ADR-253 — A Git source's pack is read within a size budget (Accepted)
 
 **Context:** Base `83d7c640`. The Git source (ADR-049, `telltale-git`) fetches a pack from the repository and inflates it in memory. Until now the limits on that were set one object at a time and some were checked late:
 - `pack::read` took one per-object limit and nothing for the pack as a whole: no total for everything it inflated, and no cap on the number of objects (the header's count was read as it came).
@@ -5434,7 +5434,7 @@ REQ: CLU-002, CLU-004, CLU-005, CLU-009.
 
 REQ: CLU-003, NFR-005.
 
-## ADR-254 — User management needs a signed-in session (Proposed)
+## ADR-254 — User management needs a signed-in session (Accepted)
 
 **Context:** API-003, ADR-142. ADR-142 lists the account changes that answer `403` unless the request comes from a signed-in session: the password, two-factor sign-in, API tokens and display tokens. The three routes that add, change and remove a user (`POST /users`, `PATCH /users/{id}`, `DELETE /users/{id}`) did not check how the request was authenticated: any admin credential (a session, an API token or HTTP Basic) was accepted, while the other account changes in the list answer `403` to everything but a session. Those are changes to accounts of the same kind as the ones ADR-142 reserves for a session; the list was incomplete for them, not a decision to leave them open.
 
@@ -5456,7 +5456,7 @@ REQ: CLU-003, NFR-005.
 
 REQ: API-003.
 
-## ADR-255 — The alert test and SMTP delivery read and connect within bounds (Proposed)
+## ADR-255 — The alert test and SMTP delivery read and connect within bounds (Accepted)
 
 **Context:** Base `83d7c640`. Alert email goes through the node's own SMTP client (`crates/telltale/src/smtp.rs`, ADR-085) and a destination can be tested (`POST /api/v1/alerts/destinations/{name}/test`, T9.6). Four things were looser than the rest of the node's outbound code:
 - *Reads.* A server's reply was read with `read_line`, which appends until it sees a line end, and the line's length was checked after it had been read. A server that sent bytes and no line end was therefore buffered until the step's 20-second timeout, for the greeting, for each reply and for the replies after STARTTLS.
@@ -5486,7 +5486,7 @@ REQ: API-003.
 
 REQ: OBS-010, AGT-009, API-002.
 
-## ADR-256 — Downloading a backup needs a signed-in session (Proposed)
+## ADR-256 — Downloading a backup needs a signed-in session (Accepted)
 
 **Context:** API-003, API-007, ADR-063, ADR-142, ADR-254. A backup (`.ttbk`) holds the node's user database (accounts with their password hashes, API tokens and two-factor data among other things). `GET /api/v1/backup` is an admin route, and it did not check how the request was authenticated: any admin credential (a session, an API token or HTTP Basic) was accepted, while the other routes that touch credentials (the password, two-factor sign-in, API tokens, and adding, changing and removing a user) answer `403` to everything but a signed-in session. A file that carries the user database is of the same kind as those; the list of session-only routes was incomplete for it, not a decision to leave it open.
 
@@ -5508,7 +5508,7 @@ REQ: OBS-010, AGT-009, API-002.
 
 REQ: API-003, API-007.
 
-## ADR-257 — Aggressive NSEC: which NSEC proves what (Proposed)
+## ADR-257 — Aggressive NSEC: which NSEC proves what (Accepted)
 
 **Context:** DNS-011, ADR-092. The cache of validated NSEC ranges (`crates/telltale-upstream/src/nsec.rs`) keeps one range per owner name for each upstream group, and answers from it on a cache miss. It treated every NSEC alike, as a statement about the name it is owned by. Two things it did not tell apart: (1) which zone the NSEC speaks for. The NSEC at a zone's own apex (its bitmap has SOA and NS) lists what the child zone has; whether the child has a DS is decided by the parent, in the NSEC at the delegation point in the parent's zone. The cache answered a `DS` question at a zone's apex with "no data", from the child's apex NSEC. (2) Names that exist without any record. A range says that no name sorts between its owner and its next name, and an NSEC chain skips a name that has only names below it (an empty non-terminal, for example `_tcp.example.com` above `_sip._tcp.example.com`), so such a name sorts inside the range. The cache counted it as covered and answered "no such name", which is wrong for a name that exists; the validator's own check (`nsec_covers` in `dnssec.rs`) already excludes it. The module also did not state two other limits: a question for every type (ANY) has no NODATA proof, and a signature counts only when the validator proved it secure (the caller already passes only messages whose every record is secure).
 
@@ -5533,7 +5533,7 @@ REQ: API-003, API-007.
 
 REQ: DNS-011.
 
-## ADR-258 — The sign-in provider is fetched at a steady pace, and each client has a bounded number of sign-ins in progress (Proposed)
+## ADR-258 — The sign-in provider is fetched at a steady pace, and each client has a bounded number of sign-ins in progress (Accepted)
 
 **Context:** API-004, AGT-008, ADR-034, ADR-182. A node that signs people in with an OpenID Connect provider holds the provider's discovery document and key set for an hour. Before this decision a refresh had no minimum interval: a token that carries a key the node doesn't know (the provider rotated its keys, so the key set is read again) caused a new fetch each time, three requests to the provider (the discovery document, the key set, and the document again for the logout endpoint), with nothing to make later requests share it or wait for it. The check of an access token for the MCP endpoint (`auth.oidc.mcp_provider`) does this before any user lookup, so every such request that did not verify made its own fetch. When the cache had expired and the provider didn't answer, each start of a sign-in did the same. The table of sign-ins in progress (`GET /api/v1/auth/oidc/{id}/start`; 10 minutes each, 1,000 in all) had a global bound only: the entries of one client address could take every place until they expired, and the others' starts were answered with the "too many sign-ins" page.
 
@@ -5563,7 +5563,7 @@ REQ: DNS-011.
 
 REQ: API-004, AGT-008.
 
-## ADR-259 — QUIC listeners: unfinished handshakes have places of their own, address validation when they are busy, idle connections close, DoH3 has deadlines (Proposed)
+## ADR-259 — QUIC listeners: unfinished handshakes have places of their own, address validation when they are busy, idle connections close, DoH3 has deadlines (Accepted)
 
 **Context:** DNS-004, ADR-099, ADR-215. The `doq` and `doh3` listeners took one of the `max_connections` places when a connection arrived, before its handshake, and kept it until the connection ended. A handshake had no time limit of its own (only quinn's idle timer, which any packet of the connection restarts), and an established connection that answered PINGs held its place with nothing open on it for as long as it liked. The `doh3` listener also had none of the time limits the `doh` listener has (ADR-215) and no limit on the size of request headers; it read an error on a request stream as the end of the body; and `doq` wrote an answer with no limit on how long the client took to accept it. The per-address count stays where ADR-099 put it, after the handshake, since the address is not yet proved before it.
 
@@ -5604,7 +5604,7 @@ REQ: API-004, AGT-008.
 
 REQ: DNS-004.
 
-## ADR-260 — The DNSCrypt certificate fetch ends at the query's deadline (Proposed)
+## ADR-260 — The DNSCrypt certificate fetch ends at the query's deadline (Accepted)
 
 **Context:** UPS-003. A DNSCrypt upstream fetches the resolver's certificate in clear (a TXT query to the provider name), at start and then hourly. The UDP part of the fetch had a deadline; when the answer said "truncated", the fetch asked again over TCP, and the connect, the write and the two reads of that second step had none. The fetch also ran while holding the lock that serialises fetches, and a query that found the lock taken waited for it with no limit. The DNSCrypt exchange was the one transport whose whole exchange was not under the query's timeout (the others are wrapped in `tokio::time::timeout`), so a query behind a slow fetch ended only when the caller gave up, and the upstream's health tracker was told nothing about it.
 
@@ -6096,7 +6096,7 @@ REQ: API-005.
 
 REQ: API-015, FLT-006, OBS-001.
 
-## ADR-276 — How long a group stays on its backups after a member recovers (`backup_hold_secs`), and how long a benched upstream waits between checks (`max_backoff_secs`) (Proposed)
+## ADR-276 — How long a group stays on its backups after a member recovers (`backup_hold_secs`), and how long a benched upstream waits between checks (`max_backoff_secs`) (Accepted)
 
 **Context:** UPS-013, UPS-006, ADR-264, ADR-232, ADR-198; GitHub issue #192. A group goes back to its members when a check or a query's probe closes a member's breaker, and that waits for the breaker's backoff: 10 seconds after the opening, then twice as long after each failed check, up to 5 minutes. After a long outage the next check can be 5 minutes away, and nobody could shorten that wait. A person could not keep a group on its backups for longer after a member came back either; ADR-264 listed a hold-down under "Not done". This ADR covers both, delivered as two tasks: the cap (T44.3) first, the hold (T44.4) after it. The hold (`backup_hold_secs`, range 0 to 900 seconds) is added to this ADR with T44.4.
 
@@ -6114,7 +6114,7 @@ REQ: API-015, FLT-006, OBS-001.
 
 REQ: UPS-006, CLU-010.
 
-## ADR-277 — Failover test of an upstream group: a timed hold on one node that asks the backups first, with direct probes and a result (Proposed)
+## ADR-277 — Failover test of an upstream group: a timed hold on one node that asks the backups first, with direct probes and a result (Accepted)
 
 **Context:** UPS-014, UPS-013, UPS-005, UPS-006, OPS-010, OBS-011, OBS-033, API-004, AGT-001, ADR-264, ADR-013, ADR-151, GitHub issue #192. A backup (ADR-264) is asked only while no regular member's breaker is closed, so with healthy members it never hears a name, and nothing shows that it works until the day it is needed. The owner of a group with backups can wait for a real failure, or stop a regular upstream and bring it back. This decision gives them a way to see, for a short time and on one node, that the backups answer, without changing any configuration.
 
@@ -6148,7 +6148,7 @@ REQ: UPS-006, CLU-010.
 
 REQ: UPS-014, UPS-013, OPS-010, OBS-011, OBS-033, API-004, AGT-001.
 
-## ADR-278 — Alert kinds for a group that runs on its backup and a group that is down (Proposed)
+## ADR-278 — Alert kinds for a group that runs on its backup and a group that is down (Accepted)
 
 **Context:** OBS-010, OBS-015, UPS-013, OPS-010, CLU-004, ADR-264, GitHub issue #192. A group's `backup` (ADR-264) means a group can answer from its backups while every regular member is benched, and a deployment wants to be told: that a group has moved to its backups, and that nothing in a group answers any more. The alert kind that exists, `upstream_down`, is per upstream and reads this node's own breakers: with a backup it fires for the benched member while the group still answers, and it knows nothing of the other nodes' upstreams. The Health page already decides both situations, for every node: `group_on_backup` (degraded: every regular member is benched and a backup answers) and `upstream_group_down` (severe: nothing in the group answers). A design note and an independent review of it (approved with conditions, which this follows) are the basis.
 
@@ -6187,7 +6187,7 @@ REQ: UPS-014, UPS-013, OPS-010, OBS-011, OBS-033, API-004, AGT-001.
 
 REQ: OBS-010, OBS-015, UPS-013, OPS-010, CLU-004, CLU-010.
 
-## ADR-279 — One list of what an API token with chosen permissions may hold: the server serves it, the Settings page draws its checklist from it (Proposed)
+## ADR-279 — One list of what an API token with chosen permissions may hold: the server serves it, the Settings page draws its checklist from it (Accepted)
 
 **Context:** AGT-004, API-003, API-011, API-012, UPS-014, ADR-064, ADR-277, GitHub issue #192. An API token with chosen permissions (`kind` `agent`) holds the permissions named in its `scopes`. The server knows 26 (`SCOPES` in `auth/agent.rs`); the Settings page offered 9 of them from a list copied into the page, with labels of its own, and the running guide's table listed 22. An API token that may only run the failover test (`ops:failover_test` with `analytics:read`) could not be made in the page without choosing the admin role, though the server accepts it. The permission texts had also drifted from what the routes show: `analytics:read` opens a device's top names and its identity evidence, and `querylog:read` opens more than the query log. Enforcement is not the problem and does not change: `required(method, path)` still decides what an API token may use.
 
@@ -6219,9 +6219,7 @@ REQ: OBS-010, OBS-015, UPS-013, OPS-010, CLU-004, CLU-010.
 
 REQ: AGT-004, API-003, API-011, API-012, UPS-014.
 
-## ADR-280 — The UI says who owns a setting: a sentence under "overrides the file" and "hidden", a Health reason when the saved settings are not applied, and a chart value for the configuration source (Proposed)
-
-*The number ADR-280 is provisional: it may change when the work is merged with other batches.*
+## ADR-280 — The UI says who owns a setting: a sentence under "overrides the file" and "hidden", a Health reason when the saved settings are not applied, and a chart value for the configuration source (Accepted)
 
 **Context:** OPS-005, OPS-002, API-002, OBS-015, DOC-006, ADR-040, ADR-048, ADR-069, ADR-104. A setting made in the web UI or the API is stored on the node and merged over the config files; an entry made there can override the file's entry of the same name or hide it. Three gaps:
 - The editors' badges `overrides the file` and `hidden` say which entry is in effect, and nothing says what that means for the file's entry: a person who edits the file for it sees no change, and no page says why.
@@ -6262,9 +6260,7 @@ The provenance chips (T53.1: what the file's entry says, beside the stored one) 
 
 REQ: OPS-005, OPS-002, API-002, OBS-015.
 
-## ADR-281 — Suggested upstreams in the web UI: the installer's choices as catalog data, one read route, saved with the existing write routes (Proposed)
-
-*The number ADR-281 is provisional: it may change when the work is merged with other batches.*
+## ADR-281 — Suggested upstreams in the web UI: the installer's choices as catalog data, one read route, saved with the existing write routes (Accepted)
 
 **Context:** UPS-004, API-002, AGT-001, AGT-004, DOC-006, ADR-048, ADR-069, ADR-262. UPS-004 promised that a preset is one click in the UI and expands into explicit entries. The Upstream servers card only had a form for typing one server at a time, while the guided installer offers eight ready choices (its upstream menu, 1 to 7 and 9; 8 is "your own") that exist only as shell. The catalog (`presets/upstreams.toml`) holds the providers, not these choices. `telltale-api` does not depend on `telltale-upstream`, so a route that reads the catalog is implemented by the backend, like the services catalog. No write route takes several entries and may replace one that exists.
 
@@ -6293,9 +6289,7 @@ REQ: OPS-005, OPS-002, API-002, OBS-015.
 
 REQ: UPS-004, API-002, AGT-001, AGT-004, DOC-006.
 
-## ADR-282 — Retire the Mullvad preset, set and installer choice 5; the number 5 is not reused (Proposed)
-
-*The number ADR-282 is provisional: it may change when the work is merged with other batches.*
+## ADR-282 — Retire the Mullvad preset, set and installer choice 5; the number 5 is not reused (Accepted)
 
 **Context:** UPS-004, OPS-004, ADR-214, ADR-281. Mullvad announced that its public encrypted DNS service ends on 2 November 2026 (its help page for DNS over HTTPS and DNS over TLS and a post of 3 September 2026 say so). A probe on 14 December 2026 found TCP port 853 of `194.242.2.2` closed, while port 853 of a Quad9 address answered from the same machine, so the probe itself worked. The catalog listed two Mullvad presets (`mullvad`, `mullvad-adblock`), the guided installer offered it as choice 5 of its upstream menu, and ADR-281 made that choice a suggested set (`mullvad-tls`), so a person who picked any of them would get an upstream that does not answer. The installer's menu numbers stay as they are, because an answer stream fed with `--interactive` relies on them (ADR-214).
 
