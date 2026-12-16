@@ -20,7 +20,7 @@
   import HelpButton from './HelpButton.svelte';
   const { t } = tr('updateNow');
 
-  let { latest, channel }: { latest: string; channel: string } = $props();
+  let { latest }: { latest: string } = $props();
 
   /** The read's interval. */
   const EVERY_MS = 2000;
@@ -52,6 +52,7 @@
   let run = $state<S['NodeUpdateRun'] | null>(null);
   let runVersion = $state('');
   let trigger = $state<HTMLButtonElement | undefined>();
+  let showBtn = $state<HTMLButtonElement | undefined>();
 
   let requestId: string | null = null;
   let startedAt = 0;
@@ -74,12 +75,15 @@
     } finally {
       loaded = true;
     }
-    // A request that waits, or a run that is under way (a page reloaded, or a second tab): straight to the progress.
+    // A request that waits, or a run that is under way (a page reloaded, or a second tab): the card follows it (its status line and "Show
+    // progress"; the dialog is not opened for the person). Times here are the node's (`requestedAt`, `at`) read against this browser's clock, so
+    // a clock that is off by minutes shifts the 16 minutes: a request older than that is left to the button (the dry run says why it
+    // cannot be asked again until the node drops the request) and is never followed, so shutting the dialog cannot bring it back.
     if (node && phase === 'idle') {
       const now = Date.now();
       const p = node.pending;
       const l = node.last;
-      if (p) begin(p.id, p.to, ms(p.requestedAt, now));
+      if (p && now - ms(p.requestedAt, now) < RUN_MS) begin(p.id, p.to, ms(p.requestedAt, now));
       else if (l && l.state === 'installing' && now - ms(l.at, 0) < RUN_MS) begin(l.id, l.to, ms(l.at, now));
     }
   }
@@ -97,8 +101,8 @@
     signedOut = false;
     outcome = null;
     run = null;
+    problem = null;
     phase = 'running';
-    open = true;
     stop?.();
     stop = poll(tick_, EVERY_MS);
   }
@@ -150,6 +154,7 @@
     }
     step = 'waiting';
     const p = n.pending;
+    // `requestedAt` is the node's clock, `now` this browser's: a skew moves the minute, no more.
     pendingStale = !!p && (!requestId || p.id === requestId) && now - ms(p.requestedAt, now) > PICKUP_MS;
   }
 
@@ -189,13 +194,23 @@
     } catch (e) {
       problem = e;
       phase = 'confirm';
+      // Another request is already with the service (a second tab, `ctl upgrade`): follow that one instead of asking again.
+      if (e instanceof ApiError && e.code === 'update_in_progress') {
+        phase = 'idle';
+        void load();
+      }
     }
   }
 
   function close() {
+    // The request is on its way: shutting the dialog now would leave an answer with nowhere to go.
+    if (phase === 'sending') return;
     open = false;
     // A run goes on while the dialog is shut (the card says how it is going), and the page is about to reload after a success.
-    if (phase === 'running' || outcome === 'updated') return;
+    if (phase === 'running' || outcome === 'updated') {
+      void tick().then(() => showBtn?.focus());
+      return;
+    }
     ++opened;
     const refresh = phase === 'done';
     phase = 'idle';
@@ -211,10 +226,12 @@
     clearTimeout(reloadTimer);
   });
 
-  /** `install.sh` options for this node's channel: an edge node says so, and a stable node that runs an edge build must say which. */
-  const installCmd = $derived(
-    `sudo sh install.sh ${channel === 'edge' ? '--edge ' : (node?.version ?? '').includes('-edge.') ? '--stable ' : ''}--cluster-updates`,
-  );
+  /** `install.sh` options for the node's own update channel (from the node, not the build): an edge node says so, and a stable node that runs an edge build must say which. */
+  const installCmd = $derived.by(() => {
+    const edgeBuild = (node?.version ?? '').includes('-edge.');
+    const onEdge = (node?.channel ?? (edgeBuild ? 'edge' : 'stable')) === 'edge';
+    return `sudo sh install.sh ${onEdge ? '--edge ' : edgeBuild ? '--stable ' : ''}--cluster-updates`;
+  });
   const until = $derived(node?.held ? dateTime(ms(node.held.until, Date.now()) / 1000) : '');
 </script>
 
@@ -283,15 +300,15 @@
     {#if phase === 'running' || phase === 'done'}
       {#if !open}
         <p class="small" role="status" data-testid="update-card-status">{@render status()}</p>
-        <button type="button" class="small" onclick={() => (open = true)} data-testid="update-show">{phase === 'running' ? t('Show progress') : t('Show result')}</button>
+        <button type="button" class="small" bind:this={showBtn} onclick={() => (open = true)} data-testid="update-show">{phase === 'running' ? t('Show progress') : t('Show result')}</button>
       {/if}
     {:else if !node.enabled}
       <p class="small" data-testid="update-service-off">
-        {t('Updates from the web UI need the update service. On this node, as root:')}
+        {t('Updates from the web UI need the update service. If this node was installed with install.sh, run as root:')}
         <code class="mono" translate="no">{installCmd}</code>
         <HelpButton id="updates" />
       </p>
-    {:else if node.held}
+    {:else if node.held && node.held.to === latest}
       <p class="small" data-testid="update-held">
         <T ctx="updateNow" msg={'<ver>{version}</ver> is held back on this node until {when}.'} params={{ version: node.held.to, when: until }} {ver} />
         <span class="muted" translate="no">{node.held.why}</span>
@@ -334,7 +351,7 @@
               data-testid="update-confirm">{phase === 'confirm' ? t('Update now') : t('Updating…')}</button
             >
           {/if}
-          <button type="button" onclick={close} data-testid="update-close">{phase === 'confirm' ? t('Cancel') : t('Close')}</button>
+          <button type="button" disabled={phase === 'sending'} onclick={close} data-testid="update-close">{phase === 'confirm' ? t('Cancel') : t('Close')}</button>
         </div>
       </div>
     </Drawer>

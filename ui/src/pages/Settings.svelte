@@ -1163,7 +1163,7 @@
                in a cluster the order (replicas first, the primary last) is `telltale ctl upgrade`'s, so the page only says so. -->
           {#if can('admin') && info.update.state === 'available' && info.update.latest && info.build.install === 'native'}
             {#if info.cluster == null}
-              <UpdateNowStub latest={info.update.latest} channel={info.build.channel} />
+              <UpdateNowStub latest={info.update.latest} />
             {:else}
               <p class="small" data-testid="update-cluster-note">
                 <T ctx="settings" msg={'In a cluster, update the nodes with <ctlupgrade>telltale ctl upgrade</ctlupgrade>: replicas first, the primary last. See <upgradeguide>Upgrading from the cluster</upgradeguide>.'} {ctlupgrade} {upgradeguide} />

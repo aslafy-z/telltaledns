@@ -8,9 +8,9 @@
 
   const { t } = tr('updateNowStub');
 
-  let { latest, channel }: { latest: string; channel: string } = $props();
+  let { latest }: { latest: string } = $props();
 
-  let Card = $state<Component<{ latest: string; channel: string }> | null>(null);
+  let Card = $state<Component<{ latest: string }> | null>(null);
   let stale = $state(false);
   void import('./UpdateNow.svelte').then(
     (m) => (Card = m.default),
@@ -19,7 +19,7 @@
 </script>
 
 {#if Card}
-  <Card {latest} {channel} />
+  <Card {latest} />
 {:else if stale}
   <div data-testid="update-now-stale">
     <p role="status" class="small">{t('TelltaleDNS was updated: reload this page.')}</p>

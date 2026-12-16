@@ -2494,6 +2494,12 @@ test('api_012 pseudo locale leaves no literal text: settings, the update button 
   expect(await leftovers(page), 'the confirmation').toEqual([]);
 
   // A request that waits, a run under way, a node that restarts.
+  // A page opened while a request or a run is under way says so on the card; the dialog is the person's to open.
+  const reopenRun = async () => {
+    await reopen(page, '[data-testid="update-show"]');
+    await page.getByTestId('update-show').click();
+    await expect(page.getByTestId('update-dialog')).toBeVisible();
+  };
   const said = () => page.getByTestId('update-status').innerText();
   const changed = async (was: string) => {
     await expect.poll(said, { timeout: 15_000 }).not.toBe(was);
@@ -2523,22 +2529,27 @@ test('api_012 pseudo locale leaves no literal text: settings, the update button 
   ] as [string, Record<string, unknown>, string][]) {
     failReads = 0;
     n = { ...base, last: run('installing') };
-    await reopen(page, '[data-testid="update-dialog"]');
+    await reopenRun();
     await expect(page.getByTestId('update-status')).not.toBeEmpty();
     was = await said();
     n = { ...base, version, last: end };
     await changed(was);
     expect(await leftovers(page), name).toEqual([]);
   }
-  // A request that nobody took for more than 16 minutes.
-  n = { ...base, pending: { id: 'req-9', to: LATEST, by: 'admin', requestedAt: iso(20 * 60) } };
-  await reopen(page, '[data-testid="update-dialog"]');
-  // The run's own 16 minutes are over: the first read ends it, and the dialog loses its disabled "Updating…".
-  await expect.poll(() => page.getByTestId('update-confirm').count(), { timeout: 15_000 }).toBe(0);
+  // A request that nobody took: the run's own 16 minutes end a few seconds after the page opens, and the dialog loses its disabled "Updating…".
+  n = { ...base, pending: { id: 'req-9', to: LATEST, by: 'admin', requestedAt: iso(16 * 60 - 10) } };
+  await reopenRun();
+  await expect.poll(() => page.getByTestId('update-confirm').count(), { timeout: 20_000 }).toBe(0);
   expect(await leftovers(page), 'a request that the update service never took').toEqual([]);
+  await page.getByTestId('update-close').click();
+  await expect(page.getByTestId('update-dialog')).toHaveCount(0);
+  // A request the node still lists after those 16 minutes is not followed: the button is there, and the dry run says why it cannot go.
+  n = { ...base, pending: { id: 'req-9', to: LATEST, by: 'admin', requestedAt: iso(20 * 60) } };
+  await reopen(page, '[data-testid="update-now-btn"]');
+  expect(await leftovers(page), 'a request older than the run\'s limit: the button').toEqual([]);
   // Updated, and the node reports the new version: the page says it reloads (last: it reloads).
   n = { ...base, last: run('installing') };
-  await reopen(page, '[data-testid="update-dialog"]');
+  await reopenRun();
   await expect(page.getByTestId('update-status')).not.toBeEmpty();
   was = await said();
   n = { ...base, version: LATEST, last: run('updated', { health: 'checked at http://127.0.0.1:8053/readyz' }) };

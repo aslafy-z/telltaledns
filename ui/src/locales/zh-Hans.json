@@ -2855,7 +2855,7 @@
     ["Update this node","更新此节点"],
     ["Update to <ver>{version}</ver>","更新到 <ver>{version}</ver>"],
     ["Updated to <ver>{version}</ver>. Reloading this page…","已更新到 <ver>{version}</ver>。正在重新加载此页面…"],
-    ["Updates from the web UI need the update service. On this node, as root:","通过网页界面更新需要更新服务。在此节点上，以 root 身份运行："],
+    ["Updates from the web UI need the update service. If this node was installed with install.sh, run as root:","通过网页界面更新需要更新服务。如果此节点是用 install.sh 安装的，请以 root 身份运行："],
     ["Updating…","正在更新…"],
     ["Waiting for the update service to pick up the request.","正在等待更新服务接手该请求。"],
     ["Your session ended. Sign in again to see how the update went.","你的会话已结束。请重新登录，查看更新的结果。"]

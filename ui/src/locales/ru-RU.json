@@ -3251,7 +3251,7 @@
     ["Update this node","Обновить этот узел"],
     ["Update to <ver>{version}</ver>","Обновить до <ver>{version}</ver>"],
     ["Updated to <ver>{version}</ver>. Reloading this page…","Обновлено до <ver>{version}</ver>. Страница перезагружается…"],
-    ["Updates from the web UI need the update service. On this node, as root:","Для обновления из веб-интерфейса нужна служба обновления. На этом узле от имени root:"],
+    ["Updates from the web UI need the update service. If this node was installed with install.sh, run as root:","Для обновления из веб-интерфейса нужна служба обновления. Если этот узел установлен с помощью install.sh, выполните от имени root:"],
     ["Updating…","Обновление…"],
     ["Waiting for the update service to pick up the request.","Ожидание, пока служба обновления примет запрос."],
     ["Your session ended. Sign in again to see how the update went.","Сеанс завершён. Войдите снова, чтобы узнать, как прошло обновление."]

@@ -63,6 +63,9 @@ async function node(page: Page, start: Partial<Node> = {}) {
     failReads: 0,
     /** What the dry run answers instead of "would request". */
     dry: null as Answer | null,
+    /** What the request itself answers instead of "requested", and a gate that holds its answer back. */
+    post: null as Answer | null,
+    gate: null as Promise<void> | null,
     reads: 0,
     dryRuns: [] as unknown[],
     posts: [] as { body: unknown; headers: Record<string, string> }[],
@@ -83,6 +86,8 @@ async function node(page: Page, start: Partial<Node> = {}) {
       return r.fulfill(c.dry ?? { json: { ...c.node, state: 'would_request' } });
     }
     c.posts.push({ body, headers: req.headers() });
+    if (c.gate) await c.gate;
+    if (c.post) return r.fulfill(c.post);
     c.node = { ...c.node, pending: { id: 'req-1', to: body.to, by: 'admin', requestedAt: new Date().toISOString() } };
     return r.fulfill({ json: { ...c.node, state: 'requested' } });
   });
@@ -178,7 +183,7 @@ test('ops_014 a node whose update service is off says the command for its channe
 
 test('ops_014 a version the node holds back says why and until when, and draws no button', async ({ page }) => {
   await info(page);
-  await node(page, { held: { to: LATEST, until: '2026-12-17T10:00:00Z', why: 'run req-9 installed 0.13.0 on 2026-12-16 and it did not come up; install it by hand or wait' } });
+  const c = await node(page, { held: { to: LATEST, until: '2026-12-17T10:00:00Z', why: 'run req-9 installed 0.13.0 on 2026-12-16 and it did not come up; install it by hand or wait' } });
   await signIn(page);
   await open(page);
   const held = page.getByTestId('update-held');
@@ -186,6 +191,11 @@ test('ops_014 a version the node holds back says why and until when, and draws n
   await expect(held).toContainText('run req-9 installed 0.13.0');
   await expect(updateButton(page)).toHaveCount(0);
   await expect(page.getByRole('button', { name: /^Update to/ })).toHaveCount(0);
+  // The node refuses only the version it holds: another one held does not hide the button for the newest.
+  c.node = { ...c.node, held: { to: '0.12.5', until: '2026-12-17T10:00:00Z', why: 'run req-2 installed 0.12.5 and it did not come up' } };
+  await page.reload();
+  await expect(updateButton(page)).toBeVisible();
+  await expect(page.getByTestId('update-held')).toHaveCount(0);
 });
 
 test('ops_014 the dry run runs on open: a problem is shown with its hint, and nothing is sent', async ({ page }) => {
@@ -232,6 +242,7 @@ test('ops_014 the confirmation names the version and the restart; the request ca
   await expect(confirm).toHaveAttribute('aria-busy', 'true');
   expect(c.posts.map((p) => p.body)).toEqual([{ to: LATEST }]);
   expect(Object.keys(c.posts[0].body as object)).toEqual(['to']);
+  expect(Object.keys(c.posts[0].headers).filter((k) => k.startsWith('x-csrf')), 'the request carries the session\'s request check').toHaveLength(1);
   // The update service takes the request and starts the run.
   c.node = { ...c.node, pending: undefined, last: run('installing') };
   await expect(status(page)).toContainText(`Installing ${LATEST}.`, { timeout: 10_000 });
@@ -295,17 +306,74 @@ test('ops_014 a request that waits a minute says the update service has not pick
   await node(page, { pending: { id: 'req-7', to: LATEST, by: 'admin', requestedAt } });
   await signIn(page);
   await page.goto(SETTINGS);
+  // The page does not open a dialog by itself: the card says how the request goes.
   const dialog = page.getByRole('dialog', { name: 'Update this node' });
+  await expect(page.getByTestId('update-card-status')).toContainText('Waiting for the update service to pick up the request.');
+  await expect(page.getByTestId('update-card-status')).toContainText('systemctl status telltale-update.path');
+  await expect(dialog).toHaveCount(0);
+  await page.getByTestId('update-show').click();
   await expect(dialog).toBeVisible();
   await expect(status(page)).toContainText('Waiting for the update service to pick up the request.');
-  await expect(status(page)).toContainText('systemctl status telltale-update.path');
   await expect(page.getByTestId('update-confirm')).toBeDisabled();
-  // Closing the dialog leaves the run going, and the card says how it is.
+  // Closing the dialog leaves the run going, the card says how it is, and the focus goes to the button that brings the dialog back.
   await page.getByTestId('update-close').click();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByTestId('update-card-status')).toContainText('Waiting for the update service');
-  await page.getByTestId('update-show').click();
-  await expect(dialog).toBeVisible();
+  await expect(page.getByTestId('update-show')).toBeFocused();
+});
+
+test('ops_014 a request the node still holds after the run\'s 16 minutes is not followed: the dry run says why, and shutting the dialog does not bring it back', async ({ page }) => {
+  await info(page);
+  const c = await node(page, { pending: { id: 'req-2', to: LATEST, by: 'admin', requestedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString() } });
+  c.dry = {
+    status: 409,
+    contentType: 'application/problem+json',
+    json: { type: 'about:blank', title: 'Conflict', status: 409, code: 'update_in_progress', detail: 'lab has a request waiting for its update service', hint: 'One at a time: ask again once it is done.' },
+  };
+  await signIn(page);
+  await page.goto(SETTINGS);
+  await expect(updateButton(page)).toBeVisible();
+  await expect(page.getByTestId('update-card-status')).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await updateButton(page).click();
+  const dialog = page.getByRole('dialog', { name: 'Update this node' });
+  await expect(dialog.getByRole('alert')).toContainText('lab has a request waiting for its update service');
+  await page.getByTestId('update-close').click();
+  await expect(dialog).toHaveCount(0);
+  // The node still lists the request, and the page leaves it alone.
+  const reads = c.reads;
+  await page.waitForTimeout(3_000);
+  expect(c.reads, 'the node was not read again').toBe(reads);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId('update-card-status')).toHaveCount(0);
+  await expect(updateButton(page)).toBeVisible();
+});
+
+test('ops_014 a request refused because another one is with the service follows that one, and Close waits while the request is on its way', async ({ page }) => {
+  test.setTimeout(60_000);
+  await info(page);
+  const c = await node(page);
+  c.post = {
+    status: 409,
+    contentType: 'application/problem+json',
+    json: { type: 'about:blank', title: 'Conflict', status: 409, code: 'update_in_progress', detail: 'lab has a request waiting for its update service', hint: 'One at a time: GET on the same path shows it.' },
+  };
+  let release: () => void = () => undefined;
+  c.gate = new Promise<void>((resolve) => (release = resolve));
+  await signIn(page);
+  await open(page);
+  await updateButton(page).click();
+  await page.getByTestId('update-confirm').click();
+  await expect(status(page)).toContainText('Sending the request…');
+  await expect(page.getByTestId('update-close')).toBeDisabled();
+  // Another tab's request is with the service by the time the answer comes.
+  c.node = { ...c.node, pending: { id: 'req-5', to: LATEST, by: 'admin', requestedAt: new Date().toISOString() } };
+  release();
+  await expect(status(page)).toContainText('Waiting for the update service to pick up the request.', { timeout: 10_000 });
+  await expect(page.getByRole('dialog', { name: 'Update this node' }).getByRole('alert')).toHaveCount(0);
+  c.node = { ...c.node, pending: undefined, last: run('installing', { id: 'req-5' }) };
+  await expect(status(page)).toContainText(`Installing ${LATEST}.`, { timeout: 10_000 });
+  expect(c.posts).toHaveLength(1);
 });
 
 test('ops_014 a page opened while the service is installing goes straight to the progress and ends with the result', async ({ page }) => {
@@ -314,6 +382,9 @@ test('ops_014 a page opened while the service is installing goes straight to the
   const c = await node(page, { last: run('installing', { id: 'req-8' }) });
   await signIn(page);
   await page.goto(SETTINGS);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByTestId('update-card-status')).toContainText(`Installing ${LATEST}.`);
+  await page.getByTestId('update-show').click();
   await expect(page.getByRole('dialog', { name: 'Update this node' })).toBeVisible();
   await expect(status(page)).toContainText(`Installing ${LATEST}.`);
   c.node = { ...c.node, last: run('rolled_back', { id: 'req-8', error: 'not ready' }) };

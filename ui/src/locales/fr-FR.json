@@ -2947,7 +2947,7 @@
     ["Update this node","Mettre ce nœud à jour"],
     ["Update to <ver>{version}</ver>","Mettre à jour vers <ver>{version}</ver>"],
     ["Updated to <ver>{version}</ver>. Reloading this page…","Mise à jour vers <ver>{version}</ver> effectuée. Rechargement de la page…"],
-    ["Updates from the web UI need the update service. On this node, as root:","Les mises à jour depuis l’interface web nécessitent le service de mise à jour. Sur ce nœud, en tant que root :"],
+    ["Updates from the web UI need the update service. If this node was installed with install.sh, run as root:","Les mises à jour depuis l’interface web nécessitent le service de mise à jour. Si ce nœud a été installé avec install.sh, exécutez en tant que root :"],
     ["Updating…","Mise à jour en cours…"],
     ["Waiting for the update service to pick up the request.","En attente de la prise en charge de la demande par le service de mise à jour."],
     ["Your session ended. Sign in again to see how the update went.","Votre session a pris fin. Reconnectez-vous pour voir comment la mise à jour s’est déroulée."]
