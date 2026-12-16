@@ -138,6 +138,7 @@ Thank you to everyone who helps make TelltaleDNS better, whether by reporting wh
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/liru55"><img src="https://avatars.githubusercontent.com/u/123709459?v=4?s=100" width="100px;" alt="liru55"/><br /><sub><b>liru55</b></sub></a><br /><a href="https://github.com/paimonsoror/telltaledns/issues?q=author%3Aliru55" title="Bug reports">🐛</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/lyn1dev"><img src="https://avatars.githubusercontent.com/u/78355114?v=4?s=100" width="100px;" alt="lyn1"/><br /><sub><b>lyn1</b></sub></a><br /><a href="https://github.com/paimonsoror/telltaledns/pull/211" title="Code">💻</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/flaviomartil"><img src="https://avatars.githubusercontent.com/u/60192455?v=4?s=100" width="100px;" alt="Flávio Martil"/><br /><sub><b>Flávio Martil</b></sub></a><br /><a href="https://github.com/paimonsoror/telltaledns/pull/215" title="Translation">🌍</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/DataHearth"><img src="https://avatars.githubusercontent.com/u/28595242?v=4?s=100" width="100px;" alt="Antoine Langlois"/><br /><sub><b>Antoine Langlois</b></sub></a><br /><a href="https://github.com/paimonsoror/telltaledns/commits?author=DataHearth" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>

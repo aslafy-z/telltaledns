@@ -6385,7 +6385,7 @@ REQ: API-002, API-005, OPS-005.
 REQ: NFR-001, OPS-001.
 
 
-## ADR-286 — Group counts are read from every node and merged by group name (Proposed)
+## ADR-286 — Group counts are read from every node and merged by group name (Accepted)
 
 **Context:** API-005, CLU-002, CLU-004, ADR-174. The Groups page showed each group's queries, blocks and devices from the node that serves the API. In a cluster where other nodes answer the DNS queries (the controller of a scaled Kubernetes install, a replica at another site), that node counts few or none, and the page showed zeros for every group.
 
