@@ -6425,3 +6425,29 @@ REQ: NFR-001, OPS-001.
 - Follow-up not done: `GET /api/v1/groups` has no `scope` parameter, so a caller that only needs the group names also waits for the fan-out (bounded by the 2 s cluster deadline). An optional `scope=node:local` could skip it.
 
 REQ: API-005, CLU-002.
+
+## ADR-287 — Compare the settings saved in the node with the config files (slice B of #201) (Proposed)
+
+**Context:** OPS-005, API-014, ADR-268, ADR-271, ADR-280, ADR-284; GitHub issue #201. A node's settings come from two places: the config files, and the rows saved from the web UI, the API and the MCP tools in `state.db`. An operator who edits the files, or who moves a node to Git, could not see which saved rows add to the files, which replace a file's entry, which are in the way of one, and which are now equal to it. The export (ADR-268) lists what was made by hand but says nothing about the files; the Health reason (ADR-280) says only that the saved settings were not applied.
+
+**Decision:**
+1. **A read-only comparison, one route and one command.** `GET /api/v1/settings/diff?kinds=` and `telltale ctl config-diff [--kind K]... [--json] [--exit-zero]` compare each saved row with the entry of the same name in the config files (on a promoted primary, the files and the cluster version it builds on). Each row has one state: `added` (no entry of that name in the base), `override` (the row replaces the base's entry and differs from it), `same` (it equals the base's entry; listed, not a difference), `hidden` (a marker that removes a file's entry), `stale_hidden` (a marker for a name the files no longer have), `shadowed` (the merge ignores the row because the files' entry wins). Entries only a file defines are counted per kind (`fileOnly`), not listed. A row answers which of the two it is against (`file` or `inherited`) and, when its fields differ, the names of those fields; never a value.
+2. **The comparison is the merge's own.** The merge is split into `merge_unvalidated` (pure) and `merge_with`, which calls it and then validates; the comparison uses the same keys (local names and forwarded domains compared without regard to case, quick rules by exact ID, devices by exact name; a marker over a file's entry that the mode does not apply is `shadowed`) and a test checks that its states agree with the merge's output for every kind. What the merge itself leaves out or changes (plugin upstreams, router key paths, and the like) is listed in `leftOut`.
+3. **One redaction.** Rows are redacted by one function shared with `GET /api/v1/config/entries`; credentials, a zone's `file`, a router's `username` and key paths are not compared (the answer lists "credentials" under `notCompared`) and never shown; a rule's `created_by` and `created` are ignored. Kinds that only an administrator may read are left out for other callers, counts included. Expired rules and mutes are flagged.
+4. **Sections.** One-section kinds (alerts settings, rollout, the Kubernetes settings, and the others in `Entries`) are compared by the projection their stored row changes (`apply_one_of`), not as a whole file section. A file that sets the section's defaults and one that has no section are not told apart (the limit ADR-280 names); the answer says so. Records are compared as a multiset of (type, value, ttl). The list of kinds is exhaustive over `Entries` (a new kind does not compile until placed).
+5. **The files are read when asked**, on a blocking thread, with the loader that start-up uses; `reloadPending` says they differ from the ones the node last read, `filesError` that they could not be read (then the files the node last read are compared), and `filesAsOf` when they were read. The comparison holds no configuration lock and reads the configuration version before and after, repeating once if it moved.
+6. **`applied: false` says why.** Where the node does not apply the saved settings (`stored_refused`, a primary with a Git source, a primary pinned to a cluster version, files that could not be read at start-up) the answer says `applied: false` with a `reason`, so a missing difference is never read as "nothing differs". A replica refuses with `409` and names the primary; a node with no settings database answers `503`.
+7. **Access and cost.** The operator role (an agent token needs `config:read` plus a permission that gives the operator role, and no restriction to a group); audited as `settings.diff` with counts only. One comparison runs at a time (`503` with `Retry-After`), at most 500 rows (differences first, `truncated: true`, counts complete).
+8. **Exit status of the command.** 0 no difference; 3 a difference (any state but `same`); 1 for an error, for `applied: false` and for a refusal; `--exit-zero` turns 3 into 0; 2 is a usage error.
+
+**Alternatives considered:**
+- *Comparing whole files section by section:* rejected; the merge works by name, and a section compare would call a harmless reordering a difference.
+- *Returning the values of both sides:* rejected for now; it would put credentials and device addresses in a second place. A `detail=values` mode for an administrator is a follow-up.
+- *Reading only the files the node last loaded:* rejected; an operator who has just edited a file would be told "no difference".
+
+**Consequences:**
+- Binary growth is small: one generic comparison over JSON values, no new dependency.
+- No MCP tool yet: the catalog is read-only and a tool needs its own permission review.
+- Not done: the web UI card (shared with T53.1), the gauge `telltale_config_file_differences{kind,state}` and the MCP read tool `config_drift` (T53.2d), `detail=values`, and a TOML snippet of the overrides to move into a file.
+
+REQ: OPS-005, API-014.
