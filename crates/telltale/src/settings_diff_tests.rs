@@ -61,6 +61,7 @@ fn run_with(e: &Entries, own: &Config, base: &Config, inherited: bool, admin: bo
         admin,
         kinds: &KINDS,
         now: NOW,
+        raw: &[],
     })
 }
 
@@ -564,6 +565,7 @@ name = "gw"
 type = "unifi"
 url = "https://192.168.1.1"
 username = "file-user"
+password_file = "/etc/file-pw"
 [[zone]]
 name = "lan.example"
 file = "/etc/zones/lan.example"
@@ -573,7 +575,8 @@ allowed_networks = ["10.0.0.0/8"]
     let zone: telltale_config::ZoneConfig =
         serde_json::from_value(json!({"name": "lan.example"})).unwrap();
     let router: telltale_config::RouterConfig = serde_json::from_value(
-        json!({"name": "gw", "type": "unifi", "url": "https://192.168.1.1", "username": "stored-user"}),
+        json!({"name": "gw", "type": "unifi", "url": "https://192.168.1.1", "username": "stored-user",
+            "password_file": "/etc/stored-pw", "interval_secs": 99}),
     )
     .unwrap();
     let mut access = file.access.clone();
@@ -599,8 +602,10 @@ allowed_networks = ["10.0.0.0/8"]
         "same",
         "a path is not compared"
     );
+    // The sign-in name and the key files are this host's: not compared for an administrator either;
+    // another field still is.
     assert_eq!(state(&admin, "router", "gw"), "override");
-    assert_eq!(row(&admin, "router", "gw").fields, ["username"]);
+    assert_eq!(row(&admin, "router", "gw").fields, ["interval_secs"]);
     assert_eq!(state(&admin, "access", "default"), "override");
     let text = format!("{admin:?}");
     for secret in [
@@ -608,6 +613,8 @@ allowed_networks = ["10.0.0.0/8"]
         "guess",
         "file-user",
         "stored-user",
+        "/etc/file-pw",
+        "/etc/stored-pw",
         "/etc/zones",
     ] {
         assert!(!text.contains(secret), "{secret} is in the answer: {text}");
@@ -620,9 +627,9 @@ allowed_networks = ["10.0.0.0/8"]
     );
     let other = run_with(&e, &file, &file, false, false);
     assert_eq!(
-        state(&other, "router", "gw"),
-        "same",
-        "the sign-in name is not shown, so a difference in it is not either"
+        row(&other, "router", "gw").fields,
+        ["interval_secs"],
+        "the sign-in name and key files are not shown, so a difference in them is not either"
     );
     assert!(
         !other.counts.contains_key("access"),
@@ -737,6 +744,7 @@ fn ops_005_says_what_it_does_not_compare() {
         admin: true,
         kinds: &["client"],
         now: NOW,
+        raw: &[],
     });
     let kinds: Vec<&str> = only_clients.not_compared.iter().map(|n| n.kind).collect();
     assert_eq!(kinds, ["credentials"], "only what the kinds asked for need");
@@ -943,4 +951,131 @@ fn ops_005_every_managed_kind_is_compared() {
     assert!(KINDS.iter().all(|k| seen.insert(*k)), "a kind twice");
     // The administrator-only kinds are all kinds of the answer.
     assert!(ADMIN_ONLY_ENTRY_KINDS.iter().all(|k| KINDS.contains(k)));
+}
+
+/// REQ: OPS-005 (ADR-287) — a row the database holds and the node could not decode is said under
+/// `left_out` as `undecodable` (a named kind by its name, a one-section kind by its row), is not
+/// compared, and is not said for a kind that was not asked for or that only an administrator reads.
+#[test]
+fn ops_005_a_row_that_cannot_be_decoded_is_said() {
+    let file = cfg(FILE);
+    let e = Entries {
+        clients: vec![("tablet".into(), Ovr::Set(client("tablet", "10.0.0.9")))],
+        ..Entries::default()
+    };
+    let raw = vec![
+        ("client", vec!["tablet".to_owned(), "broken".to_owned()]),
+        ("ratelimit", vec!["default".to_owned()]),
+        ("access", vec!["default".to_owned()]),
+        ("list", Vec::new()),
+    ];
+    let input = |admin: bool, kinds: &'static [&'static str]| Input {
+        entries: &e,
+        own: &file,
+        base: &file,
+        inherited: false,
+        admin,
+        kinds,
+        now: NOW,
+        raw: &raw,
+    };
+    let d = build(&input(true, &KINDS));
+    let said: Vec<(&str, &str, &str)> = d
+        .left_out
+        .iter()
+        .map(|l| (l.kind, l.name.as_str(), l.reason))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("client", "broken", "undecodable"),
+            ("ratelimit", "default", "undecodable"),
+            ("access", "default", "undecodable"),
+        ]
+    );
+    assert_eq!(state(&d, "client", "tablet"), "added");
+    assert!(d.rows.iter().all(|r| r.name != "broken"));
+    // An administrator-only kind is not said to anyone else, nor a kind that was not asked for.
+    let other = build(&input(false, &KINDS));
+    assert!(other.left_out.iter().all(|l| l.kind != "access"));
+    let only = build(&input(true, &["list"]));
+    assert_eq!(only.left_out.len(), 0);
+}
+
+/// REQ: OPS-005, API-010 (ADR-287, review condition 3) — the API stores `groups = ["default"]` for a
+/// device given no group, and a file leaves the field out: the same device, unless a group places
+/// devices by their network (ADR-050), when empty and `default` are not the same.
+#[test]
+fn ops_005_a_device_with_no_group_is_in_default() {
+    let stored: ClientConfig = serde_json::from_value(
+        json!({"name": "tv", "match": ["192.168.1.5"], "groups": ["default"]}),
+    )
+    .unwrap();
+    let e = Entries {
+        clients: vec![("tv".into(), Ovr::Set(stored))],
+        ..Entries::default()
+    };
+    // On an inherited version a stored row overrides (the files win over it otherwise).
+    let plain = valid(
+        r#"
+[[client]]
+name = "tv"
+match = ["192.168.1.5"]
+"#,
+    );
+    let d = run_with(&e, &plain, &plain, true, true);
+    assert_eq!(state(&d, "client", "tv"), "same", "{:?}", d.rows);
+    let placed = valid(
+        r#"
+[[group]]
+name = "kids"
+networks = ["192.168.1.0/24"]
+[[client]]
+name = "tv"
+match = ["192.168.1.5"]
+"#,
+    );
+    let d = run_with(&e, &placed, &placed, true, true);
+    assert_eq!(state(&d, "client", "tv"), "override");
+    assert_eq!(row(&d, "client", "tv").fields, ["groups"]);
+}
+
+/// REQ: OPS-005 (ADR-287) — the rows come in the order of `KINDS` (the answer is not sorted again),
+/// by name within a kind as the database lists them, and `select` answers in that order too.
+#[test]
+fn ops_005_the_rows_come_in_the_order_of_the_kinds() {
+    let file = cfg(FILE);
+    let router: telltale_config::RouterConfig = serde_json::from_value(
+        json!({"name": "gw", "type": "unifi", "url": "https://192.168.1.1"}),
+    )
+    .unwrap();
+    let zone: telltale_config::ZoneConfig =
+        serde_json::from_value(json!({"name": "lan.example"})).unwrap();
+    let e = Entries {
+        clients: vec![("tablet".into(), Ovr::Set(client("tablet", "10.0.0.9")))],
+        records: vec![("a.home.arpa".into(), Ovr::Hidden)],
+        forwards: vec![("x.example".into(), Ovr::Set(fwd(&["10.0.0.53"])))],
+        rules: vec![("r9".into(), Ovr::Set(rule("r9", "x.example")))],
+        upstreams: vec![("u".into(), Ovr::Set(up("u", "udp://9.9.9.9")))],
+        routers: vec![("gw".into(), Ovr::Set(router))],
+        zones: vec![("lan.example".into(), Ovr::Set(zone))],
+        access: Some(file.access.clone()),
+        dnssec: Some(file.dnssec.clone()),
+        ratelimit: Some(file.ratelimit.clone()),
+        ..Entries::default()
+    };
+    let d = run(&e, &file);
+    let at: Vec<usize> = d
+        .rows
+        .iter()
+        .map(|r| KINDS.iter().position(|k| *k == r.kind).unwrap())
+        .collect();
+    assert!(at.len() >= 10, "{:?}", d.rows);
+    assert!(at.windows(2).all(|w| w[0] <= w[1]), "{:?}", d.rows);
+    let asked = [
+        "access".to_owned(),
+        "client".to_owned(),
+        "client".to_owned(),
+    ];
+    assert_eq!(select(&asked).unwrap(), ["client", "access"]);
 }

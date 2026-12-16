@@ -679,6 +679,10 @@ pub(crate) fn diff_text(v: &Value) -> String {
         },
     );
     if v["applied"].as_bool() != Some(true) {
+        if s(v, "reason") == "store_unreadable" {
+            out.push_str("Not compared: the node's settings database could not be read just now, so nothing here says what is stored.\n");
+            return out;
+        }
         let _ = writeln!(
             out,
             "Not compared: this node does not apply stored settings now ({}), so nothing here says what is in effect.",

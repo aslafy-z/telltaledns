@@ -10528,7 +10528,7 @@
           "config"
         ],
         "summary": "Compare the settings stored on this node with the config files.",
-        "description": "Read-only. For every setting made in the web UI or through the API and stored on this node, says\nhow it relates to the config files (or, on a primary promoted from a replica, the files plus the\ncluster version it builds on): `added` (the files have no entry of that name), `override` (the\nfiles have one and the stored one differs and is in effect: `fields` names the top-level fields\nthat differ, never their values), `same` (equal; listed, not a difference), `hidden` (a marker\nthat leaves a file entry out), `stale_hidden` (a marker with no file entry left to hide) and\n`shadowed` (the files win over this row, so it is stored and not in effect). Entries only a file\ndefines are counted (`fileOnly`), not listed. The files are read when you ask (`reloadPending`\nsays the node has not read the latest yet; `filesAsOf` when it last did). Credentials and host\npaths are not compared (they are masked as the entries list masks them), a one-section kind\ncannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:\n`notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored\nsettings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's\nprimary (a replica answers `409` and names the primary). Needs the operator role (agents:\n`config:read` plus another permission that gives the operator role, and no restriction to a\ngroup); the sections only an administrator reads are left out for anyone else. One comparison at\na time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes\nnothing.",
+        "description": "Read-only. For every setting made in the web UI or through the API and stored on this node, says\nhow it relates to the config files (or, on a primary promoted from a replica, the files plus the\ncluster version it builds on): `added` (the files have no entry of that name), `override` (the\nfiles have one and the stored one differs and is in effect: `fields` names the top-level fields\nthat differ, never their values), `same` (equal; listed, not a difference), `hidden` (a marker\nthat leaves a file entry out), `stale_hidden` (a marker with no file entry left to hide) and\n`shadowed` (the files win over this row, so it is stored and not in effect). Entries only a file\ndefines are counted (`fileOnly`), not listed. The files are read when you ask (`reloadPending`\nsays the node has not read the latest yet; `filesAsOf` when it last did). Credentials and host\npaths are not compared (they are masked as the entries list masks them), a one-section kind\ncannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:\n`notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored\nsettings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's\nprimary (a replica answers `409` and names the primary). Needs the operator role (an agent token\nneeds `config:read` plus another permission that gives the operator role, and no restriction to a\ngroup); the sections only an administrator reads are left out for anyone else. One comparison at\na time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes\nnothing.",
         "operationId": "settings_diff",
         "parameters": [
           {
@@ -26767,7 +26767,7 @@
             "items": {
               "$ref": "#/components/schemas/SettingsDiffEntry"
             },
-            "description": "The rows (differences first, then the equal ones, at most 500 in all)."
+            "description": "The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when\nthere are more, the differences are kept first (`truncated` is then true)."
           },
           "fileOnly": {
             "type": "object",
@@ -26820,7 +26820,7 @@
               "string",
               "null"
             ],
-            "description": "For `applied: false`: `files_unread` (the config files could not be read at start-up),\n`git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a\npinned cluster version) or `stored_refused` (the merge of the stored settings with the files\nwas refused: the node runs without them; see the health reason `stored_settings_not_applied`)."
+            "description": "For `applied: false`: `files_unread` (the config files could not be read at start-up),\n`git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a\npinned cluster version) or `stored_refused` (the merge of the stored settings with the files\nwas refused: the node runs without them; see the health reason `stored_settings_not_applied`)\nor `store_unreadable` (the settings database could not be read just now)."
           },
           "reloadPending": {
             "type": "boolean",

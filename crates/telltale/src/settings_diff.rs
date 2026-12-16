@@ -26,7 +26,8 @@
 //! `telltale_api::redact_definition`, the one function `GET /api/v1/config/entries` hides values
 //! with, so a credential is never compared (an operator could otherwise probe a file's secret by
 //! storing a guess) and a caller below administrator never learns that a field they cannot see
-//! differs. A host path (a zone's `file`) is not compared: the API never stores one.
+//! differs. A host path or name (a zone's `file`, a router's key files and sign-in name) is not compared,
+//! for any caller: the API never stores a zone's path, and the others are this host's own.
 //!
 //! What cannot be compared is said, not guessed: `[[route]]` has no stable name (only a plain
 //! suffix route is matched against a stored forwarded domain, and then without a field diff), the
@@ -48,8 +49,11 @@ use crate::managed::{self, Entries, Named, Ovr};
 /// The most rows an answer lists (the counts are complete).
 pub(crate) const MAX_ROWS: usize = 500;
 
-/// Every kind the comparison covers, in the order the answer lists them. A kind of
-/// [`managed::Entries`] that is not here does not compile (see [`build`]).
+/// Every kind the comparison covers, in the order the answer lists them. The kinds with a name are
+/// placed by [`stored_rows`], which names every field of [`managed::Entries`] (a new one does not
+/// compile until placed); the one-section kinds are placed by [`present_singles`], which is not
+/// checked by the compiler, so a test (`ops_005_every_managed_kind_is_compared`) holds the list to
+/// [`kind_name`]'s.
 pub(crate) const KINDS: [&str; 37] = [
     "client",
     "record",
@@ -138,22 +142,21 @@ pub(crate) fn select(names: &[String]) -> Result<Vec<&'static str>, String> {
     if names.is_empty() {
         return Ok(KINDS.to_vec());
     }
-    let mut kinds = Vec::new();
     for n in names {
-        let Some(k) = KINDS.iter().find(|k| **k == n.as_str()) else {
+        if !KINDS.contains(&n.as_str()) {
             return Err(format!(
                 "`{}` isn't a kind of setting that can be compared; the kinds are {}",
                 n.chars().take(40).collect::<String>(),
                 KINDS.join(", ")
             ));
-        };
-        if !kinds.contains(k) {
-            kinds.push(*k);
         }
     }
     // The answer lists kinds in one order, whatever order they were asked for in.
-    kinds.sort_by_key(|k| KINDS.iter().position(|x| x == k));
-    Ok(kinds)
+    Ok(KINDS
+        .iter()
+        .copied()
+        .filter(|k| names.iter().any(|n| n == k))
+        .collect())
 }
 
 /// How a stored row stands against the file.
@@ -213,7 +216,8 @@ pub(crate) struct LeftOutRow {
 /// What [`build`] answers with.
 #[derive(Debug, Default)]
 pub(crate) struct Diff {
-    /// The rows listed (differences first, at most [`MAX_ROWS`]), in the order of [`KINDS`].
+    /// The rows listed, in the order of [`KINDS`] and by name within a kind: at most [`MAX_ROWS`], and
+    /// when there are more, the differences are kept first (the order stays).
     pub(crate) rows: Vec<Row>,
     /// Every row, by kind and state name.
     pub(crate) counts: BTreeMap<String, BTreeMap<String, u32>>,
@@ -242,10 +246,20 @@ pub(crate) struct Input<'a> {
     pub(crate) kinds: &'a [&'static str],
     /// Now, in seconds since the epoch (for expired rules and mutes).
     pub(crate) now: i64,
+    /// The names of the rows the database holds, by kind (for the kinds in `kinds`), as it was asked
+    /// for them: a row that is here and was not decoded into `entries` is said under `left_out` as
+    /// `undecodable`.
+    pub(crate) raw: &'a [(&'static str, Vec<String>)],
 }
 
+/// A value as JSON text read back: the text serializer is the one the rest of the node already
+/// carries for every configuration type, so no second copy of each type's serializer is built
+/// for the value type.
 fn val<T: Serialize>(t: &T) -> Value {
-    serde_json::to_value(t).unwrap_or(Value::Null)
+    serde_json::to_vec(t)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// A row with its definition as a value.
@@ -275,13 +289,11 @@ fn norm(kind: &str, name: &str, inherited: bool) -> String {
 /// A local name's records as one comparable value: a multiset of (type, value, ttl), however the
 /// files spread them over rows and however the stored list orders them.
 fn records_value<'a>(recs: impl Iterator<Item = (&'a str, &'a str, Option<u32>)>) -> Value {
-    let mut rows: Vec<(String, String, Option<u32>)> = recs
-        .map(|(t, v, ttl)| (t.to_ascii_uppercase(), v.to_owned(), ttl))
+    let mut rows: Vec<String> = recs
+        .map(|(t, v, ttl)| format!("{}\u{1f}{v}\u{1f}{ttl:?}", t.to_ascii_uppercase()))
         .collect();
-    rows.sort();
-    serde_json::json!({
-        "records": rows.iter().map(|(t, v, ttl)| serde_json::json!([t, v, ttl])).collect::<Vec<_>>()
-    })
+    rows.sort_unstable();
+    serde_json::json!({ "records": rows })
 }
 
 /// The file's side of a kind: its entries by key, and what decides whether it defines a name.
@@ -450,7 +462,22 @@ fn prepare(kind: &str, v: &mut Value, admin: bool) {
             _ => {}
         }
     }
-    redact_definition(kind, v, admin);
+    // A router's sign-in name and key files, and a zone's `file`, are paths and names of this host:
+    // they are not compared for anyone, an administrator included (the reader's mask for a caller
+    // below administrator hides exactly these).
+    redact_definition(kind, v, admin && !matches!(kind, "router" | "zone"));
+}
+
+/// A device with no `groups` is in the group `default`, as one that names it is.
+fn fold_default_group(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        let default = serde_json::json!(["default"]);
+        if o.get("groups")
+            .is_none_or(|g| g.as_array().is_some_and(Vec::is_empty))
+        {
+            o.insert("groups".to_owned(), default);
+        }
+    }
 }
 
 /// A field name as it may be listed (never a value: only plain names).
@@ -465,10 +492,9 @@ fn safe_field(k: &str) -> bool {
 fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
     match (a.as_object(), b.as_object()) {
         (Some(x), Some(y)) => {
-            let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
-            keys.sort();
-            keys.dedup();
-            keys.into_iter()
+            let mut fields: Vec<String> = x
+                .keys()
+                .chain(y.keys().filter(|k| !x.contains_key(*k)))
                 .filter(|k| x.get(*k) != y.get(*k))
                 .map(|k| {
                     if safe_field(k) {
@@ -477,7 +503,9 @@ fn differing_fields(a: &Value, b: &Value) -> Vec<String> {
                         "(other)".to_owned()
                     }
                 })
-                .collect()
+                .collect();
+            fields.sort_unstable();
+            fields
         }
         _ if a != b => vec!["value".to_owned()],
         _ => Vec::new(),
@@ -492,19 +520,13 @@ fn expired(v: &Value, now: i64) -> bool {
     }
 }
 
-/// The one-section kinds with a stored row: each as the `Entries` that change only that section.
-fn singles(e: &Entries) -> Vec<(ManagedKind, Entries)> {
+/// The one-section kinds with a stored row.
+fn present_singles(e: &Entries) -> Vec<ManagedKind> {
     let mut out = Vec::new();
     macro_rules! one {
         ($field:ident, $kind:expr) => {
-            if let Some(v) = &e.$field {
-                out.push((
-                    $kind,
-                    Entries {
-                        $field: Some(v.clone()),
-                        ..Entries::default()
-                    },
-                ));
+            if e.$field.is_some() {
+                out.push($kind);
             }
         };
     }
@@ -682,9 +704,8 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
         let base = Side::new(s.kind, i.base, i.inherited);
         let own = i.inherited.then(|| Side::new(s.kind, i.own, i.inherited));
         generated |= base.generated;
-        let mut rows: Vec<&(String, Ovr<Value>)> = s.rows.iter().collect();
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, row) in rows {
+        // The rows come by name, as the database lists them.
+        for (name, row) in &s.rows {
             all.push(compare(i, s.kind, name, row, &base, own.as_ref()));
         }
         // The file's own entries that no stored row names (a count, not a difference).
@@ -700,16 +721,17 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
         }
     }
     // The one-section kinds: a stored row against the section the file gives.
+    // The file's configuration with every stored section applied once; each section is read from it.
     let mut singles_listed = false;
-    for (mk, one) in singles(i.entries) {
+    let mut after_cfg = i.base.clone();
+    managed::apply_one_of(&mut after_cfg, i.entries);
+    for mk in present_singles(i.entries) {
         let kind = kind_name(mk);
         if !listed(kind) {
             continue;
         }
         singles_listed = true;
         let before = section(mk, i.base);
-        let mut after_cfg = i.base.clone();
-        managed::apply_one_of(&mut after_cfg, &one);
         let after = section(mk, &after_cfg);
         let (mut a, mut b) = (before, after);
         redact_definition(kind, &mut a, i.admin);
@@ -729,7 +751,9 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
             case_only: false,
         });
     }
-    all.sort_by_key(|r| KINDS.iter().position(|k| *k == r.kind));
+    // `all` is in the order of [`KINDS`]: the kinds with a name come in the order `stored_rows` places
+    // them (a test holds that to the list), then the one-section kinds in the order of
+    // `present_singles`.
     for r in &all {
         *out.counts
             .entry(r.kind.to_owned())
@@ -740,19 +764,30 @@ pub(crate) fn build(i: &Input<'_>) -> Diff {
     // Differences first when the list is cut, then the equal rows; the order of kinds is kept.
     if all.len() > MAX_ROWS {
         out.truncated = true;
-        let mut keep: Vec<usize> = (0..all.len()).collect();
-        keep.sort_by_key(|n| all.get(*n).is_none_or(|r| r.state == State::Same));
-        keep.truncate(MAX_ROWS);
-        keep.sort_unstable();
-        out.rows = keep
+        let mut keep = vec![false; all.len()];
+        let mut room = MAX_ROWS;
+        for equal in [false, true] {
+            for (n, r) in all.iter().enumerate() {
+                if room > 0
+                    && (r.state == State::Same) == equal
+                    && let Some(k) = keep.get_mut(n)
+                {
+                    *k = true;
+                    room -= 1;
+                }
+            }
+        }
+        out.rows = all
             .into_iter()
-            .filter_map(|n| all.get(n).cloned())
+            .zip(keep)
+            .filter_map(|(r, k)| k.then_some(r))
             .collect();
     } else {
         out.rows = all;
     }
     out.not_compared = not_compared(&listed, generated, singles_listed);
     out.left_out = left_out(i, &listed);
+    out.left_out.extend(undecodable(i, &stored, &listed));
     out
 }
 
@@ -801,6 +836,14 @@ fn compare(
                         let (mut a, mut b) = (file.clone(), stored.clone());
                         prepare(kind, &mut a, i.admin);
                         prepare(kind, &mut b, i.admin);
+                        if kind == "client" && !i.base.group.iter().any(|g| !g.networks.is_empty())
+                        {
+                            // The API stores `["default"]` for a device given no group; a file leaves
+                            // the field empty, which also means `default` when no group places a
+                            // device by its network (ADR-050): the same device.
+                            fold_default_group(&mut a);
+                            fold_default_group(&mut b);
+                        }
                         r.fields = differing_fields(&a, &b);
                         if r.fields.is_empty() {
                             State::Same
@@ -845,7 +888,7 @@ fn not_compared(
     if listed("zone") || listed("router") {
         v.push(NotCompared {
             kind: "paths",
-            reason: "host paths are not compared (a zone's file, and for a caller below administrator a router's key files and username)",
+            reason: "host paths and names are not compared, for anyone: a zone's file, a router's key files and its sign-in name",
         });
     }
     if singles_listed {
@@ -926,6 +969,44 @@ fn left_out(i: &Input<'_>, listed: &impl Fn(&str) -> bool) -> Vec<LeftOutRow> {
         "router_key",
         "changed",
     );
+    out
+}
+
+/// The stored rows the database holds and the node could not decode (it skips them with a log line
+/// when it merges): said, so a row that is not compared is not read as "no difference".
+fn undecodable(
+    i: &Input<'_>,
+    stored: &[Stored],
+    listed: &impl Fn(&str) -> bool,
+) -> Vec<LeftOutRow> {
+    let singles: Vec<&'static str> = present_singles(i.entries)
+        .into_iter()
+        .map(kind_name)
+        .collect();
+    let mut out = Vec::new();
+    for (kind, names) in i.raw {
+        if !listed(kind) {
+            continue;
+        }
+        let decoded: Option<HashSet<&str>> = stored
+            .iter()
+            .find(|s| s.kind == *kind)
+            .map(|s| s.rows.iter().map(|(n, _)| n.as_str()).collect());
+        for name in names {
+            let known = match &decoded {
+                Some(set) => set.contains(name.as_str()),
+                // A one-section kind keeps the first of its rows: any one decoded is enough.
+                None => singles.contains(kind),
+            };
+            if !known {
+                out.push(LeftOutRow {
+                    kind,
+                    name: name.clone(),
+                    reason: "undecodable",
+                });
+            }
+        }
+    }
     out
 }
 

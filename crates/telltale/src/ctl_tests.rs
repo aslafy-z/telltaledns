@@ -1877,6 +1877,14 @@ fn api_014_ctl_config_diff_exit_codes() {
         "--exit-zero does not hide it"
     );
     assert_eq!(settings::diff_code(&json!({"counts": {}}), false), 1);
+    // A database that cannot be read is not "no difference": status 1, and the text says why.
+    let unreadable = json!({"applied": false, "reason": "store_unreadable", "counts": {}});
+    assert_eq!(settings::diff_code(&unreadable, true), 1);
+    let said = settings::diff_text(&unreadable);
+    assert!(
+        said.contains("could not be read") && !said.contains("No difference"),
+        "{said}"
+    );
     // The text of a refused comparison says so and does not claim "no difference".
     let said = settings::diff_text(&refused);
     assert!(

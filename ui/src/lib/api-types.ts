@@ -3045,8 +3045,8 @@ export interface paths {
          *     cannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:
          *     `notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored
          *     settings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's
-         *     primary (a replica answers `409` and names the primary). Needs the operator role (agents:
-         *     `config:read` plus another permission that gives the operator role, and no restriction to a
+         *     primary (a replica answers `409` and names the primary). Needs the operator role (an agent token
+         *     needs `config:read` plus another permission that gives the operator role, and no restriction to a
          *     group); the sections only an administrator reads are left out for anyone else. One comparison at
          *     a time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes
          *     nothing.
@@ -9757,7 +9757,10 @@ export interface components {
                     [key: string]: number;
                 };
             };
-            /** @description The rows (differences first, then the equal ones, at most 500 in all). */
+            /**
+             * @description The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when
+             *     there are more, the differences are kept first (`truncated` is then true).
+             */
             entries: components["schemas"]["SettingsDiffEntry"][];
             /** @description Entries only a file defines, by kind: not a difference. */
             fileOnly: {
@@ -9777,7 +9780,8 @@ export interface components {
              * @description For `applied: false`: `files_unread` (the config files could not be read at start-up),
              *     `git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a
              *     pinned cluster version) or `stored_refused` (the merge of the stored settings with the files
-             *     was refused: the node runs without them; see the health reason `stored_settings_not_applied`).
+             *     was refused: the node runs without them; see the health reason `stored_settings_not_applied`)
+             *     or `store_unreadable` (the settings database could not be read just now).
              */
             reason?: string | null;
             /**

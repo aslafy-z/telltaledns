@@ -10,7 +10,9 @@ use std::sync::Arc;
 use serde_json::json;
 use telltale_api::Backend as _;
 use telltale_api::auth::{self, Auth};
+use telltale_api::model::ClientInput;
 use telltale_api::problem::Code;
+use telltale_api::{ClientWrite, ManagedKind, ManagedWrite};
 use telltale_config::Config;
 use telltale_store::state::State;
 
@@ -114,12 +116,22 @@ impl Node {
         if let Some(path) = &file {
             s.config_files = vec![path.clone()];
         }
+        // A change made through the API asks for a reload: one is run, as the main loop does.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<bool>>(4);
+        s.reload = tx;
         let state = Arc::new(State::open(&dir.path().join("state.db")).unwrap());
         let auth = Arc::new(Auth::new(state, auth::Settings::default()));
         let src = Arc::new(s);
         let _ = src.auth.set(Arc::clone(&auth));
         src.store_files(own);
         reload(&src);
+        let applier = Arc::clone(&src);
+        tokio::spawn(async move {
+            while let Some(done) = rx.recv().await {
+                reload(&applier);
+                let _ = done.send(true);
+            }
+        });
         Self {
             api: ApiBackend {
                 src: Arc::clone(&src),
@@ -542,4 +554,229 @@ async fn ops_005_says_when_the_node_does_not_apply_the_stored_settings() {
     .unwrap();
     let d = n.diff(&[], true);
     assert_eq!((d.applied, d.reason.as_deref()), (false, Some("pinned")));
+}
+
+/// What the version a promoted primary last applied defines, for the tests that write through the
+/// API: one entry of each kind the API writes by name.
+const SAME: &str = r#"
+[[upstream]]
+name = "cloudflare"
+url = "udp://192.0.2.53:53"
+
+[[upstream_group]]
+name = "default"
+members = ["cloudflare"]
+
+[[client]]
+name = "Newt"
+match = ["192.168.0.55"]
+
+[[record]]
+name = "printer.lan"
+type = "A"
+value = "192.168.0.7"
+
+[[list]]
+name = "shared-list"
+url = "https://lists.example/shared.txt"
+
+[[rule]]
+id = "ads-r"
+action = "block"
+domain = "ads.example"
+"#;
+
+impl Node {
+    async fn write(&self, kind: ManagedKind, name: &str, body: serde_json::Value) {
+        let by = "tests".to_owned();
+        self.api
+            .write_managed(ManagedWrite {
+                kind,
+                name: name.to_owned(),
+                body: Some(body),
+                dry_run: false,
+                expect: None,
+                by,
+                simulate: None,
+                by_admin: true,
+            })
+            .await
+            .unwrap_or_else(|p| panic!("the write of {name}: {p:?}"));
+    }
+}
+
+/// REQ: OPS-005, API-010 (ADR-287, review condition 3) — a row written through the real write path
+/// (the one the REST route calls) for the same definition the files have is `same`, not `override`
+/// or `added`: the comparison normalises what the writer and the loader each fill in (a rule's
+/// maker and time, defaults, the order of records). A device, a local name and a quick rule are
+/// written on a primary promoted from a replica (a stored row overrides there); an upstream and a
+/// list are written on a standalone node as well, where they override the file's entry.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow: five writes, then the standalone node
+async fn ops_005_a_row_written_through_the_api_equals_the_same_definition_in_a_file() {
+    let n = Node::promoted(config(OWN), &config(SAME));
+    n.api
+        .write_client(ClientWrite {
+            name: "Newt".to_owned(),
+            input: Some(ClientInput {
+                name: None,
+                matches: vec!["192.168.0.55".to_owned()],
+                groups: Vec::new(),
+                kind: None,
+            }),
+            dry_run: false,
+            expect: None,
+            by: "tests".to_owned(),
+            simulate: None,
+        })
+        .await
+        .unwrap_or_else(|p| panic!("the write of the device: {p:?}"));
+    n.write(
+        ManagedKind::Record,
+        "printer.lan",
+        json!({"records": [{"type": "A", "value": "192.168.0.7"}]}),
+    )
+    .await;
+    n.write(
+        ManagedKind::List,
+        "shared-list",
+        json!({"name": "shared-list", "url": "https://lists.example/shared.txt"}),
+    )
+    .await;
+    n.write(
+        ManagedKind::Upstream,
+        "cloudflare",
+        json!({"name": "cloudflare", "url": "udp://192.0.2.53:53"}),
+    )
+    .await;
+    n.write(
+        ManagedKind::Rule,
+        "ads-r",
+        json!({"action": "block", "domain": "ads.example"}),
+    )
+    .await;
+    let d = n.diff(&[], true);
+    let seen: Vec<(String, String, String, Vec<String>)> = d
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.kind.clone(),
+                e.name.clone(),
+                e.state.clone(),
+                e.fields.clone(),
+            )
+        })
+        .collect();
+    for (kind, name) in [
+        ("client", "Newt"),
+        ("record", "printer.lan"),
+        ("list", "shared-list"),
+        ("upstream", "cloudflare"),
+        ("rule", "ads-r"),
+    ] {
+        let found = d.entries.iter().find(|e| e.kind == kind && e.name == name);
+        let found = found.unwrap_or_else(|| panic!("no {kind} {name} in {seen:?}"));
+        assert_eq!(found.state, "same", "{kind} {name}: {seen:?}");
+    }
+    // The same on a standalone node whose file has the list and the upstream.
+    let own = config(
+        r#"
+[[upstream]]
+name = "cloudflare"
+url = "udp://192.0.2.53:53"
+[[list]]
+name = "shared-list"
+url = "https://lists.example/shared.txt"
+"#,
+    );
+    let n = Node::standalone(own);
+    n.write(
+        ManagedKind::List,
+        "shared-list",
+        json!({"name": "shared-list", "url": "https://lists.example/shared.txt"}),
+    )
+    .await;
+    n.write(
+        ManagedKind::Upstream,
+        "cloudflare",
+        json!({"name": "cloudflare", "url": "udp://192.0.2.53:53"}),
+    )
+    .await;
+    let d = n.diff(&[], true);
+    let seen: Vec<(String, String, String, Vec<String>)> = d
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.kind.clone(),
+                e.name.clone(),
+                e.state.clone(),
+                e.fields.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|r| r.2 == "same"), "{seen:?}");
+}
+
+/// REQ: OPS-005 (ADR-287, review condition 1) — a settings database that cannot be read is not "no
+/// difference": the answer says `applied: false` with the reason `store_unreadable` and lists
+/// nothing, so a script that stops on a difference does not pass on it.
+#[tokio::test]
+async fn ops_005_a_database_that_cannot_be_read_is_not_no_difference() {
+    let n = Node::standalone(config(OWN));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    assert_eq!(n.diff(&[], true).entries.len(), 1);
+    rusqlite::Connection::open(n.dir.path().join("state.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE managed")
+        .unwrap();
+    let d = n.diff(&[], true);
+    assert!(!d.applied, "{d:?}");
+    assert_eq!(d.reason.as_deref(), Some("store_unreadable"));
+    assert!(d.entries.is_empty() && d.counts.is_empty(), "{d:?}");
+}
+
+/// REQ: OPS-005 (ADR-287, review condition 1) — a stored row the node cannot decode (the merge
+/// skips it with a log line) is listed under `leftOut` as `undecodable`, whatever its kind, and the
+/// rows that can be read are still compared.
+#[tokio::test]
+async fn ops_005_a_row_that_cannot_be_decoded_is_left_out_and_said() {
+    let n = Node::standalone(config(OWN));
+    n.store("client", "tablet", &device("tablet", &["id:tablet"]));
+    n.auth
+        .state()
+        .put_managed("client", "broken", "{ not json", None, None, 0, "earlier")
+        .unwrap();
+    n.auth
+        .state()
+        .put_managed("ratelimit", "default", "[1, 2]", None, None, 0, "earlier")
+        .unwrap();
+    reload(&n.src);
+    let d = n.diff(&[], true);
+    assert!(d.applied, "{d:?}");
+    let mut said: Vec<(String, String, String)> = d
+        .left_out
+        .iter()
+        .map(|l| (l.kind.clone(), l.name.clone(), l.reason.clone()))
+        .collect();
+    said.sort();
+    assert_eq!(
+        said,
+        [
+            (
+                "client".to_owned(),
+                "broken".to_owned(),
+                "undecodable".to_owned()
+            ),
+            (
+                "ratelimit".to_owned(),
+                "default".to_owned(),
+                "undecodable".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(entry(&d, "client", "tablet").state, "added");
+    assert!(d.entries.iter().all(|e| e.name != "broken"));
 }

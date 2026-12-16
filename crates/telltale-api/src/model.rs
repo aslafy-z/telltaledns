@@ -4484,7 +4484,8 @@ pub struct SettingsDiff {
     /// For `applied: false`: `files_unread` (the config files could not be read at start-up),
     /// `git_source` (a primary whose configuration comes from Git), `pinned` (a primary serving a
     /// pinned cluster version) or `stored_refused` (the merge of the stored settings with the files
-    /// was refused: the node runs without them; see the health reason `stored_settings_not_applied`).
+    /// was refused: the node runs without them; see the health reason `stored_settings_not_applied`)
+    /// or `store_unreadable` (the settings database could not be read just now).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// A promoted primary building on an inherited cluster version.
@@ -4502,7 +4503,8 @@ pub struct SettingsDiff {
     pub config_version: u64,
     /// Rows by kind and state.
     pub counts: BTreeMap<String, BTreeMap<String, u32>>,
-    /// The rows (differences first, then the equal ones, at most 500 in all).
+    /// The rows, by kind (in the order the kinds are listed in) and by name; at most 500, and when
+    /// there are more, the differences are kept first (`truncated` is then true).
     pub entries: Vec<SettingsDiffEntry>,
     /// Entries only a file defines, by kind: not a difference.
     pub file_only: BTreeMap<String, u32>,

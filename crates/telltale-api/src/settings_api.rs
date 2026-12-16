@@ -194,8 +194,8 @@ pub(crate) struct DiffQuery {
 /// cannot tell the files' defaults from no section, and `[[route]]` has no name to compare by:
 /// `notCompared` says so. `applied: false` (with a `reason`) means the node does not apply stored
 /// settings now, so nothing here says what is in effect. It runs on a standalone node or a cluster's
-/// primary (a replica answers `409` and names the primary). Needs the operator role (agents:
-/// `config:read` plus another permission that gives the operator role, and no restriction to a
+/// primary (a replica answers `409` and names the primary). Needs the operator role (an agent token
+/// needs `config:read` plus another permission that gives the operator role, and no restriction to a
 /// group); the sections only an administrator reads are left out for anyone else. One comparison at
 /// a time on a node (`503` with `Retry-After`). Audited as `settings.diff` (counts only). Changes
 /// nothing.

@@ -1899,7 +1899,8 @@ impl Backend for ApiBackend {
     // node change relative to the config files, as names of fields. Read-only: it reads the stored
     // rows and the files, takes no configuration lock and starts no reload. The files are read when
     // asked (the node's copy is the files as last loaded), and the stored version is read before and
-    // after: a change in between makes it read once more.
+    // after: a change in between makes it read once more. A second change during that reading can
+    // still give a mixed answer; the answer carries the version read at its end.
     fn settings_diff(
         &self,
         kinds: &[String],
@@ -1919,7 +1920,7 @@ impl Backend for ApiBackend {
             ));
         };
         let out = self.diff_once(auth.state(), &kinds, admin);
-        if self.config_version() == out.config_version {
+        if auth.state().config_version().ok() == Some(out.config_version) {
             return Ok(out);
         }
         Ok(self.diff_once(auth.state(), &kinds, admin))
@@ -9000,7 +9001,27 @@ impl ApiBackend {
             SettingsDiff, SettingsDiffEntry, SettingsDiffLeftOut, SettingsDiffNotCompared,
         };
         let src = &self.src;
-        let version = self.config_version();
+        // The rows are read with a failing read counted (the merge's own read skips what it cannot
+        // read with a log line): a database that cannot be read must not read as "no difference".
+        let mut unreadable = false;
+        let mut raw: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for kind in kinds {
+            match state.managed(kind) {
+                Ok(rows) => raw.push((kind, rows.into_iter().map(|m| m.name).collect())),
+                Err(e) => {
+                    unreadable = true;
+                    tracing::warn!(
+                        kind,
+                        "the settings comparison could not read the stored rows: {e}"
+                    );
+                }
+            }
+        }
+        let version = state.config_version().unwrap_or_else(|e| {
+            unreadable = true;
+            tracing::warn!("the settings comparison could not read the stored version: {e}");
+            0
+        });
         let stored = crate::managed::entries(state);
         // The files as they are now: the node keeps the ones it last loaded, and a change on disk
         // takes a reload (or a restart) to be in effect.
@@ -9026,7 +9047,9 @@ impl ApiBackend {
         let base = write_base_of(src, Arc::clone(&own));
         // Why the stored settings are not in effect on this node, if they are not: the comparison
         // then says nothing about what runs, and says so.
-        let reason: Option<&'static str> = if src.files_unread.load(Ordering::Acquire) {
+        let reason: Option<&'static str> = if unreadable {
+            Some("store_unreadable")
+        } else if src.files_unread.load(Ordering::Acquire) {
             Some("files_unread")
         } else if let Some(r) = crate::replication::stored_not_applied(&own) {
             Some(r)
@@ -9045,6 +9068,7 @@ impl ApiBackend {
                 admin,
                 kinds,
                 now: i64::try_from(self.now_unix_seconds()).unwrap_or(i64::MAX),
+                raw: &raw,
             })
         } else {
             crate::settings_diff::Diff::default()
@@ -11216,11 +11240,14 @@ mod device_queries_tests;
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
 
-// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
-// stored on this node, with what the files define set aside, on a primary and never on a replica.
+// REQ: OPS-005, API-014, CLU-003 (ADR-287; GitHub issue #201) — the settings comparison reads the rows
+// stored on this node and its config files, on a primary and never on a replica.
 #[cfg(test)]
 #[path = "api_backend_settings_diff_tests.rs"]
 mod settings_diff_tests;
+
+// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
+// stored on this node, with what the files define set aside, on a primary and never on a replica.
 #[cfg(test)]
 #[path = "api_backend_settings_export_tests.rs"]
 mod settings_export_tests;

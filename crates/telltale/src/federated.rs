@@ -1587,9 +1587,9 @@ impl Backend for Federated {
     fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
         self.local.backup()
     }
-    // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
-    // standalone node or a primary exports them, a replica refuses and names the primary (it is
-    // not forwarded: what a replica shows is the primary's).
+    // REQ: OPS-005, API-014, CLU-003 (ADR-287) — the settings comparison is of the rows this node
+    // stored and its own config files: a standalone node or a primary answers, a replica refuses and
+    // names the primary (it is not forwarded: what a replica shows is the primary's).
     fn settings_diff(
         &self,
         kinds: &[String],
@@ -1598,6 +1598,9 @@ impl Backend for Federated {
         self.local.settings_diff(kinds, admin)
     }
 
+    // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
+    // standalone node or a primary exports them, a replica refuses and names the primary (it is
+    // not forwarded: what a replica shows is the primary's).
     fn settings_export(
         &self,
         kinds: &[String],
