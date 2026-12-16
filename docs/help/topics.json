@@ -715,7 +715,7 @@
       "summary": "A device without another name is named by the PTR record of its address, asked like any other question.",
       "when": "Your network already has PTR records for its devices.",
       "example": "10.20.0.0/16 with a stub zone for 20.10.in-addr.arpa: 10.20.4.12 shows as pc12.corp.example.",
-      "caution": "Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams.",
+      "caution": "Only listed networks are looked up (0.0.0.0/0 and ::/0: all). An address outside your own reverse zones goes to the upstreams. A name with characters other than letters, digits, dot, underscore and hyphen (a non-ASCII name; its xn-- form is fine) is not used: the device keeps its address, and the lookup counts as unnamed.",
       "docs": "names-from-reverse-dns"
     },
     {

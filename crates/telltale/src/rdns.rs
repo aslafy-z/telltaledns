@@ -30,9 +30,6 @@ const QUEUE: usize = 4096;
 const MAX_ENTRIES: usize = 10_000;
 /// A full table is swept for expired entries at most this often, not on every call.
 const SWEEP: Duration = Duration::from_mins(1);
-/// The longest name kept, as for the other sources (a DNS name's presentation form); a longer
-/// one names nothing.
-const NAME_MAX: usize = 253;
 /// The `result` label of `telltale_reverse_dns_lookups_total`, by index: an answer with a name
 /// kept, an answer without one (no PTR record, or a name that isn't kept), no usable answer.
 const RESULTS: [&str; 3] = ["named", "unnamed", "failed"];
@@ -64,7 +61,7 @@ pub(crate) struct ReverseNames {
     wanted: mpsc::Sender<IpAddr>,
     rx: Mutex<Option<mpsc::Receiver<IpAddr>>>,
     /// The lookups' results, counted by [`RESULTS`].
-    lookups: [AtomicU64; 3],
+    lookups: [AtomicU64; RESULTS.len()],
 }
 
 impl Default for ReverseNames {
@@ -79,11 +76,11 @@ impl Default for ReverseNames {
     }
 }
 
-/// REQ: API-015, FLT-006 (T48.2, ADR-275) — a name as kept: at most [`NAME_MAX`] characters, all
-/// letters, digits, `.`, `_` or `-`, as the dnsmasq lease reader keeps them. Anything else (an
-/// escaped byte, a space, markup) names nothing.
+/// REQ: API-015, FLT-006 (T48.2, ADR-275) — a name as kept: at most 253 characters, all letters,
+/// digits, `.`, `_` or `-`, as the dnsmasq lease reader keeps them. Anything else (an escaped
+/// byte, a space, markup) names nothing. `plain_name` itself checks the 253 characters.
 fn kept_name(name: &str) -> bool {
-    name.len() <= NAME_MAX && crate::routers::plain_name(name)
+    crate::routers::plain_name(name)
 }
 
 /// Whether any address is looked up: on, and the query log doesn't hide clients.
@@ -242,6 +239,9 @@ mod tests {
     use super::*;
     use telltale_config::ReverseDnsConfig;
 
+    /// The longest name kept: the lease reader's limit, checked by `routers::plain_name`.
+    const NAME_MAX: usize = 253;
+
     fn on(networks: &[&str]) -> Config {
         Config {
             reverse_dns: ReverseDnsConfig {
@@ -397,7 +397,7 @@ mod tests {
         }
     }
 
-    fn counts(n: &ReverseNames) -> [u64; 3] {
+    fn counts(n: &ReverseNames) -> [u64; RESULTS.len()] {
         n.lookups.each_ref().map(|c| c.load(Ordering::Relaxed))
     }
 
@@ -556,7 +556,6 @@ mod tests {
         assert_eq!(QUEUE, 4096);
         assert_eq!(MAX_ENTRIES, 10_000);
         assert_eq!(SWEEP, Duration::from_secs(60));
-        assert_eq!(NAME_MAX, 253);
         assert_eq!(MIN_KEEP, Duration::from_secs(3600));
         assert_eq!(MAX_KEEP, Duration::from_hours(24));
         assert_eq!(RETRY, Duration::from_secs(300));
