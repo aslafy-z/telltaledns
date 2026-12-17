@@ -2438,10 +2438,12 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   a parent zone whose NSEC3 records use more than 100 iterations can't prove its unsigned
   zones. When a DS answer shows no usable proof (an upstream that drops the NSEC or NSEC3
   records, say), `TELLTALE_LOG=debug` logs one line per zone every 10 minutes, `DNSSEC: the DS
-  answer shows no proof that the zone has no DS record`, with the zone, its parent, a
-  `reason`, the response code, the answer count, the authority section's record types and
-  counts, and the AA and AD flags (no names, addresses, or record data). The answer is still
-  refused.
+  answer shows no proof that the zone has no DS record`, with the zone, its parent name, a
+  `reason` (`no_denial_proof` when the answer carries no NSEC or NSEC3 record, as when an
+  upstream strips them; `denial_not_secure` or `denial_not_accepted` when it carries ones that
+  prove nothing), the response code, the answer count, the authority section's record types
+  and counts, and the AA and AD flags (no names, addresses, or record data). The answer is
+  still refused.
   The whole validation, proof included, ends within twice the query budget (4 s by default),
   at most 8 proofs run at once, and a name that couldn't be proven isn't tried again for a
   minute: when it can't be proven, the answer stays bogus (or, with no answer at all, stale

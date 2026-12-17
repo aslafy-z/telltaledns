@@ -168,6 +168,58 @@ fn dns_011_a_denial_that_proves_nothing_is_told_from_a_missing_one() {
     assert!(line.contains("reason=denial_not_accepted"), "{line}");
     assert!(line.contains("authority=SOA=1 NSEC3=2"), "{line}");
     assert_eq!(authority_types(&m), "SOA=1 NSEC3=2");
+    assert!(
+        !line.contains(&base32hex(&[1; 20])),
+        "no record owner names: {line}"
+    );
+}
+
+/// What the line of a denial the library refused says, from the lines of one run.
+fn denial_line(response: &Message, zone_name: &str) -> String {
+    let (verdict, lines) = said_at(tracing::Level::DEBUG, || {
+        ds_denial_verdict(
+            DsAnswer::Denial {
+                proof: Proof::Bogus,
+                response,
+            },
+            &zone(zone_name),
+        )
+    });
+    assert_eq!(verdict, None, "a refused denial proves nothing");
+    let ours: Vec<String> = lines
+        .into_iter()
+        .filter(|l| l.contains("shows no proof"))
+        .collect();
+    one(&ours).to_owned()
+}
+
+/// The report's case as the validation library hands it over: a NOERROR answer with an empty
+/// authority section comes back as a refused denial (`Proof::Bogus`), and the line says the proof
+/// is missing, not that it wasn't secure.
+#[test]
+fn dns_011_a_refused_denial_without_records_says_no_denial_proof() {
+    let line = denial_line(&nodata(Vec::new()), "refused-empty.example.org.");
+    assert!(line.contains("reason=no_denial_proof"), "{line}");
+    assert!(line.contains("authority=none"), "{line}");
+    assert!(line.contains("answers=0"), "{line}");
+    let line = denial_line(
+        &nodata(vec![soa_record("refused-soa.example.org.")]),
+        "refused-soa.example.org.",
+    );
+    assert!(line.contains("reason=no_denial_proof"), "{line}");
+    assert!(line.contains("authority=SOA=1"), "{line}");
+}
+
+/// A refused denial that holds an NSEC3 (one whose proof wasn't verified, say) is told from a
+/// stripped one.
+#[test]
+fn dns_011_a_refused_denial_with_an_nsec3_says_denial_not_secure() {
+    let line = denial_line(
+        &nodata(vec![stray_nsec3("example.org.")]),
+        "refused-nsec3.example.org.",
+    );
+    assert!(line.contains("reason=denial_not_secure"), "{line}");
+    assert!(line.contains("authority=NSEC3=1"), "{line}");
 }
 
 /// A zone's line comes once per `SAID_FOR`, however many answers of it are read.
@@ -187,7 +239,8 @@ fn dns_011_the_ds_answer_line_is_said_once_per_zone_for_a_while() {
     assert_eq!(lines.len(), 2, "one per zone: {lines:?}");
 }
 
-/// The memory is bounded, forgets a zone after `SAID_FOR`, and a full table says nothing new.
+/// The memory is bounded, forgets a zone after `SAID_FOR`, and a full table drops the entry whose
+/// wait ends first.
 #[test]
 fn dns_011_the_ds_answer_line_memory_is_bounded() {
     let said = Said::default();
@@ -199,16 +252,31 @@ fn dns_011_the_ds_answer_line_memory_is_bounded() {
         "due again"
     );
     let full = Said::default();
-    for i in 0..MAX_SAID {
-        assert!(full.due(&format!("z{i}."), t0));
+    for (i, ms) in (0..MAX_SAID).zip(0_u64..) {
+        // The earlier the zone, the earlier its wait ends.
+        assert!(full.due(&format!("z{i}."), t0 + Duration::from_millis(ms)));
     }
+    // Full of zones still waiting: the one whose wait ends first makes room, so a new zone is
+    // never starved by the others (and the table stays at `MAX_SAID`).
     assert!(
-        !full.due("one-more.", t0 + Duration::from_secs(1)),
-        "full of waiting zones"
+        full.due("one-more.", t0 + Duration::from_secs(1)),
+        "a full table makes room for the new zone"
     );
     assert!(
-        full.due("one-more.", t0 + SAID_FOR + Duration::from_secs(1)),
-        "expired ones make room"
+        !full.due("one-more.", t0 + Duration::from_secs(2)),
+        "now waiting"
+    );
+    assert!(
+        !full.due(&format!("z{}.", MAX_SAID - 1), t0 + Duration::from_secs(2)),
+        "a later one is still waiting"
+    );
+    assert!(
+        full.due("z0.", t0 + Duration::from_secs(2)),
+        "the earliest one was the one to go"
+    );
+    assert!(
+        full.due("z1.", t0 + SAID_FOR + Duration::from_secs(5)),
+        "expired ones are due"
     );
 }
 

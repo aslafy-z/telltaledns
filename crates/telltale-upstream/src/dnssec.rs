@@ -3002,7 +3002,7 @@ fn ds_denial_verdict(answer: DsAnswer<'_>, apex: &Name) -> Option<bool> {
             crate::dnssec_ds_shape::log_missing_proof(
                 apex,
                 response,
-                crate::dnssec_ds_shape::Why::DenialNotSecure,
+                crate::dnssec_ds_shape::why_of_refusal(response),
             );
             return None;
         }
