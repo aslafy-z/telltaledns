@@ -105,7 +105,8 @@ test('flt_007 a cname row opens the drawer, which names the blocked name and all
   const made = (await rules(page)).filter((r) => r.domain === TARGET);
   expect(made).toHaveLength(1);
   expect(made[0].action).toBe('allow');
-  await chain.getByRole('button', { name: 'Undo' }).click();
+  await expect(chain.getByTestId('chain-allowed-hint')).toHaveText('Explain again to see the new result');
+  await chain.getByRole('button', { name: `Undo allowing ${TARGET}`, exact: true }).click();
   await expect(chain.getByTestId('chain-allow')).toBeVisible();
   expect((await rules(page)).length).toBe(before);
 });
@@ -144,5 +145,39 @@ test('flt_007 the Explain page lists the names it points to, without an Allow', 
   await expect(chain).toBeVisible();
   await expect(page.getByTestId('explain-hop')).toHaveCount(3);
   await expect(chain).toContainText(TARGET);
+  await expect(page.getByTestId('chain-allow')).toHaveCount(0);
+});
+
+test('flt_007 a refused Allow shows its error inside the drawer, not only behind it', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page, blockedChain);
+  // Creating the rule fails: the page's own error note is under the drawer's backdrop.
+  await page.route('**/api/v1/rules/*', (route) =>
+    route.request().method() === 'PUT'
+      ? route.fulfill({ status: 403, contentType: 'application/problem+json', json: { title: 'stubbed refusal', status: 403, detail: 'stubbed refusal' } })
+      : route.fallback(),
+  );
+  await page.goto('/#/queries');
+  await page.locator('table.log tbody tr', { hasText: ASKED }).getByTestId('quick-allow-cname').click();
+  const drawer = page.getByRole('dialog');
+  await drawer.getByTestId('chain-allow').click();
+  await expect(drawer.getByRole('alert')).toContainText('stubbed refusal');
+  // Nothing was allowed: the button is still there.
+  await expect(drawer.getByTestId('chain-allow')).toBeVisible();
+  await expect(drawer.getByTestId('chain-allowed')).toHaveCount(0);
+});
+
+test('flt_007 a name written with an escape is not offered as a rule domain', async ({ page }) => {
+  await signIn(page);
+  await stubLog(page);
+  await stubExplain(page, {
+    ...blockedChain,
+    chain: [{ name: ASKED, target: 'a\\.b.bnc.example', outcome: 'blocked', list: 'ads', rule: 'domain' }],
+  });
+  await page.goto('/#/queries');
+  await page.locator('table.log tbody tr', { hasText: ASKED }).getByTestId('quick-allow-cname').click();
+  await expect(page.getByTestId('explain-hop')).toHaveCount(1);
+  await expect(page.getByTestId('explain-hop')).toContainText('bnc.example');
   await expect(page.getByTestId('chain-allow')).toHaveCount(0);
 });

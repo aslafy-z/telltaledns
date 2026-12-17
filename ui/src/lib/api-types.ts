@@ -6246,7 +6246,7 @@ export interface components {
             chain?: components["schemas"]["ExplainChainHop"][];
             /**
              * @description REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
-             *     this node, an expired one, a name hidden by the query-log privacy level, an outcome that
+             *     this node, one that is no longer fresh, a name hidden by the query-log privacy level, an outcome that
              *     isn't an upstream answer, or no CNAME in the answer.
              */
             chainNote?: string | null;

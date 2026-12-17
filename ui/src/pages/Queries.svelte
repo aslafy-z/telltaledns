@@ -732,6 +732,8 @@
           <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
         {/if}
       </p>
+      <!-- The drawer covers the page, so a failed Allow or Undo is shown here too. -->
+      <ErrorNote error={allowError} />
       <ExplainView x={explained} allow={canAllow ? { busy: allowBusy, done: allowedIds, run: quickAllow, undo: undoQuickAllow } : undefined} />
       {#if can('operator')}
         <!-- REQ: FLT-005 (T6.12) — act on it: a quick rule for this device or its group. -->

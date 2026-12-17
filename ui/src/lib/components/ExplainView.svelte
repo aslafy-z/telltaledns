@@ -196,10 +196,12 @@
                 <span class="mono" translate="no">{h.name} → {h.target}</span>
                 {#if h.outcome === 'blocked' && h.rule === 'quick'}
                   <a href="#/rules">{t('Quick rules')}</a>
-                {:else if h.outcome === 'blocked' && allow}
+                {:else if h.outcome === 'blocked' && allow && !h.target.includes('\\')}
+                  <!-- A name written with an escape (a backslash) is shown as it is, but is not sent as a rule's domain. -->
                   {#if allowedRule(h.target)}
                     <span class="badge ok" data-testid="chain-allowed">{t('Allowed')}</span>
-                    <button type="button" class="link" onclick={() => undoAllow(h.target)}>{t('Undo')}</button>
+                    <button type="button" class="link" aria-label={t('Undo allowing {name}', { name: h.target })} onclick={() => undoAllow(h.target)}>{t('Undo')}</button>
+                    <span class="muted small" data-testid="chain-allowed-hint">{t('Explain again to see the new result')}</span>
                   {:else}
                     <button type="button" class="small" data-testid="chain-allow" disabled={!!allow.busy[h.target]} onclick={() => allow?.run(h.target)}>{allow.busy[h.target] ? t('Allowing…') : t('Allow {name} for everyone', { name: h.target })}</button>
                   {/if}
