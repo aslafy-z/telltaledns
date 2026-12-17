@@ -3413,7 +3413,7 @@ _Amended by ADR-254: `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}`
 - **`GET /api/v1/clients/identities`** (every device seen, federated and merged) is added next to `GET /api/v1/clients/{id}/identity`: the "seen this hour" table and the Advanced dashboard's "Devices by type" need identities for unnamed devices, which `GET /api/v1/clients` (named devices) doesn't list. Agent scope `analytics:read`.
 - **Devices seen:** the aggregator's per-client top domains (this hour and the last), its top clients, and the router and mDNS leases; at most 8 query-log reads per pass for devices without domains, each refreshed after 6 hours. Per device at most 20 domains of at most 40 bytes (≤ 1 KiB, tested).
 - **`devices.json`** is written hourly and at shutdown (atomically), not on every pass, to spare SD cards.
-- **The OUI table** is 472 KB raw, 272 KB gzipped (25,439 vendors, 6,628 MA-M and 40,316 MA-L prefixes; vendor names normalized and capped at 32 bytes), under the ~300 KiB estimate. *Amended by ADR-289 (Proposed):* it was first written as fixed-size entries and a flat name list (643 KB raw, 383 KB gzipped); the block-indexed, delta-coded layout `TTOUI2` holds the same entries and vendor strings in 472 KB.
+- **The OUI table** is 472 KB raw, 272 KB gzipped (25,439 vendors, 6,628 MA-M and 40,316 MA-L prefixes; vendor names normalized and capped at 32 bytes), under the ~300 KiB estimate. *Amended by ADR-289 (Accepted):* it was first written as fixed-size entries and a flat name list (643 KB raw, 383 KB gzipped); the block-indexed, delta-coded layout `TTOUI2` holds the same entries and vendor strings in 472 KB.
 **Consequences:** about 300 KiB of compressed data in the binary (measured before merge against the 15 MiB image gate). Devices behind a NAT or a Kubernetes LB without client IPs score as one. Signatures are a maintenance commitment; the catalog is deliberately small (common home devices) and ships in v1 so the owner's own network can test it (owner 2026-10-09). No "not this" feedback beyond the override in v1.
 
 ## ADR-116 — Staged rollouts: targeted delivery of canary versions, a guard from heartbeats, and pins instead of rewinds (Proposed)
@@ -6400,7 +6400,7 @@ REQ: API-002, API-005, OPS-005.
 **Consequences:**
 - About 0.18 MiB (16.25 less 16.07) is left on amd64, the tightest architecture: less than one feature.
 - The next change of that size needs E first, or another decision.
-- *Amended by ADR-289 (Proposed):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
+- *Amended by ADR-289 (Accepted):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
 
 REQ: NFR-001, OPS-001.
 
@@ -6479,7 +6479,7 @@ REQ: OPS-005, API-014.
 REQ: OPS-014, OPS-004, API-012.
 
 
-## ADR-289 — The embedded MAC vendor table uses a block-indexed, delta-coded layout (TTOUI2) (Proposed)
+## ADR-289 — The embedded MAC vendor table uses a block-indexed, delta-coded layout (TTOUI2) (Accepted)
 
 **Context:** NFR-001, OPS-001, OBS-025, ADR-117, ADR-285. ADR-285 raised the image gate to 16.25 MiB and left about 0.10 MiB of room on amd64 (the full gate's size proxy at `f9a16b6d`: 16,448,306 B). The MAC vendor table is the largest single piece of data in the binary: `presets/oui.bin` was 643,361 B raw and about 380 KB gzipped. Its layout was plain: fixed-size entries (6 B for a 28-bit prefix, 5 B for a 24-bit one, in prefix order, so neighbouring keys differ in a few low bits that the entries repeat in full) and a flat list of 25,439 vendor names (about 62 % of the file; neighbouring names in the sorted list share long prefixes). At start the reader also built a `Vec<&str>` of every name (407 KB resident for the life of the process).
 
@@ -6506,7 +6506,7 @@ REQ: OPS-014, OPS-004, API-012.
 
 REQ: OBS-025, NFR-001, OPS-001.
 
-## ADR-290 — The embedded OpenAPI document is stored compressed (Proposed)
+## ADR-290 — The embedded OpenAPI document is stored compressed (Accepted)
 
 **Context:** NFR-001, API-001, ADR-168, ADR-285. ADR-168 compiled the committed `docs/api/openapi.json` into the binary with `include_str!` and serves it as it is. The file has grown to 1.04 MB of very repetitive pretty-printed JSON, and the layer the image gate counts is gzip, which sees only a 32 KiB window: the file costs about 145 KB there. After ADR-285 raised the gate to 16.25 MiB, the amd64 image had about 0.10 MiB of room left, so the next feature of any size would need another cut.
 
