@@ -404,6 +404,8 @@ impl Backend for Fake {
             filter: None,
             route: None,
             records: Vec::new(),
+            chain: Vec::new(),
+            chain_note: None,
             notes: Vec::new(),
         })
     }
@@ -9700,4 +9702,52 @@ async fn api_002_the_zone_list_shows_a_files_path_to_admins_only() {
     let (s, _, v) = get(&app, "/api/v1/zones").await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["items"][0]["file"], "/data/example.zone", "admin: {v}");
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — `chain` and `chainNote` are added to the
+// explanation without changing what a client that doesn't know them reads: an explanation without
+// a chain has neither field (its JSON is what it was); a hop's optional fields are left out when
+// they are empty, and a hop with only its required fields reads back.
+#[tokio::test]
+async fn flt_013_explain_chain_is_an_additive_field() {
+    let backend = Arc::new(Fake::default());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let (s, _, v) = get(&app, "/api/v1/explain?name=ads.example.com").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v.get("chain").is_none() && v.get("chainNote").is_none(),
+        "{v}"
+    );
+
+    let hop = crate::model::ExplainChainHop {
+        name: "wl.spotify.com".into(),
+        target: "thirdparty.bnc.lt".into(),
+        outcome: "blocked".into(),
+        list: Some("ads".into()),
+        rule: Some("domain".into()),
+        note: None,
+    };
+    let v = serde_json::to_value(&hop).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "name": "wl.spotify.com",
+            "target": "thirdparty.bnc.lt",
+            "outcome": "blocked",
+            "list": "ads",
+            "rule": "domain"
+        })
+    );
+    // A hop with only the required fields (what a smaller answer has) reads back.
+    let min: crate::model::ExplainChainHop = serde_json::from_value(serde_json::json!({
+        "name": "a.example",
+        "target": "b.example",
+        "outcome": "not_checked"
+    }))
+    .unwrap();
+    assert_eq!((min.list, min.rule, min.note), (None, None, None));
+    assert_eq!(
+        serde_json::from_value::<crate::model::ExplainChainHop>(v).unwrap(),
+        hop
+    );
 }

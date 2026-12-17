@@ -1547,6 +1547,7 @@ impl ApiBackend {
         qtype: u16,
         outcome: crate::explain::Outcome,
         groups: &[String],
+        view: Option<u16>,
     ) -> Vec<telltale_api::model::AnswerRecord> {
         use crate::explain::Outcome;
         let Ok(n) = telltale_proto::NameBuf::from_presentation(name.trim()) else {
@@ -1586,19 +1587,68 @@ impl ApiBackend {
                 }
                 Vec::new()
             }
-            Outcome::Resolved | Outcome::Allowed => {
-                let now = std::time::Instant::now();
-                let entries = self.src.cache.inspect_with_wire(&n, now);
-                let chosen = entries
-                    .iter()
-                    .find(|(e, _)| e.qtype == qtype && !e.dnssec_ok && !e.checking_disabled)
-                    .or_else(|| entries.iter().find(|(e, _)| e.qtype == qtype));
-                match chosen {
-                    Some((e, wire)) => crate::records::decode_answers(wire, e.age_secs),
-                    None => Vec::new(),
-                }
-            }
+            Outcome::Resolved | Outcome::Allowed => match self.explain_cached(&n, qtype, view) {
+                Some((e, wire)) => crate::records::decode_answers(&wire, e.age_secs),
+                None => Vec::new(),
+            },
             Outcome::Refused | Outcome::Special | Outcome::Blocked => Vec::new(),
+        }
+    }
+
+    /// REQ: FLT-013, FLT-007 (ADR-246, ADR-291) — the entry of this node's cache an explanation
+    /// reads (its answer records and the names it points to): for the type asked, the one
+    /// cached for the explained client's routing view (`view`, from the route that would answer)
+    /// without DO or CD, else any one without them, else any. A cached answer keeps no client
+    /// subnet, so one cached per subnet (`ecs = "client"`) is whichever this finds first.
+    fn explain_cached(
+        &self,
+        name: &telltale_proto::NameBuf,
+        qtype: u16,
+        view: Option<u16>,
+    ) -> Option<(telltale_cache::EntryInfo, Vec<u8>)> {
+        let entries = self
+            .src
+            .cache
+            .inspect_with_wire(name, std::time::Instant::now());
+        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| e.qtype == qtype;
+        let plain =
+            |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| !e.dnssec_ok && !e.checking_disabled;
+        entries
+            .iter()
+            .filter(of_type)
+            .find(|x| plain(x) && view.is_some_and(|v| x.0.view == v))
+            .or_else(|| entries.iter().filter(of_type).find(plain))
+            .or_else(|| entries.iter().find(of_type))
+            .cloned()
+    }
+
+    /// REQ: FLT-007, FLT-013 (ADR-291) — the cached answer an explanation reads the names it
+    /// points to from, or why there is none: this node's cache only (a cluster's other nodes
+    /// may hold other answers), not at a privacy level that hides names, not an expired one.
+    fn explain_chain_source(
+        &self,
+        name: &str,
+        qtype: u16,
+        view: Option<u16>,
+        privacy: u8,
+    ) -> crate::explain::CachedAnswer {
+        use crate::explain::CachedAnswer;
+        if privacy >= 1 {
+            return CachedAnswer::Unavailable(format!(
+                "query-log privacy level {privacy} hides names, so the names an answer points to are not shown"
+            ));
+        }
+        let Ok(n) = telltale_proto::NameBuf::from_presentation(name.trim()) else {
+            return CachedAnswer::Unavailable("the name can't be looked up in the cache".into());
+        };
+        match self.explain_cached(&n, qtype, view) {
+            None => CachedAnswer::Unavailable(
+                "this node has no cached answer for this name and type (not asked here yet, or evicted): query the name again, then explain it".into(),
+            ),
+            Some((e, _)) if e.age_secs >= e.ttl => CachedAnswer::Unavailable(
+                "the cached answer on this node has expired: query the name again, then explain it".into(),
+            ),
+            Some((_, wire)) => CachedAnswer::Wire(wire),
         }
     }
 
@@ -2670,18 +2720,24 @@ impl Backend for ApiBackend {
             site: p.site.as_deref().filter(|s| !s.is_empty()),
         };
         let cfg = self.src.config.load();
-        let e = self
-            .src
-            .pipeline
-            .explain(&req, crate::lists::source_reader(&cfg))
-            .map_err(|e| Problem::invalid(e).hint("Pass a domain name such as ads.example.com."))?;
+        // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names the cached answer points to.
+        // At query-log privacy level 1 and above names are hashed in the log, so none is shown.
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        let cached = |view: Option<u16>| self.explain_chain_source(&p.name, qtype, view, privacy);
+        let e = crate::explain::explain_pipeline(
+            &self.src.pipeline,
+            &req,
+            crate::lists::source_reader(&cfg),
+            &cached,
+        )
+        .map_err(|e| Problem::invalid(e).hint("Pass a domain name such as ads.example.com."))?;
         // REQ: FLT-013, AGT-004 (ADR-183) — at query-log privacy level 2 and above (clients hidden)
         // the node's own knowledge of the client's MAC isn't shown, as the identity's `recognition`
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
         // this node's cache.
-        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups);
+        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2748,6 +2804,19 @@ impl Backend for ApiBackend {
                 source: r.source.to_owned(),
             }),
             records,
+            chain: e
+                .chain
+                .into_iter()
+                .map(|h| telltale_api::model::ExplainChainHop {
+                    name: h.name,
+                    target: h.target,
+                    outcome: label(&h.outcome),
+                    list: h.list,
+                    rule: h.rule.map(str::to_owned),
+                    note: h.note,
+                })
+                .collect(),
+            chain_note: e.chain_note,
             notes: e.notes,
         })
     }
@@ -11221,6 +11290,10 @@ mod rule_device_tests;
 #[cfg(test)]
 #[path = "api_backend_explain_mac_tests.rs"]
 mod explain_mac_tests;
+
+#[cfg(test)]
+#[path = "api_backend_explain_chain_tests.rs"]
+mod explain_chain_tests;
 
 // REQ: FLT-006, API-010, AGT-004 (ADR-183) — an identity says how its address is recognized, and
 // by which MAC, to who may see MACs.

@@ -18579,6 +18579,55 @@
           }
         }
       },
+      "ExplainChainHop": {
+        "type": "object",
+        "description": "REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a\nCNAME record, and what the server does with it.",
+        "required": [
+          "name",
+          "target",
+          "outcome"
+        ],
+        "properties": {
+          "list": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The list that decides, or the quick rule (`quick rule: ...`).",
+            "example": "ads"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name that has the CNAME record.",
+            "example": "wl.spotify.com"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short remark: the listed name that matched (and its line, for a blocked name), why\nthe name wasn't checked, or that earlier names are left out."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`blocked` (this name replaces the answer with the block answer), `allowed` (a quick rule\nor an allow rule decides for it), `resolved` (no rule applies) or `not_checked` (an\nearlier name already blocked the answer, or blocking is paused).",
+            "example": "blocked"
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of rule decides: `domain`, `modifier`, `regex` or `quick`.",
+            "example": "domain"
+          },
+          "target": {
+            "type": "string",
+            "description": "The name it points to.",
+            "example": "thirdparty.bnc.lt"
+          }
+        }
+      },
       "ExplainClient": {
         "type": "object",
         "required": [
@@ -18820,6 +18869,20 @@
                 "type": "null"
               }
             ]
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExplainChainHop"
+            },
+            "description": "REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer\npoints to (its CNAME records, in answer order), each decided as the server decides a CNAME\ntarget: quick rules first, then the lists. The first blocked name replaces the answer\nand later ones are not checked. Read from this node's cache, so it is empty (see\n`chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a\nblocked name leads `summary`. The answer filter (`answers`) isn't part of it."
+          },
+          "chainNote": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on\nthis node, an expired one, a name hidden by the query-log privacy level, an outcome that\nisn't an upstream answer, or no CNAME in the answer."
           },
           "client": {
             "$ref": "#/components/schemas/ExplainClient"
