@@ -6426,7 +6426,7 @@ REQ: NFR-001, OPS-001.
 
 REQ: API-005, CLU-002.
 
-## ADR-287 — Compare the settings saved in the node with the config files (slice B of #201) (Proposed)
+## ADR-287 — Compare the settings saved in the node with the config files (slice B of #201) (Accepted)
 
 **Context:** OPS-005, API-014, ADR-268, ADR-271, ADR-280, ADR-284; GitHub issue #201. A node's settings come from two places: the config files, and the rows saved from the web UI, the API and the MCP tools in `state.db`. An operator who edits the files, or who moves a node to Git, could not see which saved rows add to the files, which replace a file's entry, which are in the way of one, and which are now equal to it. The export (ADR-268) lists what was made by hand but says nothing about the files; the Health reason (ADR-280) says only that the saved settings were not applied.
 
@@ -6452,7 +6452,7 @@ REQ: API-005, CLU-002.
 
 REQ: OPS-005, API-014.
 
-## ADR-288 — The Settings page can start the update of a standalone native node (Proposed)
+## ADR-288 — The Settings page can start the update of a standalone native node (Accepted)
 
 **Context:** OPS-014, OPS-004, ADR-046, ADR-182, GitHub issue #194. ADR-046 said the UI never updates a node, and ADR-182 narrowed that to "the node never replaces its own binary": a root-owned update service (`telltale-update.path`) does it, on a request the node writes. The routes for the request exist and are used by `telltale ctl upgrade` and the chart's hook: `POST /api/v1/nodes/{id}/update` (an admin; `?dryRun=true` makes every check and writes nothing) and `GET` on the same path for the state. Settings → System → Version and updates still prints only the step to type on the node, so an administrator who turned the service on still has to open a shell for a node that stands on its own. ADR-182 left "a button on the Cluster page" open; it still is.
 
