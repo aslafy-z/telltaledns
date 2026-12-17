@@ -849,18 +849,39 @@ const CHAIN_IP: [u8; 4] = [203, 0, 113, 9];
 /// Puts `name` (type `qtype`) in `cache` as an upstream answered it: through the CNAME records
 /// `via` (the name points to the first, each to the next), ending in an address for the last.
 fn cache_chain(p: &Pipeline, cache: &Cache, name: &str, qtype: u16, via: &[&str]) {
+    let mut owner = name;
+    let pairs: Vec<(&str, &str)> = via
+        .iter()
+        .map(|t| {
+            let pair = (owner, *t);
+            owner = t;
+            pair
+        })
+        .collect();
+    cache_pairs(p, cache, name, qtype, &pairs, owner);
+}
+
+/// The answer to `name` (type `qtype`) put in `cache`: the CNAME records `pairs` (owner, target) in
+/// that order, wherever their owners are, then an address for `last`.
+fn cache_pairs(
+    p: &Pipeline,
+    cache: &Cache,
+    name: &str,
+    qtype: u16,
+    pairs: &[(&str, &str)],
+    last: &str,
+) {
     let qn = NameBuf::from_presentation(name).unwrap();
     let mut qb = [0u8; 512];
     let qlen = build_query(&mut qb, 7, &qn, qtype, 1, true, Some(EdnsOut::new(1232))).unwrap();
     let q = parse_query(&qb[..qlen]).unwrap();
-    let mut out = [0u8; 4096];
+    let mut out = [0u8; 8192];
     let mut b = telltale_proto::ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
-    let mut owner: Option<NameBuf> = None;
-    for t in via {
-        let target = NameBuf::from_presentation(t).unwrap();
-        b.answer_rdata(owner.as_ref(), rtype::CNAME, 300, target.as_wire())
+    for (owner, target) in pairs {
+        let owner = NameBuf::from_presentation(owner).unwrap();
+        let target = NameBuf::from_presentation(target).unwrap();
+        b.answer_rdata(Some(&owner), rtype::CNAME, 300, target.as_wire())
             .unwrap();
-        owner = Some(target);
     }
     let address: Vec<u8> = if qtype == rtype::AAAA {
         let mut v = vec![0u8; 12];
@@ -869,8 +890,8 @@ fn cache_chain(p: &Pipeline, cache: &Cache, name: &str, qtype: u16, via: &[&str]
     } else {
         CHAIN_IP.to_vec()
     };
-    b.answer_rdata(owner.as_ref(), qtype, 300, &address)
-        .unwrap();
+    let last = NameBuf::from_presentation(last).unwrap();
+    b.answer_rdata(Some(&last), qtype, 300, &address).unwrap();
     let len = b.finish(None).unwrap();
     let view = p
         .current()
@@ -1302,16 +1323,20 @@ fn flt_007_explain_chain_says_why_it_is_empty() {
     let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
     assert!(e.chain.is_empty());
     assert_eq!(e.chain_note.as_deref(), Some("not cached"));
-    // The offline explanation (no cache to read) says so.
+    // The offline explanation (no cache to read, as the command line runs it) is what it was:
+    // no `chain_note`, and its notes do not point to a `chain` it cannot have.
     let e = ask(&p, &sources, ASKED, "10.0.0.9");
     assert!(e.chain.is_empty());
+    assert!(e.chain_note.is_none(), "{:?}", e.chain_note);
     assert!(
-        e.chain_note
-            .as_deref()
-            .unwrap_or("")
-            .contains("running node's cache"),
+        e.notes.iter().all(|n| !n.contains("`chain`")),
         "{:?}",
-        e.chain_note
+        e.notes
+    );
+    assert!(
+        e.notes.iter().any(|n| n.contains("CNAME targets")),
+        "{:?}",
+        e.notes
     );
     // A cached answer with no CNAME.
     cache_chain(&p, &cache, ASKED, rtype::A, &[]);
@@ -1379,6 +1404,12 @@ fn flt_007_explain_chain_cap_keeps_the_blocking_hop() {
             .all(|h| h.outcome == HopOutcome::Resolved)
     );
     assert!(e.summary.contains("n11.example.net"), "{}", e.summary);
+    // Both cuts are said, as the early one below is: how many names, and how many are listed.
+    let said = e.chain_note.as_deref().unwrap_or("");
+    assert!(
+        said.contains("12 names") && said.contains("9 are listed"),
+        "{said}"
+    );
     // The same answer, blocked early: the first eight are listed, with the note.
     let early = "[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"n3.example.net\"\n";
     let (p, sources, cache) = setup_cached(&chain_config(early));
@@ -1402,4 +1433,211 @@ fn flt_007_explain_chain_cap_keeps_the_blocking_hop() {
     let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
     assert_eq!(e.chain.len(), 8);
     assert!(e.chain_note.is_some());
+}
+
+// REQ: FLT-007 (ADR-291) — `cname_block` reads every CNAME record of the answer section, wherever
+// its owner is; so does the walk. A CNAME for a name that is not on the asked name's path still
+// blocks the answer in the pipeline, and is listed (and decided) in the chain.
+#[test]
+fn flt_007_explain_chain_reads_a_cname_off_the_names_path() {
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    let off_path = "elsewhere.example.net";
+    cache_pairs(
+        &p,
+        &cache,
+        ASKED,
+        rtype::A,
+        &[(ASKED, PLAIN), (off_path, LISTED)],
+        PLAIN,
+    );
+    let answer = served_type(&p, ASKED, rtype::A, "10.0.0.9").unwrap();
+    assert!(!contains(&answer, &CHAIN_IP), "the pipeline blocks it");
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert_eq!(
+        (e.chain[1].name.as_str(), e.chain[1].target.as_str()),
+        (off_path, LISTED)
+    );
+    assert_eq!(e.chain[1].outcome, HopOutcome::Blocked);
+    assert!(e.summary.contains(LISTED), "{}", e.summary);
+}
+
+// REQ: FLT-007 (ADR-291) — a CNAME to its own name and two names pointing at each other are
+// listed once each: the walk reads the records, it never follows them.
+#[test]
+fn flt_007_explain_chain_lists_a_self_cname_and_a_loop() {
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_pairs(&p, &cache, ASKED, rtype::A, &[(ASKED, ASKED)], ASKED);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 1, "{:?}", e.chain);
+    assert_eq!(e.chain[0].name, e.chain[0].target);
+    assert_eq!(e.chain[0].outcome, HopOutcome::Resolved);
+
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_pairs(
+        &p,
+        &cache,
+        ASKED,
+        rtype::A,
+        &[(ASKED, PLAIN), (PLAIN, ASKED)],
+        ASKED,
+    );
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert!(e.chain.iter().all(|h| h.outcome == HopOutcome::Resolved));
+}
+
+/// A resource record of class IN, TTL 300, as bytes: `owner` is already encoded (a name or a pointer).
+fn raw_record(owner: &[u8], qtype: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut v = owner.to_vec();
+    v.extend_from_slice(&qtype.to_be_bytes());
+    v.extend_from_slice(&[0, 1, 0, 0, 1, 0x2c]);
+    v.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+    v.extend_from_slice(rdata);
+    v
+}
+
+/// A response for `app.example.org A` claiming `answers` records, then `body` (its records, which
+/// start at offset 33; `app.example.org` is at 12 and `example.org` at 16).
+fn raw_wire(answers: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![0, 7, 0x81, 0x80, 0, 1];
+    v.extend_from_slice(&answers.to_be_bytes());
+    v.extend_from_slice(&[0, 0, 0, 0]);
+    v.extend_from_slice(b"\x03app\x07example\x03org\x00");
+    v.extend_from_slice(&[0, 1, 0, 1]);
+    v.extend_from_slice(body);
+    v
+}
+
+/// Explains `ASKED` with the answer `wire` as the cached one.
+fn ask_wire(p: &Pipeline, sources: &HashMap<String, Vec<u8>>, wire: &[u8]) -> Explanation {
+    let req = Request {
+        name: ASKED,
+        qtype: rtype::A,
+        client: "10.0.0.9".parse().unwrap(),
+        mac: None,
+        client_id: None,
+        site: None,
+    };
+    explain_pipeline(p, &req, |n| sources.get(n).cloned(), &|_| {
+        CachedAnswer::Wire(wire.to_vec())
+    })
+    .unwrap()
+}
+
+// REQ: FLT-007 (ADR-291) — names in compressed form (the owner a pointer to the question, a
+// target that ends in a pointer, an owner that points into an earlier record) are read as the
+// pipeline reads them.
+#[test]
+fn flt_007_explain_chain_reads_compressed_names() {
+    let block = "[[rule]]\nid = \"qe\"\naction = \"block\"\ndomain = \"edge.example.org\"\n";
+    let (p, sources, _cache) = setup_cached(&chain_config(block));
+    // Record 1 at 33: app.example.org -> cdn.<example.org>, its rdata at 45.
+    let first = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x03cdn\xC0\x10");
+    assert_eq!(33 + first.len() - 6, 45);
+    // Record 2: <cdn.example.org> (a pointer to the rdata above) -> edge.<example.org>.
+    let second = raw_record(&[0xC0, 0x2D], rtype::CNAME, b"\x04edge\xC0\x10");
+    let wire = raw_wire(2, &[first, second].concat());
+    let e = ask_wire(&p, &sources, &wire);
+    assert_eq!(e.chain.len(), 2, "{:?}", e.chain);
+    assert_eq!(
+        (e.chain[0].name.as_str(), e.chain[0].target.as_str()),
+        (ASKED, "cdn.example.org")
+    );
+    assert_eq!(
+        (e.chain[1].name.as_str(), e.chain[1].target.as_str()),
+        ("cdn.example.org", "edge.example.org")
+    );
+    assert_eq!(e.chain[1].outcome, HopOutcome::Blocked, "{:?}", e.chain);
+}
+
+// REQ: FLT-007 (ADR-291) — a cached answer that is cut short, or whose names are broken, never
+// panics or hangs: a short one can't be read (and says so, apart from "no CNAME"), a cut one lists
+// the names before the cut and says it was cut, a name that points to itself is left out.
+#[test]
+fn flt_007_explain_chain_survives_a_malformed_answer() {
+    let (p, sources, _cache) = setup_cached(&chain_config(""));
+    // Shorter than a header: not an answer.
+    for wire in [&[][..], &[1, 2, 3][..]] {
+        let e = ask_wire(&p, &sources, wire);
+        assert!(e.chain.is_empty(), "{:?}", e.chain);
+        let note = e.chain_note.as_deref().unwrap_or("");
+        assert!(note.contains("can't be read"), "{note}");
+    }
+    // A header that counts records the message doesn't have, after a question that is cut.
+    let header_only = raw_wire(3, &[]);
+    let e = ask_wire(&p, &sources, &header_only[..20]);
+    assert!(e.chain.is_empty());
+    assert!(
+        e.chain_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("can't be read")
+    );
+    // One whole record, then half of a second.
+    let first = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x03cdn\xC0\x10");
+    let second = raw_record(&[0xC0, 0x0C], rtype::CNAME, b"\x04edge\xC0\x10");
+    let wire = raw_wire(2, &[first.clone(), second[..7].to_vec()].concat());
+    let e = ask_wire(&p, &sources, &wire);
+    assert_eq!(e.chain.len(), 1, "{:?}", e.chain);
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("cut short"),
+        "{:?}",
+        e.chain_note
+    );
+    // A target that is a pointer to itself (offset 45): not a name; the record is left out.
+    let looped = raw_record(&[0xC0, 0x0C], rtype::CNAME, &[0xC0, 0x2D]);
+    let e = ask_wire(&p, &sources, &raw_wire(1, &looped));
+    assert!(e.chain.is_empty(), "{:?}", e.chain);
+    assert!(
+        e.chain_note.as_deref().unwrap_or("").contains("no CNAME"),
+        "{:?}",
+        e.chain_note
+    );
+}
+
+// REQ: FLT-007 (ADR-291) — more CNAME records than the pipeline-sized cap are decided up to the
+// cap and the note says so; the first eight are listed.
+#[test]
+fn flt_007_explain_chain_stops_at_the_record_cap() {
+    let names: Vec<String> = (1..=70).map(|i| format!("n{i}.example.net")).collect();
+    let via: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (p, sources, cache) = setup_cached(&chain_config(""));
+    cache_chain(&p, &cache, ASKED, rtype::A, &via);
+    let e = ask_chain(&p, &sources, &cache, ASKED, rtype::A, "10.0.0.9");
+    assert_eq!(e.chain.len(), 8, "{:?}", e.chain);
+    let note = e.chain_note.as_deref().unwrap_or("");
+    assert!(note.contains("64 names"), "{note}");
+    assert!(note.contains("more than 64 CNAME records"), "{note}");
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — the explanation asks for the cached answer of the route that
+// would answer the client (its view), not of any route: a name routed to another upstream group
+// has another view than one that is not.
+#[test]
+fn flt_007_explain_asks_for_the_answer_of_the_clients_route() {
+    let routed = "[[route]]\nmatch_suffix = [\"lan.example.org\"]\nupstream_group = \"lan\"\n";
+    let (p, sources, _cache) = setup_cached(&chain_config(routed));
+    let seen = std::cell::Cell::new(None);
+    let ask = |name: &str| {
+        seen.set(None);
+        let req = Request {
+            name,
+            qtype: rtype::A,
+            client: "10.0.0.9".parse().unwrap(),
+            mac: None,
+            client_id: None,
+            site: None,
+        };
+        explain_pipeline(&p, &req, |n| sources.get(n).cloned(), &|view| {
+            seen.set(Some(view));
+            CachedAnswer::Unavailable("not here".into())
+        })
+        .unwrap();
+        seen.get()
+    };
+    let default = ask(ASKED);
+    let lan = ask("app.lan.example.org");
+    assert_eq!(default, Some(Some(0)));
+    assert!(matches!(lan, Some(Some(v)) if v != 0), "{lan:?}");
 }

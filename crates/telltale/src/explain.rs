@@ -253,11 +253,12 @@ pub(crate) fn explain(
     req: &Request<'_>,
     source: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<Explanation, String> {
-    explain_with(st, req, source, &|_| {
-        CachedAnswer::Unavailable(
-            "the names an answer points to are read from a running node's cache: ask the server (GET /api/v1/explain or the web UI)".into(),
-        )
-    })
+    let mut e = explain_with(st, req, source, &|_| {
+        CachedAnswer::Unavailable("there is no cache to read here".into())
+    })?;
+    // What this says is for a running node; the command line's output stays as it was.
+    e.chain_note = None;
+    Ok(e)
 }
 
 /// [`explain`], with the cached answer of the explained name read through `cached` for the names
@@ -603,10 +604,11 @@ fn explain_steps(
         fill_chain(&mut e, &cx, answer, source);
     }
     if st.filter.is_some() {
-        e.notes.push(
-            "CNAME targets in the upstream answer are checked too (FLT-007); the names this node's cached answer points to are in `chain`, and any target can be explained by its name"
-                .into(),
-        );
+        e.notes.push(if e.chain.is_empty() {
+            "CNAME targets in the upstream answer are checked too (FLT-007); any target can be explained by its name".into()
+        } else {
+            "CNAME targets in the upstream answer are checked too (FLT-007); the names this node's cached answer points to are in `chain`, and any target can be explained by its name".into()
+        });
     }
     Ok(e)
 }
@@ -633,6 +635,8 @@ struct ChainWalk {
     blocked: Option<(usize, String)>,
     /// The answer has more CNAME records than are decided.
     more: bool,
+    /// The answer could not be read, or only up to a point.
+    unreadable: bool,
 }
 
 /// REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — fills `e.chain` (and says in the summary
@@ -653,8 +657,11 @@ fn fill_chain(
     };
     let walk = walk_chain(cx, &wire, source);
     if walk.hops.is_empty() {
-        e.chain_note =
-            Some("the cached answer has no CNAME records, so it points to no other names".into());
+        e.chain_note = Some(if walk.unreadable {
+            "the cached answer can't be read, so the names it points to are not shown".into()
+        } else {
+            "the cached answer has no CNAME records, so it points to no other names".into()
+        });
         return;
     }
     if let Some((i, what)) = &walk.blocked
@@ -695,6 +702,12 @@ fn fill_chain(
                     }
                 }
                 hops.push(blocking);
+                if hops.len() < total {
+                    notes.push(format!(
+                        "the answer points to {total} names; {} are listed, up to the blocked one",
+                        hops.len()
+                    ));
+                }
             }
             _ => {
                 hops.truncate(MAX_CHAIN_SHOWN);
@@ -703,6 +716,11 @@ fn fill_chain(
                 ));
             }
         }
+    }
+    if walk.unreadable {
+        notes.push(
+            "the cached answer is cut short: only the names before the cut are listed".into(),
+        );
     }
     if walk.more {
         notes.push(format!(
@@ -730,6 +748,7 @@ fn walk_chain(
     const PAUSED: &str = "blocking is paused for this group";
     let mut out = ChainWalk::default();
     let Ok(iter) = records(wire) else {
+        out.unreadable = true;
         return out;
     };
     let mut owner = NameBuf::default();
@@ -737,7 +756,11 @@ fn walk_chain(
     let mut scratch = Scratch::default();
     // Why the names from here on are not decided.
     let mut stopped: Option<&'static str> = None;
-    for r in iter.flatten() {
+    for r in iter {
+        let Ok(r) = r else {
+            out.unreadable = true;
+            break;
+        };
         if r.section != Section::Answer || r.rtype != rtype::CNAME {
             continue;
         }

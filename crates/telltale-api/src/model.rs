@@ -718,7 +718,7 @@ pub struct Explanation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain: Vec<ExplainChainHop>,
     /// REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
-    /// this node, an expired one, a name hidden by the query-log privacy level, an outcome that
+    /// this node, one that is no longer fresh, a name hidden by the query-log privacy level, an outcome that
     /// isn't an upstream answer, or no CNAME in the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_note: Option<String>,

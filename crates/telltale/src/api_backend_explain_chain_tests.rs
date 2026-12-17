@@ -1,6 +1,6 @@
 // REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — `GET /api/v1/explain` lists the names the
 // answer cached on this node points to (`chain`) and says why it can't (`chainNote`): no cached
-// answer, an expired one, and a query-log privacy level that hashes names. Driven through the real
+// answer, a stale one, and a query-log privacy level that hashes names. Driven through the real
 // routes, sign-in and backend (the harness of `local_access_tests`); the answer is put in the node's
 // cache as an upstream would have answered. No list is loaded, so no name here is blocked: that is
 // decided and tested in `explain/tests.rs`, against the pipeline.
@@ -33,9 +33,19 @@ fn node(privacy_level: u8) -> Node {
 /// Caches `app.example.org A` answered through the CNAME records `via`, as an upstream did `age`
 /// ago, with a TTL of 300 seconds.
 fn cache_chain(n: &Node, via: &[&str], age: Duration) {
+    cache_answer(n, via, [203, 0, 113, 9], 0, false, age);
+}
+
+/// [`cache_chain`] for the routing view `view`, as asked with the DO flag when `dnssec_ok`, ending
+/// in the address `ip`.
+fn cache_answer(n: &Node, via: &[&str], ip: [u8; 4], view: u16, dnssec_ok: bool, age: Duration) {
     let qn = NameBuf::from_presentation("app.example.org").unwrap();
     let mut qb = [0u8; 512];
-    let qlen = build_query(&mut qb, 7, &qn, rtype::A, 1, true, Some(EdnsOut::new(1232))).unwrap();
+    let edns = EdnsOut {
+        dnssec_ok,
+        ..EdnsOut::new(1232)
+    };
+    let qlen = build_query(&mut qb, 7, &qn, rtype::A, 1, true, Some(edns)).unwrap();
     let q = parse_query(&qb[..qlen]).unwrap();
     let mut out = [0u8; 2048];
     let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
@@ -46,10 +56,10 @@ fn cache_chain(n: &Node, via: &[&str], age: Duration) {
             .unwrap();
         owner = Some(target);
     }
-    b.answer_rdata(owner.as_ref(), rtype::A, 300, &[203, 0, 113, 9])
-        .unwrap();
+    b.answer_rdata(owner.as_ref(), rtype::A, 300, &ip).unwrap();
     let len = b.finish(None).unwrap();
-    let key = telltale_cache::CacheKey::new(&q, n.src.pipeline.name_hash(qn.as_wire()).unwrap(), 0);
+    let key =
+        telltale_cache::CacheKey::new(&q, n.src.pipeline.name_hash(qn.as_wire()).unwrap(), view);
     let at = Instant::now().checked_sub(age).unwrap();
     n.src.cache.insert(&key, &q, &out[..len], at).unwrap();
 }
@@ -83,7 +93,7 @@ async fn flt_007_explain_api_lists_the_cached_chain() {
     assert_eq!(v["records"].as_array().map(Vec::len), Some(3), "{v}");
 }
 
-/// REQ: FLT-007, FLT-013 — an expired cached answer is not read: the note says to ask again.
+/// REQ: FLT-007, FLT-013 — a cached answer that is no longer fresh is not read (the pipeline may still serve it stale): the note says so and to ask again.
 #[tokio::test]
 async fn flt_007_explain_api_does_not_read_an_expired_answer() {
     let n = node(0);
@@ -92,7 +102,10 @@ async fn flt_007_explain_api_does_not_read_an_expired_answer() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v.get("chain").is_none(), "{v}");
     assert!(
-        v["chainNote"].as_str().unwrap_or("").contains("expired"),
+        v["chainNote"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no longer fresh"),
         "{v}"
     );
 }
@@ -115,4 +128,62 @@ async fn flt_007_explain_api_chain_is_hidden_where_names_are_hashed() {
             );
         }
     }
+}
+
+/// A backend over the node's own sources.
+fn backend(n: &Node) -> super::ApiBackend {
+    super::ApiBackend {
+        src: std::sync::Arc::clone(&n.src),
+    }
+}
+
+// REQ: FLT-007, FLT-013 (ADR-291) — of the answers cached for one name and type, the explanation
+// reads the one for the client's routing view without DO or CD, else any one without them, else
+// any: for its answer records (`explain_records`) and for the names it points to.
+#[tokio::test]
+async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
+    use crate::explain::Outcome;
+    let n = node(0);
+    cache_answer(&n, &[], [203, 0, 113, 10], 0, false, Duration::ZERO);
+    cache_answer(&n, &[], [203, 0, 113, 11], 1, false, Duration::ZERO);
+    cache_answer(&n, &[], [203, 0, 113, 12], 0, true, Duration::ZERO);
+    let b = backend(&n);
+    let name = NameBuf::from_presentation("app.example.org").unwrap();
+    let pick = |view: Option<u16>| {
+        let (e, _) = b.explain_cached(&name, rtype::A, view).unwrap();
+        (e.view, e.dnssec_ok)
+    };
+    // The client's view first (never the DO one), another view's plain entry before a DO one.
+    assert_eq!(pick(Some(1)), (1, false));
+    assert_eq!(pick(Some(0)), (0, false));
+    assert!(!pick(None).1);
+    assert!(
+        !pick(Some(9)).1,
+        "a view nothing is cached for: a plain entry"
+    );
+    // The answer records follow the same entry.
+    let address = |view: Option<u16>| {
+        let records = b.explain_records("app.example.org", rtype::A, Outcome::Resolved, &[], view);
+        records
+            .iter()
+            .find(|r| r.rtype == "A")
+            .map(|r| r.value.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(address(Some(1)), "203.0.113.11");
+    assert_eq!(address(Some(0)), "203.0.113.10");
+
+    // Only an answer cached for DO: still read, for want of another.
+    let only_do = node(0);
+    cache_answer(&only_do, &[], [203, 0, 113, 12], 0, true, Duration::ZERO);
+    let (e, _) = backend(&only_do)
+        .explain_cached(&name, rtype::A, Some(0))
+        .unwrap();
+    assert!(e.dnssec_ok);
+    // The wrong type is never read.
+    assert!(
+        backend(&only_do)
+            .explain_cached(&name, rtype::AAAA, Some(0))
+            .is_none()
+    );
 }

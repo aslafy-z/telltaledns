@@ -1624,7 +1624,8 @@ impl ApiBackend {
 
     /// REQ: FLT-007, FLT-013 (ADR-291) — the cached answer an explanation reads the names it
     /// points to from, or why there is none: this node's cache only (a cluster's other nodes
-    /// may hold other answers), not at a privacy level that hides names, not an expired one.
+    /// may hold other answers), not at a privacy level that hides names, and only a fresh one (a
+    /// stale answer the pipeline may still serve is not read).
     fn explain_chain_source(
         &self,
         name: &str,
@@ -1646,7 +1647,7 @@ impl ApiBackend {
                 "this node has no cached answer for this name and type (not asked here yet, or evicted): query the name again, then explain it".into(),
             ),
             Some((e, _)) if e.age_secs >= e.ttl => CachedAnswer::Unavailable(
-                "the cached answer on this node has expired: query the name again, then explain it".into(),
+                "the cached answer on this node is no longer fresh, and Explain reads only fresh answers (a block can still apply to a stale answer while it is being served): query the name again, then explain it".into(),
             ),
             Some((_, wire)) => CachedAnswer::Wire(wire),
         }
