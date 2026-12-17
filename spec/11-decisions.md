@@ -3413,7 +3413,7 @@ _Amended by ADR-254: `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}`
 - **`GET /api/v1/clients/identities`** (every device seen, federated and merged) is added next to `GET /api/v1/clients/{id}/identity`: the "seen this hour" table and the Advanced dashboard's "Devices by type" need identities for unnamed devices, which `GET /api/v1/clients` (named devices) doesn't list. Agent scope `analytics:read`.
 - **Devices seen:** the aggregator's per-client top domains (this hour and the last), its top clients, and the router and mDNS leases; at most 8 query-log reads per pass for devices without domains, each refreshed after 6 hours. Per device at most 20 domains of at most 40 bytes (≤ 1 KiB, tested).
 - **`devices.json`** is written hourly and at shutdown (atomically), not on every pass, to spare SD cards.
-- **The OUI table** is 643 KB raw, 383 KB gzipped (25,439 vendors, 6,628 MA-M and 40,316 MA-L prefixes; vendor names normalized and capped at 32 bytes), a little over the ~300 KiB estimate.
+- **The OUI table** is 472 KB raw, 272 KB gzipped (25,439 vendors, 6,628 MA-M and 40,316 MA-L prefixes; vendor names normalized and capped at 32 bytes), under the ~300 KiB estimate. *Amended by ADR-289 (Proposed):* it was first written as fixed-size entries and a flat name list (643 KB raw, 383 KB gzipped); the block-indexed, delta-coded layout `TTOUI2` holds the same entries and vendor strings in 472 KB.
 **Consequences:** about 300 KiB of compressed data in the binary (measured before merge against the 15 MiB image gate). Devices behind a NAT or a Kubernetes LB without client IPs score as one. Signatures are a maintenance commitment; the catalog is deliberately small (common home devices) and ships in v1 so the owner's own network can test it (owner 2026-10-09). No "not this" feedback beyond the override in v1.
 
 ## ADR-116 — Staged rollouts: targeted delivery of canary versions, a guard from heartbeats, and pins instead of rewinds (Proposed)
@@ -6400,6 +6400,7 @@ REQ: API-002, API-005, OPS-005.
 **Consequences:**
 - About 0.18 MiB (16.25 less 16.07) is left on amd64, the tightest architecture: less than one feature.
 - The next change of that size needs E first, or another decision.
+- *Amended by ADR-289 (Proposed):* the MAC vendor table's new layout gives back about 0.10 MiB of that room on amd64 (the size proxy: 108,518 B).
 
 REQ: NFR-001, OPS-001.
 
@@ -6476,3 +6477,31 @@ REQ: OPS-005, API-014.
 - Follow-up not done: a restart that failed is not told apart from one that worked (ADR-182's `MainPID` follow-up); the page can only warn when the version still differs.
 
 REQ: OPS-014, OPS-004, API-012.
+
+
+## ADR-289 — The embedded MAC vendor table uses a block-indexed, delta-coded layout (TTOUI2) (Proposed)
+
+**Context:** NFR-001, OPS-001, OBS-025, ADR-117, ADR-285. ADR-285 raised the image gate to 16.25 MiB and left about 0.10 MiB of room on amd64 (the full gate's size proxy at `f9a16b6d`: 16,448,306 B). The MAC vendor table is the largest single piece of data in the binary: `presets/oui.bin` was 643,361 B raw and about 380 KB gzipped. Its layout was plain: fixed-size entries (6 B for a 28-bit prefix, 5 B for a 24-bit one, in prefix order, so neighbouring keys differ in a few low bits that the entries repeat in full) and a flat list of 25,439 vendor names (about 62 % of the file; neighbouring names in the sorted list share long prefixes). At start the reader also built a `Vec<&str>` of every name (407 KB resident for the life of the process).
+
+**Decision:**
+1. **Format `TTOUI2`.** A 36-byte header (counts, block sizes, section lengths), then the vendor names front-coded in blocks of 64 (each name stores the number of bytes it shares with the previous one and the rest, with an anchor per block), and for each registry (MA-M, MA-L) a directory of the first prefix of every block of 128 entries, a stream of LEB128 deltas for the other prefixes of a block, and one `u16` vendor index per entry. The layout is described in the header of `presets/build-oui.py`; the reader is `crates/telltale/src/identify/oui.rs`. Integers are little-endian and read with `from_le_bytes` (no alignment assumption), with checked arithmetic on every offset (armv7). The block sizes are in the header, so the builder can write tiny blocks for tests (`--block 2 --name-block 2`).
+2. **No behaviour change.** The vendor strings are byte-identical, the lookup rules are the old ones (a private, locally administered address has no vendor; the 28-bit entry wins over the 24-bit one; a vendor index past the table's vendors means no vendor), and the data is the IEEE registry snapshot of 2026-10-09 as before. `lookup` returns `Option<String>`, built from the one name it decodes (the caller kept an owned `String` already); the vendor `Vec` is gone.
+3. **The content digest is the contract.** The canonical dump of the old table (every MA-M entry in prefix order, then every MA-L entry in prefix order, one line `M %07X name` or `L %06X name` each; 46,944 lines, 1,137,023 bytes) has the sha256 `19f0e76d36093294682c063b71994056e86c2095320a5b4cf6f18096ddd498ed`; the new table's dump is equal. `presets/testdata/oui-golden.digest` holds the blake3 of the dump (and that sha256, which `python3 presets/build-oui.py --dump | sha256sum` reproduces). The 18 MA-L entries with the private bit set stay in the table and the dump, although no lookup reaches them. Tests (`obs_025_oui_*`) check the digest, the lookup of every entry (a full MAC under it, its two neighbours, so every block's first and last entry) against a model of the old rules, every name from its anchor, 200,000 pseudo-random MACs, and the full-MAC cases of `presets/testdata/oui-golden.tsv` written from the old table.
+4. **A table the reader does not understand means "no vendor".** An unknown magic (the old `TTOUI1` too), sizes that do not add up, a directory out of order, or a step of a lookup that finds the stream, a name or a vendor index inconsistent, gives no vendor for every address and `stats()` of zero; there is no error path and no panic (a test changes bytes all over a copy of the table). A bad table is a build error that the tests catch; at run time it only shows as devices without a vendor name.
+5. **The builder checks itself.** `presets/build-oui.py` decodes what it wrote and refuses output that does not read back to its input; it refuses more than 65,535 vendors, a NUL or an empty name, a name over 32 bytes, a prefix beyond its width and a block size that is not a power of two. The CSV normalisation (`short()`, the 32-byte cap) is unchanged. `--dump` prints the canonical dump. The test CSVs cover a non-ASCII name, a name cut at a UTF-8 boundary, a vendor shared by MA-L and MA-M, an MA-M block under an MA-L parent and several blocks of two entries.
+6. **The data is not refreshed here.** A newer IEEE snapshot is a separate change.
+
+**Alternatives:**
+- **Compress the whole table and decompress it at start:** not taken; it needs a decompressor in the binary and keeps all 643 KB resident, for a saving the layout gets without either.
+- **Delta-code the prefixes only and keep the flat name list:** not taken; the names are the larger part of the file and share long prefixes.
+- **Drop MA-M or the rarest vendors:** not taken; it changes answers.
+- **Build a `Vec<&str>` of the names at start (as before):** not taken; 407 KB resident to save a few microseconds per lookup that happen once per device per pass.
+
+**Consequences:**
+- The table is 472,246 B raw and 271,507 B gzipped (643,361 and about 380 KB before). The full gate's size proxy (stripped release binary, `gzip -9`, the same VM and toolchain) went from 16,448,306 B to 16,339,788 B: 108,518 B (0.10 MiB) smaller.
+- A lookup walks at most 127 deltas and 63 names and builds one string: about 0.9 microseconds in a release build, against about 0.2 microseconds for the old binary search; a 1,024-device identify pass takes 9.4 ms in a release build, as before (budget 50 ms). Nothing on the DNS path uses it.
+- The 407 KB `Vec<&str>` is not built any more.
+- The git history grows by about 270 KB (the new file, compressed; the old one stays in history). `presets/oui.bin` is marked `-text` in `.gitattributes`.
+- Amends the OUI-table sentence of ADR-117 (Proposed).
+
+REQ: OBS-025, NFR-001, OPS-001.
