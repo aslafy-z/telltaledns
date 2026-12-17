@@ -19,9 +19,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed=build.rs");
 
-    let raw = std::fs::read(&source)?;
+    let raw =
+        std::fs::read(&source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
     let mut compressor = zstd::bulk::Compressor::new(LEVEL)?;
     compressor.include_checksum(true)?;
+    compressor.include_contentsize(true)?;
     let packed = compressor.compress(&raw)?;
 
     let back = zstd::bulk::decompress(&packed, raw.len())?;
