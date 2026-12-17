@@ -2481,13 +2481,175 @@ fn api_001_committed_openapi_matches_the_code() {
     );
 }
 
-/// REQ: API-001, NFR-001 (ADR-168) — `GET /api/v1/openapi.json` serves the committed file, byte
-/// for byte (the document is compiled in from it, not generated while running).
+/// The committed document, as the file holds it.
+fn committed_openapi() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/openapi.json");
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// REQ: API-001, NFR-001 (ADR-168, ADR-290) — `GET /api/v1/openapi.json` serves the committed file
+/// byte for byte (the document is compiled in, compressed, from it, not generated while running).
+/// This also proves that `build.rs` compressed the current file.
 #[test]
 fn api_001_the_served_openapi_is_the_committed_file() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/openapi.json");
-    let committed = std::fs::read_to_string(path).unwrap();
-    assert_eq!(openapi_document().to_owned() + "\n", committed);
+    let committed = committed_openapi();
+    let doc = openapi_document().unwrap();
+    assert_eq!(doc.as_ref().as_ref(), committed.trim_end().as_bytes());
+    assert!(committed.ends_with("}\n"), "the file ends with one newline");
+}
+
+/// REQ: API-001, NFR-001 (ADR-290) — over HTTP the body is the committed file without its final
+/// newline, with the same type as before and a known length (so the connection sends
+/// `Content-Length`).
+#[tokio::test]
+async fn api_001_the_openapi_route_serves_the_committed_bytes() {
+    use axum::body::HttpBody;
+    let (app, _) = app();
+    let req = Request::get("/api/v1/openapi.json")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    let committed = committed_openapi();
+    let expected = committed.trim_end().as_bytes();
+    assert_eq!(resp.body().size_hint().exact(), Some(expected.len() as u64));
+    let body = axum::body::to_bytes(resp.into_body(), 4 << 20)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), expected);
+}
+
+/// REQ: API-001, NFR-001 (ADR-290) — requests that overlap all get the whole document.
+#[tokio::test]
+async fn api_001_overlapping_openapi_requests_all_succeed() {
+    let (app, _) = app();
+    let one = || async {
+        let req = Request::get("/api/v1/openapi.json")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 4 << 20)
+            .await
+            .unwrap();
+        (status, body)
+    };
+    let (a, b, c) = tokio::join!(one(), one(), one());
+    let committed = committed_openapi();
+    for (status, body) in [a, b, c] {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), committed.trim_end().as_bytes());
+    }
+}
+
+/// REQ: NFR-001 (ADR-290) — the embedded blob is a small fraction of the file and records the
+/// file's length; a flipped byte is refused (the frame carries a checksum).
+#[test]
+fn api_001_the_embedded_openapi_is_small_and_records_its_size() {
+    let raw = committed_openapi().len();
+    assert!(
+        OPENAPI_ZST.len() * 5 < raw,
+        "the embedded blob is {} B for a {raw} B document: it should stay under 20 %",
+        OPENAPI_ZST.len()
+    );
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(OPENAPI_ZST).unwrap(),
+        Some(raw as u64)
+    );
+    assert!(
+        raw <= OPENAPI_MAX_BYTES,
+        "the document outgrew the decoder's limit"
+    );
+    let mut flipped = OPENAPI_ZST.to_vec();
+    let at = flipped.len() / 2;
+    flipped[at] ^= 0x55;
+    assert!(decode_openapi(&flipped).is_none());
+}
+
+/// REQ: NFR-001 (ADR-290) — a frame that cannot be decoded gives `None`, never a panic or a
+/// partial document.
+#[test]
+fn api_001_a_bad_openapi_frame_decodes_to_nothing() {
+    assert!(decode_openapi(b"").is_none());
+    assert!(decode_openapi(b"this is not a zstd frame").is_none());
+    // The header is fine; the data is cut short.
+    assert!(decode_openapi(&OPENAPI_ZST[..OPENAPI_ZST.len() / 2]).is_none());
+    // A frame that claims more than the limit is refused (this one is 5 MiB of zeros, a few bytes).
+    let big = zstd::bulk::compress(&vec![0u8; OPENAPI_MAX_BYTES + (1 << 20)], 3).unwrap();
+    assert!(decode_openapi(&big).is_none());
+    // A frame that does not say how long its content is.
+    // (an empty frame whose header leaves the size out: magic, flags, window, one empty last block)
+    let streamed = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00, 0x00];
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&streamed).unwrap(),
+        None
+    );
+    assert!(decode_openapi(&streamed).is_none());
+    // Text that is not UTF-8.
+    let binary = zstd::bulk::compress(&[0xff, 0xfe, 0x00], 3).unwrap();
+    assert!(decode_openapi(&binary).is_none());
+}
+
+/// REQ: API-001 (ADR-290) — the decoder drops trailing whitespace as `trim_end` did.
+#[test]
+fn api_001_the_decoded_openapi_drops_trailing_whitespace() {
+    let frame = zstd::bulk::compress(b"{\"a\": 1}\n \t\r\n", 3).unwrap();
+    let doc = decode_openapi(&frame).unwrap();
+    assert_eq!(doc.as_ref(), b"{\"a\": 1}");
+}
+
+/// REQ: NFR-001 (ADR-290) — overlapping users share one copy; once the last one drops it, the
+/// text is freed and the next request decodes again; a failed decode leaves nothing behind; a
+/// poisoned lock does not stop the route.
+#[test]
+fn api_001_the_decoded_openapi_is_shared_and_freed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let slot = Mutex::new(Weak::new());
+    let decodes = AtomicUsize::new(0);
+    let decode = || {
+        decodes.fetch_add(1, Ordering::SeqCst);
+        Some(OpenapiDoc(b"{}".to_vec()))
+    };
+    let first = shared_openapi(&slot, decode).unwrap();
+    let second = shared_openapi(&slot, decode).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(decodes.load(Ordering::SeqCst), 1);
+    let weak = Arc::downgrade(&first);
+    drop((first, second));
+    assert_eq!(weak.strong_count(), 0, "nothing keeps the decoded text");
+    let third = shared_openapi(&slot, decode).unwrap();
+    assert_eq!(decodes.load(Ordering::SeqCst), 2);
+    drop(third);
+
+    let failing = Mutex::new(Weak::new());
+    assert!(shared_openapi(&failing, || None).is_none());
+    assert!(shared_openapi(&failing, decode).is_some());
+
+    let poisoned = std::sync::Arc::new(Mutex::new(Weak::new()));
+    let p2 = Arc::clone(&poisoned);
+    let _ = std::thread::spawn(move || {
+        let _held = p2.lock().unwrap();
+        std::panic::resume_unwind(Box::new("poison the lock"));
+    })
+    .join();
+    assert!(poisoned.is_poisoned());
+    assert!(shared_openapi(&poisoned, decode).is_some());
+}
+
+/// REQ: API-001, NFR-001 (ADR-290) — when the document cannot be loaded the route answers 500
+/// with a problem document, not an empty 200.
+#[tokio::test]
+async fn api_001_an_unusable_openapi_is_a_500_problem() {
+    let resp = openapi_response(|| None).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "application/problem+json"
+    );
 }
 
 /// API-003 over HTTP: setup, sign-in with cookie + CSRF, tokens, roles, sign-out.

@@ -50,7 +50,7 @@ pub mod update_api;
 pub mod vqlog;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::Router;
 use axum::extract::{Query, State};
@@ -1757,13 +1757,98 @@ impl utoipa::Modify for Security {
     }
 }
 
+/// The committed `docs/api/openapi.json`, zstd-compressed by `build.rs` (ADR-290): a one-megabyte,
+/// very repetitive text that is about 7 % of its size here. The frame records the content size and
+/// a checksum.
+static OPENAPI_ZST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json.zst"));
+
+/// The largest document the decoder accepts (the file is about 1 MB). A frame that claims more is
+/// refused before anything is allocated.
+const OPENAPI_MAX_BYTES: usize = 4 << 20;
+
+/// The decoded document: the bytes of `docs/api/openapi.json` without trailing whitespace.
+pub(crate) struct OpenapiDoc(Vec<u8>);
+
+impl AsRef<[u8]> for OpenapiDoc {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A response body that keeps one shared copy of the document alive until the last response drops.
+struct SharedDoc(Arc<OpenapiDoc>);
+
+impl AsRef<[u8]> for SharedDoc {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
+/// Decodes the compressed document: refuses a frame with no content size, a size over
+/// [`OPENAPI_MAX_BYTES`], a failed decompression or checksum, a length other than the recorded
+/// one, and text that is not UTF-8. Every failure is logged once and answered with `None`.
+fn decode_openapi(frame: &[u8]) -> Option<OpenapiDoc> {
+    let fail = |why: &str| {
+        tracing::error!("the embedded OpenAPI document cannot be decoded: {why}");
+        None
+    };
+    let size = match zstd::zstd_safe::get_frame_content_size(frame) {
+        Ok(Some(n)) => n,
+        Ok(None) => return fail("the frame records no content size"),
+        Err(_) => return fail("the frame header is not readable"),
+    };
+    let Some(size) = usize::try_from(size)
+        .ok()
+        .filter(|n| *n <= OPENAPI_MAX_BYTES)
+    else {
+        return fail("the recorded size is over the limit");
+    };
+    let mut bytes = match zstd::bulk::decompress(frame, size) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("decompression failed: {e}")),
+    };
+    if bytes.len() != size {
+        return fail("the length differs from the recorded size");
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return fail("the text is not UTF-8");
+    };
+    let kept = text.trim_end().len();
+    bytes.truncate(kept);
+    Some(OpenapiDoc(bytes))
+}
+
+/// The one live copy of the document, if a response still holds it. A weak reference: the
+/// decoded text (about 1 MB) is freed as soon as the last response using it is dropped, so
+/// nothing stays resident between requests (the idle budget is spec/00 §NFR-001).
+static OPENAPI_COPY: Mutex<Weak<OpenapiDoc>> = Mutex::new(Weak::new());
+
 /// The document as pretty JSON, what `GET /api/v1/openapi.json` serves. REQ: API-001, NFR-001
-/// (ADR-168) — it is the committed `docs/api/openapi.json`, compiled in, and not built from
-/// [`ApiDoc`] while running: building it linked utoipa's whole document builder (about 0.6 MiB
-/// of the compressed image) and made a 677 KB document on every request. The test
-/// `api_001_committed_openapi_matches_the_code` keeps the file equal to what the code generates.
-pub fn openapi_document() -> &'static str {
-    include_str!("../../../docs/api/openapi.json").trim_end()
+/// (ADR-168, ADR-290) — it is the committed `docs/api/openapi.json`, compiled in compressed and
+/// decoded when asked for, and not built from [`ApiDoc`] while running: building it linked
+/// utoipa's whole document builder (about 0.6 MiB of the compressed image) and made a 677 KB
+/// document on every request. The test `api_001_committed_openapi_matches_the_code` keeps the
+/// file equal to what the code generates.
+///
+/// Requests that overlap share one decoded copy: the lock is held across the decode, so a burst
+/// decodes once. Blocking; call it from a blocking task. `None` when the embedded frame is
+/// unusable (logged).
+pub(crate) fn openapi_document() -> Option<Arc<OpenapiDoc>> {
+    shared_openapi(&OPENAPI_COPY, || decode_openapi(OPENAPI_ZST))
+}
+
+/// [`openapi_document`] over any slot and decoder (tests).
+fn shared_openapi(
+    slot: &Mutex<Weak<OpenapiDoc>>,
+    decode: impl FnOnce() -> Option<OpenapiDoc>,
+) -> Option<Arc<OpenapiDoc>> {
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(live) = slot.upgrade() {
+        return Some(live);
+    }
+    let fresh = Arc::new(decode()?);
+    *slot = Arc::downgrade(&fresh);
+    Some(fresh)
 }
 
 /// What the code generates (tests only: the drift check, and `UPDATE_OPENAPI=1`).
@@ -1773,11 +1858,19 @@ pub(crate) fn generated_openapi_document() -> String {
 }
 
 async fn openapi_json() -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        openapi_document(),
-    )
-        .into_response()
+    openapi_response(openapi_document).await
+}
+
+/// [`openapi_json`] over any loader (tests).
+async fn openapi_response(load: fn() -> Option<Arc<OpenapiDoc>>) -> Response {
+    match tokio::task::spawn_blocking(load).await {
+        Ok(Some(doc)) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Bytes::from_owner(SharedDoc(doc)),
+        )
+            .into_response(),
+        _ => Problem::internal("the OpenAPI document is not available").into_response(),
+    }
 }
 
 fn not_found(uri: &axum::http::Uri) -> Problem {
