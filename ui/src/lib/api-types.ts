@@ -6098,6 +6098,44 @@ export interface components {
             /** Format: int32 */
             ttlSeconds: number;
         };
+        /**
+         * @description REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — one name a cached answer points to with a
+         *     CNAME record, and what the server does with it.
+         */
+        ExplainChainHop: {
+            /**
+             * @description The list that decides, or the quick rule (`quick rule: ...`).
+             * @example ads
+             */
+            list?: string | null;
+            /**
+             * @description The name that has the CNAME record.
+             * @example wl.spotify.com
+             */
+            name: string;
+            /**
+             * @description A short remark: the listed name that matched (and its line, for a blocked name), why
+             *     the name wasn't checked, or that earlier names are left out.
+             */
+            note?: string | null;
+            /**
+             * @description `blocked` (this name replaces the answer with the block answer), `allowed` (a quick rule
+             *     or an allow rule decides for it), `resolved` (no rule applies) or `not_checked` (an
+             *     earlier name already blocked the answer, or blocking is paused).
+             * @example blocked
+             */
+            outcome: string;
+            /**
+             * @description What kind of rule decides: `domain`, `modifier`, `regex` or `quick`.
+             * @example domain
+             */
+            rule?: string | null;
+            /**
+             * @description The name it points to.
+             * @example thirdparty.bnc.lt
+             */
+            target: string;
+        };
         ExplainClient: {
             /** @description The configured device it was recognized as. */
             device?: string | null;
@@ -6197,6 +6235,21 @@ export interface components {
         /** @description Why a name is or isn't blocked for a client, and where it would go (FLT-013). */
         Explanation: {
             block?: components["schemas"]["ExplainBlock"] | null;
+            /**
+             * @description REQ: FLT-007, FLT-013 (ADR-291, GitHub issue #230) — the names this name's cached answer
+             *     points to (its CNAME records, in answer order), each decided as the server decides a CNAME
+             *     target: quick rules first, then the lists. The first blocked name replaces the answer
+             *     and later ones are not checked. Read from this node's cache, so it is empty (see
+             *     `chainNote`) when the answer isn't cached here. `outcome` stays about the queried name; a
+             *     blocked name leads `summary`. The answer filter (`answers`) isn't part of it.
+             */
+            chain?: components["schemas"]["ExplainChainHop"][];
+            /**
+             * @description REQ: FLT-007, FLT-013 (ADR-291) — why `chain` is empty (or cut short): no cached answer on
+             *     this node, an expired one, a name hidden by the query-log privacy level, an outcome that
+             *     isn't an upstream answer, or no CNAME in the answer.
+             */
+            chainNote?: string | null;
             client: components["schemas"]["ExplainClient"];
             filter?: components["schemas"]["ExplainFilter"] | null;
             name: string;
