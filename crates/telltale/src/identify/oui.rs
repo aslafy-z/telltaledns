@@ -222,7 +222,7 @@ impl Index<'_> {
                 return u16_at(self.vendors, first.checked_add(i)?);
             }
         }
-        // Not found, or the stream does not end at its block's end: no vendor.
+        // A miss, or a hit on a block's last entry whose delta stream does not end at the block's end: no vendor.
         None
     }
 }
