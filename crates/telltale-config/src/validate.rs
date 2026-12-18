@@ -179,6 +179,25 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
             }
         }
     }
+    // REQ: DNS-018 (ADR-293) — zones answer before routes: a name under a zone that the zone does
+    // not hold is NXDOMAIN, also where a `[[route]]` forwards that part of the domain.
+    for (i, route) in cfg.route.iter().enumerate() {
+        for suffix in &route.match_suffix {
+            let s = lower(suffix);
+            for z in &cfg.zone {
+                let apex = lower(&z.name);
+                let covered = s == apex || s.ends_with(&format!(".{apex}"));
+                let same_groups = z.groups.is_empty()
+                    || route.match_group.is_empty()
+                    || z.groups.iter().any(|g| route.match_group.contains(g));
+                if !apex.is_empty() && covered && same_groups {
+                    r.warn(format!(
+                        "route[{i}] for {s} is under the zone {apex}: zones answer first, so a name the zone does not hold is NXDOMAIN and never reaches the route (list the names as local records, or serve a zone that does not cover {s})"
+                    ));
+                }
+            }
+        }
+    }
 }
 
 // REQ: FLT-014, FLT-015 (T7.20) — rewrites and rebinding exceptions are names; a rewrite's
