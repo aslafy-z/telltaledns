@@ -21,7 +21,7 @@ use telltale_proto::{
 };
 use telltale_telemetry::event::{Name, Record};
 use telltale_telemetry::{QueryEvent, RuleKind, Status};
-use telltale_upstream::Router;
+use telltale_upstream::{Question, Router};
 use tokio::net::UdpSocket;
 
 use super::tests::install_lists;
@@ -34,6 +34,10 @@ enum Reply {
     A(Vec<Ipv4Addr>),
     /// NOERROR with `n` addresses, 10.0.0.1 up.
     Many(u8),
+    /// NOERROR with this address for A, and no data for any other type.
+    A4Only(Ipv4Addr),
+    /// NOERROR with this address and the AD bit set (as a validating upstream does).
+    Authenticated(Ipv4Addr),
     /// NOERROR with one record of this type (RDATA as given).
     Data(u16, Vec<u8>),
     /// NOERROR with a CNAME to this name (and nothing else).
@@ -55,12 +59,23 @@ fn asked_of(a: &Asked) -> Vec<(String, u16)> {
     a.lock().unwrap().clone()
 }
 
+/// The flags each question carried: DO (EDNS) and CD (header).
+type Flags = Arc<Mutex<Vec<(bool, bool)>>>;
+
 /// A scripted upstream on loopback. A name that is not in the script is NXDOMAIN.
 async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
+    let (addr, asked, _) = upstream_flags(script).await;
+    (addr, asked)
+}
+
+/// [`upstream`], and the flags of what it was asked.
+async fn upstream_flags(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked, Flags) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
     let asked: Asked = Arc::default();
     let seen = Arc::clone(&asked);
+    let flags: Flags = Arc::default();
+    let flags_seen = Arc::clone(&flags);
     tokio::spawn(async move {
         let mut buf = [0u8; 1500];
         while let Ok((n, from)) = sock.recv_from(&mut buf).await {
@@ -69,6 +84,10 @@ async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
             };
             let name = Name::from_wire(q.qname.as_wire()).dotted();
             seen.lock().unwrap().push((name.clone(), q.qtype));
+            flags_seen.lock().unwrap().push((
+                q.edns.as_ref().is_some_and(|e| e.dnssec_ok),
+                q.header.flags.cd(),
+            ));
             let reply = script
                 .iter()
                 .find(|(n, _)| *n == name)
@@ -87,6 +106,9 @@ async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
                 Reply::A(ips) => ips
                     .iter()
                     .try_for_each(|ip| b.answer_a(60, *ip).map(|_| ())),
+                Reply::Authenticated(ip) => b.answer_a(60, *ip).map(|_| ()),
+                Reply::A4Only(ip) if q.qtype == rtype::A => b.answer_a(60, *ip).map(|_| ()),
+                Reply::A4Only(_) => b.authority_soa(60).map(|_| ()),
                 Reply::Many(k) => (1..=*k)
                     .try_for_each(|i| b.answer_a(60, Ipv4Addr::new(10, 0, 0, i)).map(|_| ())),
                 Reply::Data(t, d) => b.answer_rdata(None, *t, 60, d).map(|_| ()),
@@ -99,10 +121,13 @@ async fn upstream(script: Vec<(&'static str, Reply)>) -> (SocketAddr, Asked) {
                 Reply::Rcode(_) | Reply::Silent => Ok(()),
             };
             let Ok(len) = b.finish(None) else { continue };
+            if matches!(reply, Reply::Authenticated(_)) {
+                out[3] |= 0x20; // the AD bit
+            }
             let _ = sock.send_to(&out[..len], from).await;
         }
     });
-    (addr, asked)
+    (addr, asked, flags)
 }
 
 /// A node: the pipeline and the configuration it was made from.
@@ -112,6 +137,7 @@ struct Node {
     /// The one consumer of the pipeline's query log rows (a second would not see the rings the
     /// first took).
     rows: Mutex<telltale_telemetry::ring::Drainer>,
+    cache: Arc<Cache>,
 }
 
 /// A node over a default upstream at `default` and, when given, an upstream group `vpn` at `vpn`
@@ -143,9 +169,10 @@ fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> No
         .unwrap()
         .config;
     let (local, _) = LocalData::from_config(&cfg);
+    let cache = Arc::new(Cache::new(CachePolicy::default()));
     let p = Pipeline::new(
         Settings::default(),
-        Arc::new(Cache::new(CachePolicy::default())),
+        Arc::clone(&cache),
         Arc::new(Router::from_config(&cfg).unwrap()),
         Policy {
             allowed: Policy::open().allowed,
@@ -154,7 +181,12 @@ fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> No
         },
     );
     let rows = Mutex::new(p.telemetry.drainer());
-    Node { p, cfg, rows }
+    Node {
+        p,
+        cfg,
+        rows,
+        cache,
+    }
 }
 
 /// A query for `name`/`qtype` (ID 9, RD), with EDNS 1232 or without.
@@ -182,19 +214,31 @@ impl Got {
 }
 
 async fn ask_with(n: &Node, peer: &str, name: &str, qtype: u16, edns: bool) -> Got {
+    ask_raw(n, Transport::Udp, peer, &query(name, qtype, edns)).await
+}
+
+/// A query message sent over `transport` from `peer`.
+async fn ask_raw(n: &Node, transport: Transport, peer: &str, req: &[u8]) -> Got {
     let meta = RequestMeta {
         peer: format!("{peer}:1000").parse().unwrap(),
         local: None,
-        transport: Transport::Udp,
+        transport,
         client_id: None,
     };
-    let mut out = [0u8; 4096];
-    let (answer, at_once) =
-        match Handler(Arc::clone(&n.p)).handle(&query(name, qtype, edns), &meta, &mut out) {
-            Response::Ready(len) => (out[..len].to_vec(), true),
-            Response::Deferred(f) => (f.await.unwrap_or_default(), false),
-            _ => (Vec::new(), true),
-        };
+    // What a UDP worker has, and what a stream has.
+    let mut out = vec![
+        0u8;
+        if transport == Transport::Udp {
+            4096
+        } else {
+            65535
+        }
+    ];
+    let (answer, at_once) = match Handler(Arc::clone(&n.p)).handle(req, &meta, &mut out) {
+        Response::Ready(len) => (out[..len].to_vec(), true),
+        Response::Deferred(f) => (f.await.unwrap_or_default(), false),
+        _ => (Vec::new(), true),
+    };
     let mut rows = Vec::new();
     n.rows.lock().unwrap().drain(|r| {
         if let Record::Query(e, name) = r {
@@ -698,4 +742,307 @@ async fn flt_014_a_rewrite_to_a_name_copies_names_in_the_data_correctly() {
     // One row, for the name the client asked (not the rewrite's target).
     assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
     assert_eq!(r.rows[0].1, "tv.example");
+}
+
+/// The record of `rtype` in the answer section of `msg`, with its data.
+fn answer_data(msg: &[u8], rt: u16) -> Option<Vec<u8>> {
+    records(msg)
+        .ok()?
+        .flatten()
+        .find(|r| r.section == Section::Answer && r.rtype == rt)
+        .map(|r| r.rdata(msg).to_vec())
+}
+
+/// REQ: DNS-018 (ADR-293) — a zone answers for every name under it, so a CNAME to a name under
+/// a zone that has no such name is NXDOMAIN from the zone, authoritative, with the chain in front
+/// and nothing asked of an upstream (the zone trap the guide describes).
+#[tokio::test]
+async fn dns_018_zone_nxdomain_applies_to_a_target_under_the_zone() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let n = node(
+        Some(d),
+        None,
+        "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"gone.lab.example\"\n\
+         [[zone]]\nname = \"lab.example\"\n[[zone.record]]\nname = \"www.lab.example\"\ntype = \"A\"\nvalue = \"192.0.2.44\"\n",
+    );
+    let r = ask(&n, "app.home.arpa", rtype::A).await;
+    let s = summarize(&r.answer).unwrap();
+    assert_eq!((s.rcode, s.answers), (rcode::NXDOMAIN, 1));
+    assert!(s.header.flags.aa());
+    assert_eq!(types(&r.answer, Section::Answer), [rtype::CNAME]);
+    assert_eq!(types(&r.answer, Section::Authority), [rtype::SOA]);
+    assert_eq!(r.row().status, Status::Local);
+    assert!(asked_of(&d_seen).is_empty());
+}
+
+/// REQ: DNS-010, DNS-018 (ADR-293) — a chain that goes back and forth between two local sources
+/// (a `[[record]]` and a zone) and never ends is SERVFAIL, from either end, with nothing asked of
+/// an upstream.
+#[tokio::test]
+async fn dns_010_a_loop_between_local_sources_is_servfail() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let n = node(
+        Some(d),
+        None,
+        "[[record]]\nname = \"a.home.arpa\"\ntype = \"CNAME\"\nvalue = \"b.lab.example\"\n\
+         [[zone]]\nname = \"lab.example\"\n[[zone.record]]\nname = \"b.lab.example\"\ntype = \"CNAME\"\nvalue = \"a.home.arpa\"\n",
+    );
+    for name in ["a.home.arpa", "b.lab.example"] {
+        let r = ask(&n, name, rtype::A).await;
+        assert_eq!(
+            summarize(&r.answer).unwrap().rcode,
+            rcode::SERVFAIL,
+            "{name}"
+        );
+        assert_eq!(r.row().status, Status::ServFail, "{name}");
+        assert_eq!(r.rows[0].1, name);
+    }
+    assert!(asked_of(&d_seen).is_empty());
+}
+
+/// REQ: DNS-010, DNS-003 (ADR-293) — a client without EDNS that asks a name whose target has many
+/// records, on a cache miss (the answer is made when the upstream has answered), gets the
+/// truncated answer too, with one row.
+#[tokio::test]
+async fn dns_010_truncation_on_the_miss_path() {
+    let (v, _) = upstream(vec![("t.corp.example", Reply::Many(30))]).await;
+    let (d, _) = upstream(vec![]).await;
+    let n = node(Some(d), Some(v), RECORD);
+    let r = ask_with(&n, "10.0.0.5", "app.home.arpa", rtype::A, false).await;
+    assert!(!r.at_once, "a miss");
+    let s = summarize(&r.answer).unwrap();
+    assert!(r.answer.len() <= 512, "{}", r.answer.len());
+    assert!(s.header.flags.tc());
+    assert_eq!(r.row().status, Status::Forwarded);
+    assert_eq!(r.rows[0].1, "app.home.arpa");
+}
+
+/// REQ: DNS-010 (ADR-293) — a CNAME in the target's answer whose data points into the upstream's
+/// message (a compressed name) is copied with the name written out.
+#[tokio::test]
+async fn dns_010_a_compressed_cname_in_the_targets_answer_is_written_out() {
+    // `cdn` and a pointer to `corp.example` in the question name (offset 14).
+    let cname = b"\x03cdn\xC0\x0E".to_vec();
+    let (v, _) = upstream(vec![("t.corp.example", Reply::Data(rtype::CNAME, cname))]).await;
+    let (d, _) = upstream(vec![]).await;
+    let n = node(Some(d), Some(v), RECORD);
+    let r = ask(&n, "app.home.arpa", rtype::A).await;
+    assert_eq!(
+        types(&r.answer, Section::Answer),
+        [rtype::CNAME, rtype::CNAME]
+    );
+    assert_eq!(owners(&r.answer), ["app.home.arpa", "t.corp.example"]);
+    let want = NameBuf::from_presentation("cdn.corp.example").unwrap();
+    let got = records(&r.answer)
+        .unwrap()
+        .flatten()
+        .filter(|x| x.rtype == rtype::CNAME)
+        .nth(1)
+        .map(|x| x.rdata(&r.answer).to_vec());
+    assert_eq!(got.as_deref(), Some(want.as_wire()));
+}
+
+/// A query with the DO flag and, when `cd`, the CD flag.
+fn query_dnssec(name: &str, qtype: u16, cd: bool) -> Vec<u8> {
+    let mut buf = [0u8; 512];
+    let n = NameBuf::from_presentation(name).unwrap();
+    let e = EdnsOut {
+        dnssec_ok: true,
+        ..EdnsOut::new(1232)
+    };
+    let len = build_query(&mut buf, 9, &n, qtype, 1, true, Some(e)).unwrap();
+    if cd {
+        buf[3] |= 0x10;
+    }
+    buf[..len].to_vec()
+}
+
+/// REQ: DNS-010, DNS-011 (ADR-293) — the target is asked with the client's DO and CD flags, and the
+/// answer made here is never marked authenticated, whatever the upstream's bit was.
+#[tokio::test]
+async fn dns_010_dnssec_flags_go_to_the_target_and_ad_is_never_set() {
+    let ip = Ipv4Addr::new(10, 8, 0, 5);
+    let (v, _, flags) = upstream_flags(vec![("t.corp.example", Reply::Authenticated(ip))]).await;
+    let (d, _) = upstream(vec![]).await;
+    let n = node(Some(d), Some(v), RECORD);
+    let r = ask_raw(
+        &n,
+        Transport::Udp,
+        "10.0.0.5",
+        &query_dnssec("app.home.arpa", rtype::A, true),
+    )
+    .await;
+    let s = summarize(&r.answer).unwrap();
+    assert_eq!((s.rcode, s.answers), (rcode::NOERROR, 2));
+    assert!(!s.header.flags.ad(), "the answer is not authenticated");
+    assert!(!s.header.flags.aa());
+    assert_eq!(flags.lock().unwrap().clone(), [(true, true)]);
+    // Without CD the flag is not sent (a different cache entry, so asked again).
+    let (v, _, flags) = upstream_flags(vec![("t.corp.example", Reply::Authenticated(ip))]).await;
+    let (d, _) = upstream(vec![]).await;
+    let n = node(Some(d), Some(v), RECORD);
+    let r = ask_raw(
+        &n,
+        Transport::Udp,
+        "10.0.0.5",
+        &query_dnssec("app.home.arpa", rtype::A, false),
+    )
+    .await;
+    assert!(!summarize(&r.answer).unwrap().header.flags.ad());
+    assert_eq!(flags.lock().unwrap().clone(), [(true, false)]);
+}
+
+/// REQ: OBS-001, OBS-002 (ADR-293) — one client query is one count in the metrics, however it was
+/// answered: a miss, a hit, a blocked target, a loop, a failed target.
+#[tokio::test]
+async fn obs_002_a_chased_query_is_counted_once() {
+    let (v, _) = upstream(vec![
+        ("t.corp.example", Reply::A(vec![Ipv4Addr::new(10, 8, 0, 5)])),
+        ("lp.corp.example", Reply::Cname("lp.home.arpa")),
+        ("silent.corp.example", Reply::Silent),
+    ])
+    .await;
+    let (d, _) = upstream(vec![]).await;
+    let mut extra = String::from(RECORD);
+    for (l, to) in [
+        ("lp", "lp.corp.example"),
+        ("silent", "silent.corp.example"),
+        ("blk", "tracker.example"),
+    ] {
+        write!(
+            extra,
+            "[[record]]\nname = \"{l}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\"\n"
+        )
+        .unwrap();
+    }
+    extra += "[[list]]\nname = \"ads\"\nrules = [\"||tracker.example^\"]\n";
+    let n = node(Some(d), Some(v), &extra);
+    install_lists(&n.p, &[("ads", "||tracker.example^\n")]);
+    let total = || n.p.metrics.snapshot().total_queries();
+    let before = total();
+    let names = [
+        "app.home.arpa", // a miss
+        "app.home.arpa", // a hit
+        "blk.home.arpa", // blocked
+        "lp.home.arpa",  // a loop
+        "silent.home.arpa",
+    ];
+    for (i, name) in names.into_iter().enumerate() {
+        let r = ask(&n, name, rtype::A).await;
+        assert_eq!(r.rows.len(), 1, "{name}");
+        let counted = before + u64::try_from(i + 1).unwrap();
+        assert_eq!(total(), counted, "{name}: one query, one count");
+    }
+}
+
+/// REQ: DNS-005, DNS-010 (ADR-293) — a target whose cached answer is larger than a UDP answer
+/// gets a stream client the whole answer, the chain and every record; a UDP client is told to ask
+/// again over a stream (truncated), as it is for any name.
+#[tokio::test]
+async fn dns_005_a_large_cached_target_answer_reaches_a_stream_client_whole() {
+    let (d, d_seen) = upstream(vec![]).await;
+    let n = node(Some(d), None, RECORD);
+    // 300 addresses of `t.corp.example`: more than 4 KiB, put in the cache as an upstream's answer.
+    let tq = query("t.corp.example", rtype::A, true);
+    let q = parse_query(&tq).unwrap();
+    let mut buf = vec![0u8; 8192];
+    let mut b = ResponseBuilder::new(&q, &mut buf, rcode::NOERROR).unwrap();
+    for i in 0..300u16 {
+        let [hi, lo] = i.to_be_bytes();
+        b.answer_a(60, Ipv4Addr::new(10, 9, hi, lo)).unwrap();
+    }
+    let len = b.finish(None).unwrap();
+    assert!(len > 4096, "{len}");
+    let view =
+        n.p.current()
+            .router
+            .select(&Question::from_query(&q), &["default"])
+            .unwrap()
+            .view;
+    let key = n.p.key(&q, view);
+    n.cache
+        .insert(&key, &q, &buf[..len], std::time::Instant::now())
+        .unwrap();
+    let r = ask_raw(
+        &n,
+        Transport::Tcp,
+        "10.0.0.5",
+        &query("app.home.arpa", rtype::A, true),
+    )
+    .await;
+    let s = summarize(&r.answer).unwrap();
+    assert_eq!((s.rcode, s.answers), (rcode::NOERROR, 301));
+    assert!(!s.header.flags.tc());
+    assert_eq!(r.row().status, Status::Cached);
+    assert!(asked_of(&d_seen).is_empty());
+    // The same name over UDP: truncated, so the client asks again over a stream.
+    let r = ask(&n, "app.home.arpa", rtype::A).await;
+    assert!(summarize(&r.answer).unwrap().header.flags.tc());
+}
+
+/// REQ: FLT-015, DNS-010 (ADR-293) — the group's answer filter applies to the target's addresses:
+/// a private address for a public name is refused, unless `rebinding_allow` covers the target (a
+/// forwarded domain is covered by the filter itself).
+#[tokio::test]
+async fn flt_015_the_answer_filter_applies_to_the_chased_target() {
+    let private = Ipv4Addr::new(10, 8, 0, 5);
+    let record =
+        "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"t.public.example\"\n";
+    for (allow, refused) in [
+        ("", true),
+        ("rebinding_allow = [\"public.example\"]\n", false),
+    ] {
+        let (d, _) = upstream(vec![("t.public.example", Reply::A(vec![private]))]).await;
+        let n = node(
+            Some(d),
+            None,
+            &format!("{record}[[group]]\nname = \"default\"\nrebinding_protection = true\n{allow}"),
+        );
+        let r = ask(&n, "app.home.arpa", rtype::A).await;
+        assert_eq!(
+            !contains(&r.answer, &private.octets()),
+            refused,
+            "allow: {allow:?}"
+        );
+        assert_eq!(
+            r.row().status,
+            if refused {
+                Status::Blocked
+            } else {
+                Status::Forwarded
+            },
+            "allow: {allow:?}"
+        );
+        assert_eq!(r.rows[0].1, "app.home.arpa");
+    }
+}
+
+/// REQ: DNS-016, DNS-010 (ADR-293) — a DNS64 client that asks AAAA for a name whose target has only
+/// an A record gets the chain and the synthesized address, as one query with one row.
+#[tokio::test]
+async fn dns_016_dns64_applies_to_a_chased_target() {
+    let (v, _) = upstream(vec![(
+        "t.corp.example",
+        Reply::A4Only(Ipv4Addr::new(10, 8, 0, 5)),
+    )])
+    .await;
+    let (d, _) = upstream(vec![]).await;
+    let n = node(
+        Some(d),
+        Some(v),
+        &format!("{RECORD}[[group]]\nname = \"default\"\ndns64 = true\n"),
+    );
+    let r = ask(&n, "app.home.arpa", rtype::AAAA).await;
+    assert_eq!(
+        types(&r.answer, Section::Answer),
+        [rtype::CNAME, rtype::AAAA]
+    );
+    let want: std::net::Ipv6Addr = "64:ff9b::a08:5".parse().unwrap();
+    assert_eq!(
+        answer_data(&r.answer, rtype::AAAA),
+        Some(want.octets().to_vec())
+    );
+    assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
+    assert_eq!(r.rows[0].1, "app.home.arpa");
+    assert_eq!(n.p.metrics.snapshot().total_queries(), 1);
 }
