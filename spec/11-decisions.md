@@ -6530,7 +6530,7 @@ REQ: OBS-025, NFR-001, OPS-001.
 
 REQ: NFR-001, API-001.
 
-## ADR-291 — Explain follows the cached CNAME chain and decides each hop (issue #230) (Proposed)
+## ADR-291 — Explain follows the cached CNAME chain and decides each hop (issue #230) (Accepted)
 
 **Context:** FLT-007, FLT-013, ADR-022, ADR-024, ADR-245 (Proposed), ADR-246 (Proposed). GitHub issue #230: a quick allow on `wl.spotify.com` did not help, because the name its answer points to, `thirdparty.bnc.lt`, was blocked by a list, and nothing showed that. The pipeline (ADR-022) decides every CNAME target of an answer on its own: quick rules first, then the lists, with the type asked; the first block replaces the answer; while a group is paused no list decides; a quick allow on the name that was asked is never looked at for a target. It records only the list and the rule kind `cname` in the event, not the target, so the query log row said `cname` and no screen named the name that blocked. Explain (ADR-024) covered the asked name only. The row's one-click Allow (ADR-245) allowed the asked name, which cannot change a block of one of its targets.
 
@@ -6555,7 +6555,7 @@ REQ: NFR-001, API-001.
 REQ: FLT-007, FLT-013, API-005.
 
 
-## ADR-292 — Off-aggregator external log & SIEM shipping with hot-reloadable UI parity (Proposed)
+## ADR-292 — Off-aggregator external log & SIEM shipping with hot-reloadable UI parity (Accepted)
 
 **Context:** OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU-006, CLU-010, NFR-001, ADR-156, ADR-179, ADR-180, ADR-251, ADR-261, ADR-284, ADR-285. Operators running external log collectors or SIEMs (Splunk, Grafana Loki, Elasticsearch/OpenSearch, Wazuh, Microsoft Sentinel, QRadar, Graylog, Datadog, OpenTelemetry Collector, Vector, Fluent Bit) want to ship TelltaleDNS logs off-node without impacting DNS latency or throughput, and non-GitOps administrators expect every configuration option available in `telltale.toml` to be configurable from the web UI (ADR-284). The `[[telemetry.sink]]` of v0.12 has four limits: (1) `EventSinks::record()` allocates strings, identifies clients, and serializes JSON synchronously on the aggregator thread while holding `Mutex<Aggregates>` (and `otlp_logs` re-parses each JSON string back into `serde_json::Value`), risking ring drops (`telltale_telemetry_dropped_total`) under high QPS; (2) it ships `Record::Query` only (missing `audit`, `anomalies`, and `annotations`), lacks native SIEM formats (`splunk_hec`, `loki`, `elastic_bulk`, syslog `cef` and `unix://`, `stdout`), and lacks webhook/OTLP `tls_ca`/`tls_ca_pem`, custom `headers`/`headers_file`, `gzip`/`zstd` compression, HTTP keep-alive, and credential caching; (3) `EventSinks::row()` ignores `ev.client_ref`, `privacy_level = 3` does not suppress per-query sink rows, and `syslog_connect()` has no link-local/metadata destination check; (4) sinks are config-file only, node-local only, and restart-required.
 
@@ -6586,7 +6586,7 @@ REQ: FLT-007, FLT-013, API-005.
 - Binary/image growth stays well inside the ~329 KiB amd64 headroom recovered by ADR-289 and ADR-290.
 - Existing `telltale.toml` sink configurations remain 100% backwards-compatible; `streams` defaults to `["queries"]`.
 
-**Amendment 2026-12-17 (review of the first implementation; status stays Proposed).** What the code does now, where it differs from the text above:
+**Amendment 2026-12-17 (review of the first implementation; accepted 2026-12-18).** What the code does now, where it differs from the text above:
 - *Syslog connect (OBS-010).* A syslog host name is resolved to all of its addresses. If any one is link-local, cloud-metadata, or unspecified the whole target is refused; otherwise every address is tried in order with a connect timeout, within 15 seconds in all, the first that connects is used, and the last error is reported. TCP and TLS try every address, so a collector that listens on 127.0.0.1 while `localhost` resolves to `::1` first is reached. UDP uses the first address the local send accepts (the next one only when the send itself fails) and cannot tell whether anything listens there: a datagram to an address with no listener is lost without an error.
 - *Error texts (API-005).* Errors about certificates, keys, and credential files name the field only ("`tls_key_file`: cannot read the file", "`tls_key_pem`: not a valid PEM private key"), never a path, the operating system's text, or any part of a key. `PemString`'s `Debug` shows its length only. `GET`/diff/plan/audit output hides `tls_key_pem` as it hides `token`, also for a one-field JSON Patch operation. A key pasted on one line (what a password field delivers) is read as PEM lines.
 - *Fail closed (OBS-010).* A certificate without its key (or the reverse), or a mix of file and inline for one pair, is an error when the sink starts and is refused by validation. A webhook with `use_proxy = true` and a client certificate or `tls_server_name` is refused at start; the proxy tunnel does not carry a client identity.
@@ -6601,7 +6601,7 @@ REQ: FLT-007, FLT-013, API-005.
 
 REQ: OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU-006, CLU-010, NFR-001.
 
-## ADR-293 — A local CNAME to a name that is not local data is resolved (issue #231) (Proposed)
+## ADR-293 — A local CNAME to a name that is not local data is resolved (issue #231) (Accepted)
 
 **Context:** DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-011, FLT-014, ADR-022, ADR-291. GitHub issue #231: `service.example.com CNAME abc-01.ad.example.com`, with `ad.example.com` forwarded to an internal server by a `[[route]]`, was answered with the CNAME and no address, so a client that asks a resolver for an address (`nslookup`, the system resolver of a browser) showed none. The same name written as a `[[group.rewrite]]` with a name answer worked, because a rewrite resolves its target through the routes. `LocalData::answer` followed a CNAME only while the target was itself local data of the same source, and `docs/running.md` said the client follows the rest.
 

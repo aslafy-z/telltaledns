@@ -1,6 +1,6 @@
 # External Log & SIEM Shipping (Zero Hot-Path Penalty & Full UI Parity)
 
-**Status:** Proposed (ADR-292, Milestone M59)  
+**Status:** Accepted (ADR-292, Milestone M59)  
 **Requirements:** OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU-006, CLU-010, NFR-001, NFR-002
 
 ---
