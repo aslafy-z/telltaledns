@@ -143,8 +143,8 @@ test.beforeAll(async ({ browser }) => {
   await context.close();
 });
 
-const row = (page: Page, kind: string, source: Source): Locator =>
-  page.getByTestId(`editor-${kind}`).getByTestId('entry-row').filter({ has: page.locator('strong', { hasText: new RegExp(`^${nameOf(kind, source)}$`) }) });
+// REQ: API-005 (ADR-294) — a row is found by its entry's name (`data-entry`), as the one-line layout prints its title, not the name.
+const row = (page: Page, kind: string, source: Source): Locator => page.getByTestId(`editor-${kind}`).locator(`[data-testid="entry-row"][data-entry="${nameOf(kind, source)}"]`);
 
 /** Opens a page and waits until every editor it hosts shows its rows. */
 async function visit(page: Page, hash: string, query = '') {
