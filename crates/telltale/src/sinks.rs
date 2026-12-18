@@ -4399,6 +4399,7 @@ match = ["id:phone-1"]
             let dropped = Arc::clone(&metrics.dropped);
             let errors = Arc::clone(&metrics.errors);
             let last_error = Arc::clone(&metrics.last_error);
+            let last_ok_unix = Arc::clone(&metrics.last_ok_unix);
             let sent = Arc::clone(&metrics.sent);
             std::thread::spawn(move || {
                 let m = SinkMetrics {
@@ -4406,7 +4407,7 @@ match = ["id:phone-1"]
                     sent,
                     errors,
                     spill_bytes: Arc::new(AtomicU64::new(0)),
-                    last_ok_unix: Arc::new(AtomicU64::new(0)),
+                    last_ok_unix,
                     last_error,
                 };
                 syslog_writer(&cfg, &rx, "node-a", &m, &shutdown);
@@ -4437,7 +4438,13 @@ match = ["id:phone-1"]
         std::fs::write(&key_path, &pki.client_key_pem).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while metrics.last_ok_unix.load(Ordering::Relaxed) == 0 {
-            assert!(Instant::now() < deadline, "the worker never recovered");
+            assert!(
+                Instant::now() < deadline,
+                "the worker never recovered: {:?} (errors {}, dropped {})",
+                metrics.last_error.lock().unwrap(),
+                metrics.errors.load(Ordering::Relaxed),
+                metrics.dropped.load(Ordering::Relaxed)
+            );
             let _ = tx.try_send(ev());
             std::thread::sleep(Duration::from_millis(100));
         }
