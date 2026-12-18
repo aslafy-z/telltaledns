@@ -1627,6 +1627,20 @@ test('api_011 names on my network: wizards, DNS, and the API', async () => {
   expect(await query('nas.home.arpa').catch(() => -1)).not.toBe(0);
 });
 
+// REQ: DNS-010 (ADR-293) — a CNAME in the form says that a target which is not one of the local names is looked up for the
+// device, with the value typed; an address record shows no such line.
+test('dns_010 the add-a-name form says a CNAME to another name is looked up', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/local-dns');
+  await page.getByRole('button', { name: 'Add a name', exact: true }).click();
+  const hint = page.getByText('is not one of your names, TelltaleDNS looks it up for the device');
+  await expect(hint).toHaveCount(0);
+  await page.locator('select[name="type"]').selectOption('CNAME');
+  await page.locator('input[name="value"]').fill('abc-01.ad.example.com');
+  await expect(hint).toContainText('If abc-01.ad.example.com is not one of your names');
+  await page.keyboard.press('Escape');
+});
+
 // REQ: API-011, FLT-013 (ADR-199, GitHub issue #114) — when a client group's own upstream servers chose the upstream group, the
 // Explain flow's sentence and the Route card both say so, and the flow doesn't say "the server you chose for that domain". This
 // one-node test server has no such group, so the explanation is the real one with its route stubbed. Without `source` (an older
