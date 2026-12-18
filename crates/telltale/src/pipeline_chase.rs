@@ -13,6 +13,7 @@
 use telltale_policy::MAX_CHASE;
 use telltale_proto::{class, first_ede, header, read_name, read_name_uncompressed};
 
+#[allow(clippy::wildcard_imports)] // the pipeline's own names, as its test modules use them
 use super::*;
 
 /// Bytes of the chain's answer records kept: eight CNAMEs of ordinary names, with room to spare.
@@ -406,6 +407,8 @@ pub(super) fn chase_chain(
 }
 
 /// What [`local_chase_target`] found.
+// Built once per chased query, then matched: boxing the name would allocate for nothing.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Chased {
     /// Not chased: local data answers as it holds it.
     No,
@@ -496,7 +499,7 @@ impl Pipeline {
     /// (`out[..len]`, an [`Hit::External`]) ends in a CNAME to a name that is not local data.
     /// Cold: only such a query comes here.
     #[cold]
-    #[allow(clippy::too_many_arguments)] // handle_sync's own state
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // handle_sync's own state; one decision
     pub(super) fn local_chase(
         self: &Arc<Self>,
         req: &[u8],
@@ -735,6 +738,7 @@ impl Pipeline {
     /// - truncated for UDP: truncated too (the client asks again over TCP).
     ///
     /// Not authoritative, and never AD: the target's data is not this node's own.
+    #[allow(clippy::many_single_char_names)] // the query, the chain, the builder, the records
     fn answer_chased(
         &self,
         q: &Query<'_>,

@@ -2004,7 +2004,7 @@ impl Pipeline {
     /// [`Self::resolve_or_defer`] up to the deferral: an answer now (a cache hit, a local
     /// refusal), or the miss that is to be resolved. `quiet`: a DNS64 lookup that completes later
     /// records and logs nothing (the caller's query does, once: ADR-293).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn resolve_stage(
         self: &Arc<Self>,
         req: &[u8],

@@ -383,16 +383,13 @@ impl LocalData {
                         .ok()?;
                     wrote = true;
                     let target = c.target?;
-                    match self.lookup(&target) {
-                        Some(next) => {
-                            owner = Some(target);
-                            current = next;
-                        }
-                        None => {
-                            // The target is not in this data: the caller resolves it (ADR-293).
-                            external = true;
-                            break;
-                        }
+                    if let Some(next) = self.lookup(&target) {
+                        owner = Some(target);
+                        current = next;
+                    } else {
+                        // The target is not in this data: the caller resolves it (ADR-293).
+                        external = true;
+                        break;
                     }
                 }
                 _ => {

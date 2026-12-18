@@ -6,6 +6,9 @@
 //! The upstreams are scripted UDP servers on loopback: each answers by name and counts what it
 //! was asked.
 
+#![allow(clippy::assert_is_empty, clippy::many_single_char_names)]
+
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -116,17 +119,21 @@ struct Node {
 fn node(default: Option<SocketAddr>, vpn: Option<SocketAddr>, extra: &str) -> Node {
     let mut toml = String::new();
     if let Some(a) = default {
-        toml += &format!(
+        write!(
+            toml,
             "[[upstream]]\nname = \"d\"\nurl = \"udp://{a}\"\ntimeout_ms = 300\n\
              [[upstream_group]]\nname = \"default\"\nmembers = [\"d\"]\n"
-        );
+        )
+        .unwrap();
     }
     if let Some(a) = vpn {
-        toml += &format!(
+        write!(
+            toml,
             "[[upstream]]\nname = \"v\"\nurl = \"udp://{a}\"\ntimeout_ms = 300\n\
              [[upstream_group]]\nname = \"vpn\"\nmembers = [\"v\"]\n\
              [[route]]\nmatch_suffix = [\"corp.example\"]\nupstream_group = \"vpn\"\n"
-        );
+        )
+        .unwrap();
     }
     toml += extra;
     let cfg: telltale_config::Config = telltale_config::Loader::new()
@@ -363,9 +370,11 @@ async fn dns_010_the_targets_failure_is_the_answer() {
     let (d, _) = upstream(vec![]).await;
     let mut cfg = String::new();
     for l in ["nodata", "gone", "broken", "refused", "silent"] {
-        cfg += &format!(
+        write!(
+            cfg,
             "[[record]]\nname = \"{l}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{l}.corp.example\"\n"
-        );
+        )
+        .unwrap();
     }
     let n = node(Some(d), Some(v), &cfg);
     for (l, rc, answers, authority, status) in [
@@ -491,8 +500,11 @@ async fn dns_010_a_loop_and_a_long_chain_are_servfail() {
         } else {
             format!("h{}.home.arpa", i + 1)
         };
-        long +=
-            &format!("[[record]]\nname = \"h{i}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\"\n");
+        writeln!(
+            long,
+            "[[record]]\nname = \"h{i}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\""
+        )
+        .unwrap();
     }
     let n = node(Some(d), None, &long);
     let r = ask(&n, "h0.home.arpa", rtype::A).await;
