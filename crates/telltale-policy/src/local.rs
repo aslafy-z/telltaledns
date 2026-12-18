@@ -11,8 +11,48 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use telltale_config::Config;
 use telltale_proto::{EdnsOut, NameBuf, Query, ResponseBuilder, rcode, rtype};
 
-/// Max CNAME hops followed inside local data.
-const MAX_CHASE: usize = 8;
+/// Max CNAME hops followed inside local data, and in all local sources together when a chain
+/// leaves one (REQ: DNS-010, ADR-293).
+pub const MAX_CHASE: usize = 8;
+
+/// REQ: DNS-010 (ADR-293) — how a local answer ended: the bytes in the buffer, and whether it is
+/// all that local data has to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// The complete answer.
+    Done(usize),
+    /// A CNAME chain that ends at a name this data does not hold, for a type that follows a CNAME
+    /// ([`chases`]). The bytes are the chain alone, as an answer that stops there; the caller
+    /// decides whether the target is local data of another source or is resolved.
+    External(usize),
+}
+
+impl Hit {
+    /// The length of the answer in the buffer.
+    #[must_use]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Done(n) | Self::External(n) => n,
+        }
+    }
+
+    /// Never empty: an answer has at least a header.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        false
+    }
+}
+
+/// REQ: DNS-010 (ADR-293) — whether a query of `qtype` follows a CNAME at its name to the target.
+/// A CNAME query answers with the CNAME itself; the DNSSEC types DS, RRSIG, NSEC and NSEC3 are
+/// about the name that holds them (RFC 4035 §2.4).
+#[must_use]
+pub fn chases(qtype: u16) -> bool {
+    !matches!(
+        qtype,
+        rtype::CNAME | rtype::DS | rtype::RRSIG | rtype::NSEC | rtype::NSEC3
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rr {
@@ -309,17 +349,30 @@ impl LocalData {
 
     /// Answers `q` from local data, or returns `None` if the name isn't local.
     /// AA=1; CNAMEs are followed within local data; NODATA when the name exists without the
-    /// requested type.
+    /// requested type. A chain that leaves this data ends as the bare chain
+    /// ([`Self::answer_chase`] says so).
     pub fn answer(
         &self,
         q: &Query<'_>,
         out: &mut [u8],
         edns: Option<EdnsOut<'_>>,
     ) -> Option<usize> {
+        self.answer_chase(q, out, edns).map(Hit::len)
+    }
+
+    /// REQ: DNS-010, DNS-018 (ADR-293) — [`Self::answer`], saying whether the chain ended at a name
+    /// outside this data. The bytes are the same either way.
+    pub fn answer_chase(
+        &self,
+        q: &Query<'_>,
+        out: &mut [u8],
+        edns: Option<EdnsOut<'_>>,
+    ) -> Option<Hit> {
         let rrs = self.lookup(&q.qname)?;
         let mut b = ResponseBuilder::new(q, out, rcode::NOERROR).ok()?;
         b.authoritative(true);
         let mut wrote = false;
+        let mut external = false;
         let mut current: &[Rr] = rrs;
         let mut owner: Option<NameBuf> = None;
         for _ in 0..=MAX_CHASE {
@@ -335,7 +388,11 @@ impl LocalData {
                             owner = Some(target);
                             current = next;
                         }
-                        None => break, // target is elsewhere: the client resolves it
+                        None => {
+                            // The target is not in this data: the caller resolves it (ADR-293).
+                            external = true;
+                            break;
+                        }
                     }
                 }
                 _ => {
@@ -353,7 +410,12 @@ impl LocalData {
             let ttl = rrs.iter().map(|r| r.ttl).min().unwrap_or(300);
             b.authority_soa(ttl).ok()?;
         }
-        b.finish(edns).ok()
+        let n = b.finish(edns).ok()?;
+        Some(if external && chases(q.qtype) {
+            Hit::External(n)
+        } else {
+            Hit::Done(n)
+        })
     }
 }
 
