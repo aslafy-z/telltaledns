@@ -394,9 +394,7 @@ pub(super) fn chase_chain(
         if matches!(
             special,
             Some(Special::Refused | Special::Nxdomain | Special::Localhost)
-        ) || router
-            .select(&Question::from_query(&tq), groups)
-            .is_none()
+        ) || router.select(&Question::from_query(&tq), groups).is_none()
         {
             return Chase::Bare;
         }
@@ -529,9 +527,7 @@ impl Pipeline {
             Chase::Bare => {
                 // Today's answer: the chain alone (the buffer held the other sources').
                 oc.status = Status::Local;
-                let len = self
-                    .local_answer(q, &st.policy, ident, out)
-                    .map(Hit::len);
+                let len = self.local_answer(q, &st.policy, ident, out).map(Hit::len);
                 return ready(len.map(|l| self.finish(q, out, l, meta.transport)));
             }
             Chase::TooLong => return self.chase_failed(q, meta, out, oc, "CNAME chain too long"),
@@ -546,17 +542,17 @@ impl Pipeline {
         // did not hold: it meets what a direct query for it would meet from this client's group, a
         // block-everything schedule and the quick rules and lists. The name that was asked is
         // local data and stays unfiltered.
-        if let Some(l) = self.schedule_block(q, out, &st.policy, ident, oc) {
+        // A quick rule for the target decides before the schedule, as it does for a direct query.
+        let quick = self
+            .quick_decision(&st.policy, chain.target.as_wire(), ident, who)
+            .is_some();
+        if !quick && let Some(l) = self.schedule_block(q, out, &st.policy, ident, oc) {
             return Response::Ready(self.finish(q, out, l, meta.transport));
         }
         let filter = self.filter.load();
-        if let TargetBlock::Block(rule, reason, group) = self.target_block(
-            &st,
-            filter.as_deref(),
-            who,
-            chain.target.as_wire(),
-            q.qtype,
-        ) {
+        if let TargetBlock::Block(rule, reason, group) =
+            self.target_block(&st, filter.as_deref(), who, chain.target.as_wire(), q.qtype)
+        {
             oc.status = Status::Blocked;
             oc.rule = Some(rule);
             let l = self.block_answer(q, out, group, reason);
@@ -589,8 +585,9 @@ impl Pipeline {
         };
         let mut inner = [0u8; INNER_BYTES];
         let (transport, peer) = (meta.transport, meta.peer.ip());
-        match self.resolve_stage(treq, &tq, special, groups, who, meta, &mut inner, start, oc, true)
-        {
+        match self.resolve_stage(
+            treq, &tq, special, groups, who, meta, &mut inner, start, oc, true,
+        ) {
             Staged::Now(Response::Ready(n)) => {
                 let resp = inner.get(..n).unwrap_or_default();
                 let (len, failed) = self.answer_chased(q, &chain.view(), resp, out);
