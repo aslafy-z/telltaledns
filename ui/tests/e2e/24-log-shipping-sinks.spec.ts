@@ -432,3 +432,44 @@ test('obs_010 mTLS client cert, key, and SNI fields appear in Advanced mode and 
     tls_server_name: 'siem.internal',
   });
 });
+
+// REQ: OBS-010, API-002 (ADR-292) — a sink made with an inline client certificate and key reads
+// back with the key as (hidden) and the certificate with the line break it is stored with; saving
+// a change that touches neither (here: Enabled) is accepted by the real server.
+test('obs_010 editing a sink that has a hidden client key saves a change to another field', async ({ page }) => {
+  await signIn(page);
+  const csrf = (await (await page.request.get('/api/v1/auth/status')).json()).csrfToken as string;
+  const h = { 'x-csrf-token': csrf };
+  const name = 'e2e-mtls-edit';
+  const made = await page.request.put(`/api/v1/telemetry/sinks/${name}`, {
+    headers: h,
+    data: {
+      type: 'syslog',
+      address: 'tls://siem.invalid:6514',
+      tls_cert_pem: '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
+      tls_key_pem: '-----BEGIN PRIVATE KEY----- BBBB -----END PRIVATE KEY-----',
+    },
+  });
+  expect(made.status(), await made.text()).toBe(200);
+  try {
+    await page.goto('/#/settings?tab=system');
+    const card = page.getByTestId('editor-telemetry_sink');
+    const row = card.getByTestId('entry-row').filter({ hasText: name });
+    await row.getByRole('button', { name: 'Edit', exact: true }).click();
+    const drawer = page.getByRole('dialog');
+    await drawer.getByLabel('Enabled', { exact: true }).uncheck();
+    await drawer.getByRole('button', { name: 'Check', exact: true }).click();
+    await drawer.getByRole('button', { name: 'Apply', exact: true }).click();
+    await expect(drawer).toHaveCount(0);
+
+    const read = await page.request.get('/api/v1/config/entries?kind=telemetry_sink');
+    const item = ((await read.json()).items as { name: string; definition: Record<string, unknown> }[]).find(
+      (i) => i.name === name,
+    );
+    expect(item?.definition.enabled).toBe(false);
+    expect(item?.definition.tls_key_pem).toBe('(hidden)');
+    expect(item?.definition.tls_cert_pem).toBe('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n');
+  } finally {
+    await page.request.delete(`/api/v1/telemetry/sinks/${name}`, { headers: h });
+  }
+});

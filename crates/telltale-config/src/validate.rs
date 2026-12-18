@@ -972,8 +972,9 @@ fn tls_server_name_ok(name: &str) -> bool {
     let host = name.strip_suffix('.').unwrap_or(name);
     // The TLS client (webpki) refuses a name whose last label is all digits (it reads as a
     // partial IP address).
+    // The limit of 253 is on the text as given, a trailing dot included (as the client reads it).
     !host.is_empty()
-        && host.len() <= 253
+        && name.len() <= 253
         && !host
             .rsplit('.')
             .next()

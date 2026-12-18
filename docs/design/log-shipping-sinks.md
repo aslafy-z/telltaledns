@@ -214,7 +214,7 @@ Following `crates/telltale-config/src/alert_fields.rs` (`ADR-156`, `ADR-179`, `A
 | `/api/v1/config/entries?kind=telemetry_sink` | `GET` | **Admin only** | No (`Forbidden`) | List active sinks (file + `state.db`), credentials redacted |
 | `/api/v1/telemetry/sinks/{name}` | `PUT` | **Admin only** | No (`Forbidden`) | Create/update sink in `state.db` (`If-Match`, `dryRun=true`, `Idempotency-Key`, `409 gitops_managed`, `keepInGit`) |
 | `/api/v1/telemetry/sinks/{name}` | `DELETE` | **Admin only** | No (`Forbidden`) | Remove/hide sink (`If-Match`, `dryRun=true`, `409 gitops_managed`, `keepInGit`) |
-| `/api/v1/telemetry/sinks/{name}/test` | `POST` | **Admin only** | No (`Forbidden`) | Send 1 synthetic `stream: "test"` event (5 s timeout), return `{ ok, statusCode, latencyMs, error }`; **allowed under GitOps** (`ADR-048`) |
+| `/api/v1/telemetry/sinks/{name}/test` | `POST` | **Admin only** | No (`Forbidden`) | Send 1 synthetic `stream: "test"` event (22 s at most in all, 5 s of it for a webhook request; one test at a time per sink), return `{ ok, statusCode, latencyMs, error }`; **allowed under GitOps** (`ADR-048`) |
 | `/api/v1/system/sinks` | `GET` | **Operator+** | `config:read` + operator role | Per-sink live delivery health (`name`, `type`, `format`, `streams`, `enabled`, `sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`, `lastOk`, `lastError`, federated across cluster nodes); contains **no credentials or secret URLs**, and `lastError` is shown without the addresses, URLs, and file paths it names |
 
 - `ManagedKind::TelemetrySink` integrates automatically into `state.db`, `GET /api/v1/settings/diff` (`ADR-287`), settings export/import (`ADR-268`), `telltale ctl config-diff`, and OpenAPI (`docs/api/openapi.json`).

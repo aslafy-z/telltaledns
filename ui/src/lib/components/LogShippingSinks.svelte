@@ -141,7 +141,7 @@
   const adv: Partial<Field> = { advanced: true };
   const netAdv: Partial<Field> = { advanced: true, showIf: isNet };
   const httpAdv: Partial<Field> = { advanced: true, showIf: isHttp };
-  const pemAdv: Partial<Field> = { ...netAdv, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => s.trim() || undefined };
+  const pemAdv: Partial<Field> = { ...netAdv, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => (s.trim() ? s : undefined) };
   const fields: Field[] = [
     F('type', t('Transport'), 'select', { options: ['webhook', 'syslog', 'stdout'], optionLabels: { webhook: t('HTTP / Webhook'), syslog: 'Syslog', stdout: t('Container stdout') }, initial: 'webhook' }),
     F('format', t('Format'), 'select', { optionsFor: (v) => FORMATS[kindOf(v)] ?? FORMATS.webhook, optionLabels: L, initial: 'json_lines' }),

@@ -112,12 +112,29 @@ impl PemString {
                 u32::from(c)
             ));
         }
-        Ok(Self(reflow_one_line_pem(&s).unwrap_or(s)))
+        Ok(Self(normalize_pem_text(&s)))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// REQ: OBS-010, API-002 (T59.6, ADR-292) — PEM text in the one form it is kept in: text that
+/// holds a `-----BEGIN ` marker has CRLF read as LF, no space or line break before or after it, and
+/// one line break at the end; one that arrived on one line is first reflowed into lines
+/// ([`reflow_one_line_pem`]). Anything else is returned as it was written. The same text is the
+/// same however it was pasted or read back, so a value written back as it was read is the value
+/// stored.
+#[must_use]
+pub fn normalize_pem_text(s: &str) -> String {
+    if let Some(lines) = reflow_one_line_pem(s) {
+        return lines;
+    }
+    if s.contains("-----BEGIN ") && s.contains("-----END ") {
+        return format!("{}\n", s.replace("\r\n", "\n").trim());
+    }
+    s.to_owned()
 }
 
 /// REQ: OBS-010 (T59.6, ADR-292) — PEM text that arrived on one line (a single-line input drops
@@ -974,12 +991,7 @@ mod pem_tests {
         // Already in lines: kept as written.
         assert_eq!(PemString::new(want.clone()).unwrap().as_str(), want);
         // Not a complete pair, or not PEM at all: kept as written.
-        for odd in [
-            "-----BEGIN PRIVATE KEY----- abc",
-            "-----BEGIN A----- abc -----END B-----",
-            "(hidden)",
-            "",
-        ] {
+        for odd in ["-----BEGIN PRIVATE KEY----- abc", "(hidden)", ""] {
             assert_eq!(PemString::new(odd).unwrap().as_str(), odd);
         }
         // Two blocks on one line stay two blocks.
@@ -999,5 +1011,24 @@ mod pem_tests {
         let d = format!("{p:?}");
         assert!(!d.contains("SECRETTEXT"), "{d}");
         assert!(d.contains("bytes"), "{d}");
+    }
+
+    /// REQ: OBS-010, API-002 (T59.6, ADR-292) — PEM text has one form: the same text with or
+    /// without a line break at its end, with CRLF, or with spaces around it is the same value, so
+    /// a certificate written back as it was read is the one stored.
+    #[test]
+    fn obs_010_pem_text_is_kept_in_one_form() {
+        let want = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for text in [
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\n\n",
+            "\n  -----BEGIN CERTIFICATE-----\r\nAAAA\r\n-----END CERTIFICATE-----\r\n  ",
+        ] {
+            assert_eq!(PemString::new(text).unwrap().as_str(), want, "{text:?}");
+            assert_eq!(super::normalize_pem_text(text), want, "{text:?}");
+            // Once normalised, it stays as it is.
+            assert_eq!(super::normalize_pem_text(want), want);
+        }
     }
 }

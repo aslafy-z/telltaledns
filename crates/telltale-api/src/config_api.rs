@@ -1182,14 +1182,17 @@ pub(crate) async fn delete_telemetry_sink(
 
 /// Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
 ///
-/// Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
-/// even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+/// Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),
+/// and returns delivery status and latency. One test runs at a time for a sink (`409` while one
+/// is still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only
+/// (agents are refused).
 #[utoipa::path(post, path = "/api/v1/telemetry/sinks/{name}/test", tag = "config",
     params(("name" = String, Path, description = "The sink name.")),
     responses(
         (status = 200, body = crate::model::SinkTest, description = "Delivered, or why not."),
         (status = 403, body = Problem, description = "Requires administrator role."),
         (status = 404, body = Problem, description = "No sink by that name."),
+        (status = 409, body = Problem, description = "A test of this sink is still running."),
     ))]
 pub(crate) async fn test_telemetry_sink(
     State((backend, auth)): State<Ctx>,

@@ -228,6 +228,9 @@ impl QueryFilterState {
 
 /// Shared atomic counters and live health state for one sink.
 struct SinkMetrics {
+    /// The host names and addresses this sink is configured with: the errors it records never
+    /// carry them ([`scrub_hosts`]).
+    hidden: Arc<Vec<String>>,
     dropped: Arc<AtomicU64>,
     /// Per-stream sent counts indexed by [`SinkStream::index`] (`queries`, `audit`, `anomalies`, `annotations`).
     sent: Arc<[AtomicU64; 4]>,
@@ -240,6 +243,7 @@ struct SinkMetrics {
 impl SinkMetrics {
     fn new() -> Self {
         Self {
+            hidden: Arc::new(Vec::new()),
             dropped: Arc::new(AtomicU64::new(0)),
             sent: Arc::new([
                 AtomicU64::new(0),
@@ -269,13 +273,88 @@ impl SinkMetrics {
     fn record_error(&self, msg: &str) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut e) = self.last_error.lock() {
-            *e = Some(msg.to_owned());
+            *e = Some(scrub_hosts(msg, &self.hidden));
         }
     }
 
     fn sent_total(&self) -> u64 {
         self.sent.iter().map(|c| c.load(Ordering::Relaxed)).sum()
     }
+}
+
+/// What a sink's errors say in place of a host name or address it is configured with.
+const HIDDEN_HOST: &str = "(hidden)";
+
+/// REQ: OBS-010, API-005 (ADR-292) — the host names, server names, and addresses a sink is
+/// configured with (`address`, the `url` host, `tls_server_name`), for [`scrub_hosts`].
+fn sink_hosts(c: &SinkConfig) -> Vec<String> {
+    fn host_of(authority: &str) -> Option<String> {
+        let a = authority.rsplit('@').next().unwrap_or(authority);
+        let a = a.split(['/', '?', '#']).next().unwrap_or(a);
+        let h = match a.strip_prefix('[') {
+            Some(rest) => rest.split(']').next().unwrap_or(rest),
+            None => a.rsplit_once(':').map_or(a, |(h, p)| {
+                if p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    a
+                }
+            }),
+        };
+        (!h.is_empty()).then(|| h.to_owned())
+    }
+    let mut out = Vec::new();
+    for raw in [c.address.as_deref(), c.url.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((scheme, rest)) = raw.split_once("://")
+            && scheme != "unix"
+            && let Some(h) = host_of(rest)
+        {
+            out.push(h);
+        }
+    }
+    if let Some(n) = c.tls_server_name.as_deref().filter(|n| !n.is_empty()) {
+        out.push(n.trim_end_matches('.').to_owned());
+    }
+    out.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    out.dedup();
+    out
+}
+
+/// REQ: OBS-010, API-005 (ADR-292) — `text` without any of `hosts` (ASCII case aside), each
+/// replaced by `(hidden)`: an error from a resolver or a TLS library can quote the name it was
+/// given. Works on text of any script: a match is always whole characters.
+fn scrub_hosts(text: &str, hosts: &[String]) -> String {
+    let hosts: Vec<&[u8]> = hosts
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(String::as_bytes)
+        .collect();
+    if hosts.is_empty() {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(len) = hosts
+            .iter()
+            .find(|h| bytes.len() - i >= h.len() && bytes[i..i + h.len()].eq_ignore_ascii_case(h))
+            .map(|h| h.len())
+            && text.is_char_boundary(i + len)
+        {
+            out.push_str(HIDDEN_HOST);
+            i += len;
+            continue;
+        }
+        // One whole character.
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 fn now_unix_secs() -> u64 {
@@ -835,17 +914,58 @@ pub(crate) async fn send_test_event(
     proxy: Option<&str>,
     host: &str,
 ) -> Result<(), String> {
+    // One test per sink at a time: a send that is still running (after the answer gave up on it,
+    // a name lookup can run on) keeps the next one out until its thread ends.
+    let Some(guard) = TestGuard::take(c.name.as_str()) else {
+        return Err(TEST_BUSY.to_owned());
+    };
+    let hidden = sink_hosts(c);
     let c = c.clone();
     let proxy = proxy.map(str::to_owned);
     let host = host.to_owned();
     let rt = tokio::runtime::Handle::current();
     let job = tokio::task::spawn_blocking(move || {
-        send_test_event_blocking(&c, proxy.as_deref(), &host, &rt)
+        let res = send_test_event_blocking(&c, proxy.as_deref(), &host, &rt);
+        drop(guard);
+        res
     });
-    match tokio::time::timeout(TEST_EVENT_TIMEOUT, job).await {
+    let res = match tokio::time::timeout(TEST_EVENT_TIMEOUT, job).await {
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err("the test send stopped unexpectedly".to_owned()),
         Err(_) => Err("timed out".to_owned()),
+    };
+    // The text of an error never names the host the sink is configured with.
+    res.map_err(|e| scrub_hosts(&e, &hidden))
+}
+
+/// What `send_test_event` answers while a test of the same sink is still running.
+pub(crate) const TEST_BUSY: &str = "a test of this sink is already running";
+
+/// The sinks with a test running (by name); a [`TestGuard`] holds one place and gives it back
+/// when dropped, wherever the blocking job ends.
+static TESTS_RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct TestGuard(String);
+
+impl TestGuard {
+    fn take(name: &str) -> Option<Self> {
+        let mut running = TESTS_RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running.iter().any(|n| n == name) {
+            return None;
+        }
+        running.push(name.to_owned());
+        Some(Self(name.to_owned()))
+    }
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        let mut running = TESTS_RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        running.retain(|n| n != &self.0);
     }
 }
 
@@ -1030,7 +1150,9 @@ fn spawn_worker(
 ) -> Option<RunningSink> {
     let cap = usize::try_from(s.max_buffer.max(1)).unwrap_or(10_000);
     let (tx, rx) = sync_channel::<Arc<SinkEvent>>(cap);
-    let metrics = Arc::new(SinkMetrics::new());
+    let mut sink_metrics = SinkMetrics::new();
+    sink_metrics.hidden = Arc::new(sink_hosts(s));
+    let metrics = Arc::new(sink_metrics);
     let sample_counter = Arc::new(AtomicU64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -1543,6 +1665,16 @@ fn load_client_identity(
     String,
 > {
     use rustls::pki_types::pem::PemObject as _;
+    // REQ: OBS-010 (ADR-292) — files and inline text for the pair are one or the other, whether
+    // each is complete or not (the validator says so too; a sink that bypassed it is refused here).
+    if (c.tls_cert_file.is_some() || c.tls_key_file.is_some())
+        && (c.tls_cert_pem.is_some() || c.tls_key_pem.is_some())
+    {
+        return Err(
+            "mTLS: give the client certificate and key as files or as inline text, not both"
+                .to_owned(),
+        );
+    }
     let (cert_bytes, key_bytes, cert_field, key_field) =
         if let (Some(cf), Some(kf)) = (c.tls_cert_file.as_deref(), c.tls_key_file.as_deref()) {
             (
@@ -1644,11 +1776,13 @@ fn is_tls_io_error(e: &std::io::Error) -> bool {
 
 impl TlsClientCache {
     fn new(sink: &SinkConfig) -> Result<Self, String> {
-        let cfg = build_tls_config(sink)?;
+        // The stamps are taken before the files are read: a rotation in between then shows at
+        // the next check instead of being taken for what was read.
         let stamps = match (sink.tls_cert_file.as_deref(), sink.tls_key_file.as_deref()) {
             (Some(cf), Some(kf)) => Some((file_stamp(cf), file_stamp(kf))),
             _ => None,
         };
+        let cfg = build_tls_config(sink)?;
         Ok(Self {
             sink: sink.clone(),
             cfg,
@@ -1714,7 +1848,7 @@ fn tls_server_name(
 ) -> Result<rustls::pki_types::ServerName<'static>, String> {
     let raw = override_name.unwrap_or(fallback_host);
     rustls::pki_types::ServerName::try_from(raw.to_owned())
-        .map_err(|_| format!("invalid TLS server name {raw}"))
+        .map_err(|_| "the TLS server name is not valid".to_owned())
 }
 
 /// REQ: OBS-010 (T9.11, T59.2, T59.6) — TLS client for `tls://` syslog collectors.
@@ -1729,16 +1863,16 @@ const SYSLOG_CONNECT_BUDGET: Duration = Duration::from_secs(15);
 /// REQ: OBS-010, API-002 (T59.1, ADR-292) — the destination-address check for a resolved
 /// collector: the whole target is refused when any address is link-local, cloud-metadata, or
 /// unspecified, while loopback and private LAN collectors are allowed.
-fn check_destinations(target: &str, addrs: &[SocketAddr]) -> Result<(), String> {
+fn check_destinations(addrs: &[SocketAddr]) -> Result<(), String> {
     if addrs.is_empty() {
-        return Err(format!("resolve {target}: no addresses"));
+        return Err("the collector's name resolved to no address".to_owned());
     }
     if let Some(bad) = addrs
         .iter()
         .find(|a| telltale_filter::fetch::is_link_local_or_metadata(a.ip()))
     {
         return Err(format!(
-            "{target} resolved to refused link-local/metadata/unspecified address {}",
+            "the collector resolved to a refused link-local/metadata/unspecified address {}",
             bad.ip()
         ));
     }
@@ -1750,9 +1884,9 @@ fn check_destinations(target: &str, addrs: &[SocketAddr]) -> Result<(), String> 
 pub(crate) fn resolve_syslog_addrs(target: &str) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = target
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {target}: {e}"))?
+        .map_err(|e| format!("resolve the collector's name: {e}"))?
         .collect();
-    check_destinations(target, &addrs)?;
+    check_destinations(&addrs)?;
     Ok(addrs)
 }
 
@@ -2303,18 +2437,17 @@ impl WebhookHttpClient {
         let addrs: Vec<SocketAddr> =
             tokio::net::lookup_host((self.target.bare_host.as_str(), self.target.port))
                 .await
-                .map_err(|e| format!("resolve {}: {e}", self.target.bare_host))?
+                .map_err(|e| format!("resolve the collector's name: {e}"))?
                 .collect();
         if addrs.is_empty() {
-            return Err(format!("resolve {}: no addresses", self.target.bare_host));
+            return Err("the collector's name resolved to no address".to_owned());
         }
         if let Some(bad) = addrs
             .iter()
             .find(|a| telltale_filter::fetch::is_link_local_or_metadata(a.ip()))
         {
             return Err(format!(
-                "{} resolved to refused link-local/metadata/unspecified address {}",
-                self.target.bare_host,
+                "the collector resolved to a refused link-local/metadata/unspecified address {}",
                 bad.ip()
             ));
         }
@@ -2347,7 +2480,7 @@ impl WebhookHttpClient {
                     if tls_err && let Some(cache) = self.tls_cache.as_mut() {
                         cache.reload_after_tls_error();
                     }
-                    return Err(format!("TLS with {}: {e}", self.target.bare_host));
+                    return Err(format!("TLS handshake with the collector: {e}"));
                 }
             };
             let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -3037,9 +3170,9 @@ mod tests {
         assert!(err.starts_with("connect 127.0.0.1:"), "{err}");
 
         let metadata: SocketAddr = "169.254.169.254:514".parse().unwrap();
-        assert!(check_destinations("collector.test:514", &[dead_addr, metadata]).is_err());
-        assert!(check_destinations("collector.test:514", &[dead_addr, live_addr]).is_ok());
-        assert!(check_destinations("collector.test:514", &[]).is_err());
+        assert!(check_destinations(&[dead_addr, metadata]).is_err());
+        assert!(check_destinations(&[dead_addr, live_addr]).is_ok());
+        assert!(check_destinations(&[]).is_err());
     }
 
     /// REQ: OBS-010 (T59.1) — UDP syslog sends over the first address that accepts the datagram.
@@ -3068,7 +3201,30 @@ mod tests {
             "c".repeat(60),
             "d".repeat(60)
         );
+        // Names at the 253-character limit, with and without a trailing dot.
+        let at_limit = |last: usize, dot: bool| {
+            let l = "a".repeat(63);
+            format!(
+                "{l}.{l}.{l}.{}{}",
+                "a".repeat(last),
+                if dot { "." } else { "" }
+            )
+        };
+        let (n253, n254, n253_dot, n254_dot) = (
+            at_limit(61, false),
+            at_limit(62, false),
+            at_limit(60, true),
+            at_limit(61, true),
+        );
+        assert_eq!(
+            [n253.len(), n254.len(), n253_dot.len(), n254_dot.len()],
+            [253, 254, 253, 254]
+        );
         let names = [
+            n253.as_str(),
+            n254.as_str(),
+            n253_dot.as_str(),
+            n254_dot.as_str(),
             "siem.internal",
             "SIEM-1.example.com",
             "siem.internal.",
@@ -4122,7 +4278,11 @@ match = ["id:phone-1"]
             Duration::from_secs(10),
         )
         .unwrap_err();
-        assert!(err.contains("TLS"), "{err}");
+        // The collector's alert reaches us on the read after the write, or on the write itself.
+        assert!(
+            err.contains("TLS") || err.to_lowercase().contains("alert"),
+            "{err}"
+        );
         let (peer, _) = seen.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(peer.is_none());
 
@@ -4292,7 +4452,11 @@ match = ["id:phone-1"]
                 .extend(half.as_object().unwrap().clone());
             let c: SinkConfig = serde_json::from_value(v).unwrap();
             let err = load_client_identity(&c).unwrap_err();
-            assert!(err.starts_with("mTLS needs both"), "{err}");
+            // A file half with an inline half is "both ways" rather than "half".
+            assert!(
+                err.starts_with("mTLS needs both") || err.starts_with("mTLS: give"),
+                "{err}"
+            );
             assert!(build_tls_config(&c).is_err());
             assert!(TlsClientCache::new(&c).is_err());
         }
@@ -4403,6 +4567,7 @@ match = ["id:phone-1"]
             let sent = Arc::clone(&metrics.sent);
             std::thread::spawn(move || {
                 let m = SinkMetrics {
+                    hidden: Arc::new(Vec::new()),
                     dropped,
                     sent,
                     errors,
@@ -4457,5 +4622,156 @@ match = ["id:phone-1"]
         shutdown.store(true, Ordering::Release);
         drop(tx);
         worker.join().unwrap();
+    }
+
+    fn sink_from(v: serde_json::Value) -> SinkConfig {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — a sink's errors never carry a host name or address it is
+    /// configured with, in any letter case or script, including the name a TLS library quotes.
+    #[test]
+    fn obs_010_a_sinks_errors_never_name_its_configured_host() {
+        let c = sink_from(serde_json::json!({
+            "name": "s", "type": "syslog", "address": "tls://SIEM.internal:6514",
+            "tls_server_name": "Collector.Example."
+        }));
+        let hosts = sink_hosts(&c);
+        assert_eq!(hosts, ["Collector.Example", "SIEM.internal"]);
+        let rustls_style = r#"invalid peer certificate: certificate not valid for name "siem.INTERNAL"; certificate is only valid for DnsName("other.example")"#;
+        let got = scrub_hosts(rustls_style, &hosts);
+        assert!(!got.to_lowercase().contains("siem.internal"), "{got}");
+        assert!(got.contains("invalid peer certificate"), "{got}");
+        // Text in other scripts, and a host name in one: whole characters only.
+        let multi = sink_from(serde_json::json!({
+            "name": "m", "type": "webhook", "url": "https://u:pw@münchen.例え.example:8088/in?x=1"
+        }));
+        let hosts = sink_hosts(&multi);
+        assert_eq!(hosts, ["münchen.例え.example"]);
+        assert_eq!(
+            scrub_hosts(
+                "Fehler ✓ MÜNCHEN.例え.example münchen.例え.example 失败 ü",
+                &hosts
+            ),
+            "Fehler ✓ MÜNCHEN.例え.example (hidden) 失败 ü",
+            "only an ASCII letter case is folded: a name in another script is matched as written"
+        );
+        assert_eq!(scrub_hosts("ünï 例え", &hosts), "ünï 例え");
+        // Addresses: IPv6 in brackets, a unix path is no host, no hosts is no change.
+        assert_eq!(
+            sink_hosts(&sink_from(
+                serde_json::json!({"name": "a", "type": "syslog", "address": "udp://[::1]:514"})
+            )),
+            ["::1"]
+        );
+        assert_eq!(
+            sink_hosts(&sink_from(
+                serde_json::json!({"name": "u", "type": "syslog", "address": "unix:///dev/log"})
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(scrub_hosts("anything at all", &[]), "anything at all");
+        // What a sink records is scrubbed on its way in.
+        let mut m = SinkMetrics::new();
+        m.hidden = Arc::new(sink_hosts(&c));
+        m.record_error("TLS handshake with the collector: not valid for name \"siem.internal\"");
+        let shown = m.last_error.lock().unwrap().clone().unwrap();
+        assert!(!shown.contains("siem.internal"), "{shown}");
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — the error of a test send names no configured host: not
+    /// one a lookup could not resolve, over syslog or HTTP.
+    #[test]
+    fn obs_010_a_test_send_error_names_no_configured_host() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        for v in [
+            serde_json::json!({"name": "gone-sys", "type": "syslog", "address": "tcp://collector-gone.invalid:514"}),
+            serde_json::json!({"name": "gone-tls", "type": "syslog", "address": "tls://collector-gone.invalid:6514"}),
+            serde_json::json!({"name": "gone-web", "type": "webhook", "url": "https://collector-gone.invalid/in"}),
+        ] {
+            let c = sink_from(v);
+            let e = rt
+                .block_on(send_test_event(&c, None, "node-a"))
+                .unwrap_err();
+            assert!(!e.contains("collector-gone"), "{e}");
+        }
+    }
+
+    /// REQ: OBS-010, NFR-001 (ADR-292) — one test of a sink runs at a time: while one holds the
+    /// sink's place a second is refused at once, other sinks are not held up, and the place
+    /// comes back when the first ends.
+    #[test]
+    fn obs_010_a_second_test_of_a_sink_is_refused_while_one_runs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = sink_from(serde_json::json!({"name": "guarded-sink", "type": "stdout"}));
+        let held = TestGuard::take("guarded-sink").unwrap();
+        assert!(TestGuard::take("guarded-sink").is_none());
+        assert_eq!(
+            rt.block_on(send_test_event(&c, None, "node-a"))
+                .unwrap_err(),
+            TEST_BUSY
+        );
+        drop(TestGuard::take("another-sink").unwrap());
+        drop(held);
+        assert!(rt.block_on(send_test_event(&c, None, "node-a")).is_ok());
+        // The place is back once the send has ended.
+        assert!(TestGuard::take("guarded-sink").is_some());
+    }
+
+    /// REQ: OBS-010 (ADR-292) — a client identity given as files and as inline text at once is an
+    /// error when the sink starts (the validator refuses it as well), whether each pair is
+    /// complete or not, and the error holds no key text.
+    #[test]
+    fn obs_010_a_client_identity_as_files_and_inline_fails_closed() {
+        let pki = make_mtls_pki("syslog.internal");
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_path, key_path) = (dir.path().join("c.crt"), dir.path().join("c.key"));
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "name": "both", "type": "syslog", "address": "tls://127.0.0.1:6514",
+                "tls_ca_pem": pki.ca_pem
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            sink_from(v)
+        };
+        let files = serde_json::json!({
+            "tls_cert_file": cert_path.to_str().unwrap(), "tls_key_file": key_path.to_str().unwrap()
+        });
+        let inline = serde_json::json!({
+            "tls_cert_pem": pki.client_cert_pem, "tls_key_pem": pki.client_key_pem
+        });
+        // Each way alone works.
+        assert!(
+            load_client_identity(&base(files.clone()))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            load_client_identity(&base(inline.clone()))
+                .unwrap()
+                .is_some()
+        );
+        let mut both = files.as_object().unwrap().clone();
+        both.extend(inline.as_object().unwrap().clone());
+        let mixed = serde_json::json!({
+            "tls_cert_file": cert_path.to_str().unwrap(), "tls_key_pem": pki.client_key_pem
+        });
+        for extra in [serde_json::Value::Object(both), mixed] {
+            let e = load_client_identity(&base(extra)).unwrap_err();
+            assert!(e.contains("not both"), "{e}");
+            assert!(!e.contains("PRIVATE KEY"), "{e}");
+        }
     }
 }

@@ -3766,8 +3766,10 @@ export interface paths {
         put?: never;
         /**
          * Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).
-         * @description Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed
-         *     even under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).
+         * @description Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),
+         *     and returns delivery status and latency. One test runs at a time for a sink (`409` while one
+         *     is still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only
+         *     (agents are refused).
          */
         post: operations["test_telemetry_sink"];
         delete?: never;
@@ -20715,6 +20717,15 @@ export interface operations {
             };
             /** @description No sink by that name. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A test of this sink is still running. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

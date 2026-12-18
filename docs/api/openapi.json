@@ -12674,7 +12674,7 @@
           "config"
         ],
         "summary": "Send one synthetic test event to an external log / SIEM sink (OBS-010, T59.3, ADR-292).",
-        "description": "Runs from this node with a 5-second timeout and returns delivery status and latency. Allowed\neven under `GitOps` authority (`ADR-048`). Administrators only (agents are refused).",
+        "description": "Runs from this node, gives up after 22 seconds in all (a webhook request has 5 of its own),\nand returns delivery status and latency. One test runs at a time for a sink (`409` while one\nis still running). Allowed even under `GitOps` authority (`ADR-048`). Administrators only\n(agents are refused).",
         "operationId": "test_telemetry_sink",
         "parameters": [
           {
@@ -12710,6 +12710,16 @@
           },
           "404": {
             "description": "No sink by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A test of this sink is still running.",
             "content": {
               "application/json": {
                 "schema": {
