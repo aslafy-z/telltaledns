@@ -3622,7 +3622,8 @@ export interface paths {
          * Live delivery health of external log & SIEM event sinks (OBS-010, T59.3, ADR-292).
          * @description Reports per-sink counts (`sentTotal`, `droppedTotal`, `errorsTotal`, `spillBytes`), last
          *     successful delivery time, and last error across the node or cluster. Never includes
-         *     credentials or secret URLs.
+         *     credentials, secret URLs, addresses, or file paths (`lastError` is shown without them).
+         *     Operators and administrators; an agent token needs `config:read` and an operator-level role.
          */
         get: operations["system_sinks"];
         put?: never;
@@ -3736,8 +3737,11 @@ export interface paths {
          * Add or change an external log / SIEM event sink (OBS-010, T59.3, ADR-292).
          * @description The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
          *     the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
-         *     path) can only be set in the configuration file (422); use inline `token`, `headers`, and
-         *     `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+         *     path) can only be set in the configuration file (422); use inline `token`, `headers`,
+         *     `tls_ca_pem`, and, for mutual TLS, `tls_cert_pem` with `tls_key_pem` (the key reads back as
+         *     `(hidden)`) and `tls_server_name` from the API or web UI. `token_file`, `headers_file`,
+         *     `tls_cert_file`, and `tls_key_file` are accepted only for paths in the folders a node allows
+         *     for secrets. Administrators only (agents are refused).
          */
         put: operations["put_telemetry_sink"];
         post?: never;
@@ -20395,6 +20399,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemSinksView"];
+                };
+            };
+            /** @description Requires the operator role. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

@@ -416,7 +416,7 @@ test('obs_010 mTLS client cert, key, and SNI fields appear in Advanced mode and 
   const drawer = page.getByRole('dialog');
   await drawer.getByTestId('preset-select').selectOption('syslog-cef');
   await drawer.getByLabel('Client cert (PEM)', { exact: true }).fill('-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----');
-  await drawer.getByLabel('Client key (PEM)', { exact: true }).fill('-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----');
+  await drawer.getByLabel('Client key (PEM)', { exact: true }).fill('-----BEGIN PRIVATE KEY----- KEY -----END PRIVATE KEY-----');
   await drawer.getByLabel('TLS server name', { exact: true }).fill('siem.internal');
   await drawer.getByRole('button', { name: 'Check', exact: true }).click();
   await drawer.getByRole('button', { name: 'Apply', exact: true }).click();
@@ -427,7 +427,8 @@ test('obs_010 mTLS client cert, key, and SNI fields appear in Advanced mode and 
     type: 'syslog',
     format: 'cef',
     tls_cert_pem: '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
-    tls_key_pem: '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+    // A masked input holds one line: the server reads it back as PEM lines.
+    tls_key_pem: '-----BEGIN PRIVATE KEY----- KEY -----END PRIVATE KEY-----',
     tls_server_name: 'siem.internal',
   });
 });

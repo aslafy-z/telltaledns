@@ -1105,8 +1105,11 @@ pub(crate) async fn test_alert_destination(
 ///
 /// The body has the same fields as `[[telemetry.sink]]` in `telltale.toml` (the name comes from
 /// the path). Host filesystem paths (`type = "file"`, `path`, `unix://` syslog, `tls_ca` file
-/// path) can only be set in the configuration file (422); use inline `token`, `headers`, and
-/// `tls_ca_pem` from the API or web UI. Administrators only (agents are refused).
+/// path) can only be set in the configuration file (422); use inline `token`, `headers`,
+/// `tls_ca_pem`, and, for mutual TLS, `tls_cert_pem` with `tls_key_pem` (the key reads back as
+/// `(hidden)`) and `tls_server_name` from the API or web UI. `token_file`, `headers_file`,
+/// `tls_cert_file`, and `tls_key_file` are accepted only for paths in the folders a node allows
+/// for secrets. Administrators only (agents are refused).
 #[utoipa::path(put, path = "/api/v1/telemetry/sinks/{name}", tag = "config",
     params(("name" = String, Path, description = "The sink name."), DryRun),
     request_body = Object,

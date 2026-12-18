@@ -922,8 +922,8 @@ fn validate_syslog_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'
     // REQ: OBS-010 (T9.11, T59.2, T59.6)
     if sink_has_tls(s) && !a.starts_with("tls://") {
         r.err(
-            format!("{p}.tls_ca"),
-            "TLS options are only for tls:// syslog or https:// webhook sinks",
+            format!("{p}.{}", first_tls_field(s).unwrap_or("tls_ca")),
+            "TLS options are only for tls:// syslog sinks",
         );
     }
     if s.facility > 23 {
@@ -940,14 +940,52 @@ fn validate_syslog_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'
     }
 }
 
+/// The first TLS option a sink sets (the field a "TLS options are only for ..." error names).
+fn first_tls_field(s: &crate::schema::SinkConfig) -> Option<&'static str> {
+    [
+        (s.tls_ca.is_some(), "tls_ca"),
+        (s.tls_ca_pem.is_some(), "tls_ca_pem"),
+        (s.tls_cert_file.is_some(), "tls_cert_file"),
+        (s.tls_key_file.is_some(), "tls_key_file"),
+        (s.tls_cert_pem.is_some(), "tls_cert_pem"),
+        (s.tls_key_pem.is_some(), "tls_key_pem"),
+        (s.tls_server_name.is_some(), "tls_server_name"),
+    ]
+    .into_iter()
+    .find_map(|(set, name)| set.then_some(name))
+}
+
 fn sink_has_tls(s: &crate::schema::SinkConfig) -> bool {
-    s.tls_ca.is_some()
-        || s.tls_ca_pem.is_some()
-        || s.tls_cert_file.is_some()
-        || s.tls_key_file.is_some()
-        || s.tls_cert_pem.is_some()
-        || s.tls_key_pem.is_some()
-        || s.tls_server_name.is_some()
+    first_tls_field(s).is_some()
+}
+
+/// Whether the TLS client takes `name` as a server name (rustls' `ServerName`): an IP address, or
+/// a DNS name of labels of letters, digits, `-` and `_` (1 to 63 characters, no `-` at either
+/// end), at most 253 characters, with an optional final dot. A test in `telltale` holds this to
+/// what the client does.
+///
+/// REQ: OBS-010 (T59.6, ADR-292)
+fn tls_server_name_ok(name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let host = name.strip_suffix('.').unwrap_or(name);
+    // The TLS client (webpki) refuses a name whose last label is all digits (it reads as a
+    // partial IP address).
+    !host.is_empty()
+        && host.len() <= 253
+        && !host
+            .rsplit('.')
+            .next()
+            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 fn validate_sink_tls(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>) {
@@ -996,19 +1034,11 @@ fn validate_sink_tls(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>)
             }
         }
     }
-    if let Some(sni) = s.tls_server_name.as_ref() {
-        let name = sni.as_str();
-        if name.is_empty()
-            || name.len() > 253
-            || name
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        {
-            r.err(
-                format!("{p}.tls_server_name"),
-                "must be a non-empty hostname or IP address without spaces",
-            );
-        }
+    if (s.tls_server_name.as_ref()).is_some_and(|n| !tls_server_name_ok(n.as_str())) {
+        r.err(
+            format!("{p}.tls_server_name"),
+            "must be a host name (letters, digits, `-`, `_`, dots) or an IP address",
+        );
     }
 }
 
@@ -1039,7 +1069,7 @@ fn validate_sink_common(
     validate_sink_tls(s, p, r);
     if !matches!(s.kind, crate::SinkKind::Syslog | crate::SinkKind::Webhook) && sink_has_tls(s) {
         r.err(
-            format!("{p}.tls_ca"),
+            format!("{p}.{}", first_tls_field(s).unwrap_or("tls_ca")),
             "TLS options are only for tls:// syslog or https:// webhook sinks",
         );
     }
@@ -1087,7 +1117,7 @@ fn validate_webhook_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<
     }
     if sink_has_tls(s) && !u.starts_with("https://") {
         r.err(
-            format!("{p}.tls_ca"),
+            format!("{p}.{}", first_tls_field(s).unwrap_or("tls_ca")),
             "TLS options are only for https:// webhook URLs",
         );
     }

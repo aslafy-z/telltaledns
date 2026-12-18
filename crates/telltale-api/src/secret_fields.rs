@@ -199,6 +199,68 @@ pub fn hide_urls_in_text(text: &str) -> String {
     url_secrets::hide_urls_in_text(text)
 }
 
+/// REQ: OBS-010, API-005 (ADR-292) — `text`, an error a log-shipping sink recorded, without where
+/// it was going: addresses go as [`hide_urls_in_text`] has them and then whole (a scheme, host,
+/// port, and path), and so do `host:port` words, IP addresses, and file paths. What is left says
+/// what went wrong (`Connection refused`, `tls_cert_file: cannot read the file`, `HTTP 503`).
+#[must_use]
+pub fn hide_places_in_text(text: &str) -> String {
+    let text = hide_urls_in_text(text);
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut core =
+            word.trim_matches(|c: char| matches!(c, ':' | ',' | ';' | '(' | '`' | '"' | '\''));
+        // A closing bracket that has no opening one in the word belongs to the sentence.
+        while core.ends_with(')') && core.matches(')').count() > core.matches('(').count() {
+            core = core.trim_end_matches(')');
+            core = core.trim_end_matches([':', ',', ';', '`', '"', '\'']);
+        }
+        if !core.is_empty() && is_place(core) {
+            out.push_str(&word.replacen(core, HIDDEN, 1));
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// Whether one word of an error text is an address, a `host:port`, an IP address, or a file path.
+fn is_place(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if word.contains("://")
+        || word.starts_with('/')
+        || word.starts_with("./")
+        || word.starts_with("~/")
+        || word.starts_with("\\\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+    {
+        return true;
+    }
+    if word
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return true;
+    }
+    // `host:port`, `1.2.3.4:514`, `[::1]:514`.
+    word.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && host
+                .trim_matches(['[', ']'])
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    })
+}
+
 fn hide_url_field(o: &mut Map<String, Value>, kind: &str, field: &str) {
     if let Some(Value::String(s)) = o.get_mut(field) {
         *s = url_secrets::hide_url(s, shape_of(kind, field));
@@ -374,7 +436,9 @@ fn hide_member(kind: &str, path: &[String], value: &mut Value) {
                 *s = url_secrets::hide_url(s, shape_of(kind, field));
             }
         }
-        ("telemetry_sink", "token") if !value.is_null() => *value = HIDDEN.into(),
+        // `token` and the inline key: the Carrier/Secret scalars of `SINK_FIELDS` (a test checks
+        // that this list covers each one).
+        ("telemetry_sink", "token" | "tls_key_pem") if !value.is_null() => *value = HIDDEN.into(),
         ("upstream", "headers" | "args") | ("telemetry_sink", "headers") if deeper => {
             *value = HIDDEN.into();
         }
@@ -3381,10 +3445,11 @@ mod tests {
         assert_eq!(tuned["headers"]["X-Api-Key"], "hdr-secret");
         assert_eq!(tuned["url"], stored["url"]);
 
-        // Moving the target host while keeping `token: "(hidden)"` is refused (no exfiltration).
-        let mut hijacked = read.clone();
-        hijacked["url"] = json!("https://attacker.example/steal");
-        assert!(restore_hidden("telemetry_sink", &mut hijacked, Some(&stored)).is_err());
+        // Moving the target host while keeping `token: "(hidden)"` is refused: a hidden value
+        // goes back only to the address it was stored for.
+        let mut moved_url = read.clone();
+        moved_url["url"] = json!("https://collector.example/path");
+        assert!(restore_hidden("telemetry_sink", &mut moved_url, Some(&stored)).is_err());
 
         // Inline mTLS private key (`tls_key_pem`) is redacted, restored when tuning changes,
         // and refused if `tls_cert_pem` or `tls_server_name` moves.
@@ -3406,7 +3471,7 @@ mod tests {
         restore_hidden("telemetry_sink", &mut tuned_mtls, Some(&stored_mtls)).unwrap();
         assert_eq!(tuned_mtls["tls_key_pem"], stored_mtls["tls_key_pem"]);
         let mut moved_sni = read_mtls.clone();
-        moved_sni["tls_server_name"] = json!("evil.example");
+        moved_sni["tls_server_name"] = json!("other.example");
         assert!(restore_hidden("telemetry_sink", &mut moved_sni, Some(&stored_mtls)).is_err());
 
         // JSON Patch diff on `/telemetry/sink/...` hides secrets.
@@ -3419,5 +3484,86 @@ mod tests {
             kind_of_path("/api/v1/telemetry/sinks/siem"),
             Some("telemetry_sink")
         );
+    }
+
+    /// REQ: OBS-010, API-005 (ADR-292) — a sink's recorded error leaves without addresses, host
+    /// names with a port, IP addresses, or file paths, and keeps what went wrong.
+    #[test]
+    fn api_005_a_sink_error_text_is_shown_without_places() {
+        for (input, want) in [
+            (
+                "connect 127.0.0.1:25516: Connection refused (os error 111)",
+                "connect (hidden): Connection refused (os error 111)",
+            ),
+            (
+                "connect [::1]:25516: Connection refused (os error 111)",
+                "connect (hidden): Connection refused (os error 111)",
+            ),
+            (
+                "resolve collector.internal:514: failed to lookup address information",
+                "resolve (hidden): failed to lookup address information",
+            ),
+            (
+                "collector.internal:514 resolved to refused link-local/metadata/unspecified address 169.254.169.254",
+                "(hidden) resolved to refused link-local/metadata/unspecified address (hidden)",
+            ),
+            (
+                "/var/lib/telltale/secrets/token: Permission denied (os error 13)",
+                "(hidden): Permission denied (os error 13)",
+            ),
+            (
+                "POST https://u:pw@siem.internal:8088/services/collector?tok=xyz failed",
+                "POST (hidden) failed",
+            ),
+            (
+                "tls_cert_file: cannot read the file",
+                "tls_cert_file: cannot read the file",
+            ),
+            (
+                "HTTP 503 Service Unavailable",
+                "HTTP 503 Service Unavailable",
+            ),
+            ("timed out", "timed out"),
+        ] {
+            let got = hide_places_in_text(input);
+            assert_eq!(got, want, "{input}");
+        }
+    }
+
+    /// REQ: API-005, OBS-010 (ADR-292) — a single-field JSON Patch operation on a sink's secret
+    /// field (`token`, the inline key `tls_key_pem`, one header) shows `(hidden)` in a diff, like
+    /// the whole entry does; every secret carrier of `SINK_FIELDS` is covered.
+    #[test]
+    fn api_005_a_single_field_op_on_a_sink_secret_is_hidden_in_a_diff() {
+        use telltale_config::sink_fields::{Placement, SINK_FIELDS, Support};
+        let secret_fields: Vec<&str> = SINK_FIELDS
+            .iter()
+            .filter(|f| f.placement == Placement::Carrier && f.support == Support::Secret)
+            .map(|f| f.name)
+            .collect();
+        assert!(secret_fields.contains(&"tls_key_pem"), "{secret_fields:?}");
+        for field in secret_fields.iter().filter(|f| **f != "headers") {
+            for op in ["replace", "add"] {
+                let mut ops = vec![json!({
+                    "op": op,
+                    "path": format!("/telemetry/sink/2/{field}"),
+                    "value": "-----BEGIN PRIVATE KEY-----\nKEYTEXTMARKER\n-----END PRIVATE KEY-----"
+                })];
+                hide_diff(&mut ops);
+                assert_eq!(ops[0]["value"], HIDDEN, "{op} {field}");
+            }
+        }
+        // A header, one at a time.
+        let mut ops = vec![json!({
+            "op": "add", "path": "/telemetry/sink/2/headers/X-Api-Key", "value": "KEYTEXTMARKER"
+        })];
+        hide_diff(&mut ops);
+        assert_eq!(ops[0]["value"], HIDDEN);
+        // Fields that are not secrets are left as they are.
+        let mut ops = vec![json!({
+            "op": "replace", "path": "/telemetry/sink/2/tls_server_name", "value": "siem.internal"
+        })];
+        hide_diff(&mut ops);
+        assert_eq!(ops[0]["value"], "siem.internal");
     }
 }
