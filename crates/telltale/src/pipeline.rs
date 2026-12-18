@@ -2098,9 +2098,9 @@ impl Pipeline {
                     && oc.status == Status::Cached
                     && needs_dns64(&out[..len], &d.exclude)
                 {
-                    return Staged::Now(self.dns64_after_cache(
-                        req, &q, d, meta, out, len, start, *oc, quiet,
-                    ));
+                    return Staged::Now(
+                        self.dns64_after_cache(req, &q, d, meta, out, len, start, *oc, quiet),
+                    );
                 }
                 Staged::Now(Response::Ready(self.finish(&q, out, len, meta.transport)))
             }
@@ -2539,9 +2539,7 @@ impl Pipeline {
                 stale_ok,
                 dns64,
             };
-            let settled = this
-                .deferred_answer(&req, miss, transport, who, oc)
-                .await;
+            let settled = this.deferred_answer(&req, miss, transport, who, oc).await;
             let rcode = settled.answer.as_deref().map(response_rcode);
             this.metrics.record(
                 proto(transport),
@@ -7762,3 +7760,7 @@ value = "192.168.5.100"
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_chase_tests.rs"]
+mod chase_tests;
