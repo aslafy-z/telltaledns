@@ -243,7 +243,13 @@ bot_token_file = "/run/secrets/telegram-bot-token"</code></pre>
       <tr><td>The DNS messages themselves</td><td><code>[telemetry.dnstap]</code></td><td>A dnstap reader on a Unix socket or TCP</td></tr>
     </tbody>
   </table></div>
-<pre><code>[[telemetry.sink]]
+<pre><code>[telemetry.otlp]
+endpoint = "http://otel-collector:4318"   # OTLP/HTTP
+interval_secs = 60
+traces_sample_every = 1000                # 1 query in 1,000 (0: none, the default)
+traces_slow_ms = 250                      # and every query that took at least 250 ms (0: none)
+
+[[telemetry.sink]]
 name = "splunk"
 type = "webhook"
 url = "https://splunk.local:8088/services/collector/event"
