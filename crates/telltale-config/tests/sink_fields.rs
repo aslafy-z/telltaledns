@@ -63,18 +63,26 @@ fn api_002_sink_placements_partition_the_fields() {
         tuning.len() + carriers.len() + routing.len(),
         SINK_FIELDS.len()
     );
-    assert_eq!(carriers, ["url", "token", "headers"]);
+    assert_eq!(carriers, ["tls_key_pem", "url", "token", "headers"]);
     assert_eq!(count_placed(Placement::Tuning), tuning.len());
     assert_eq!(count_placed(Placement::Carrier), carriers.len());
     assert_eq!(count_placed(Placement::Routing), routing.len());
-    let built: [&str; 3] = names_placed(Placement::Carrier);
+    let built: [&str; 4] = names_placed(Placement::Carrier);
     assert_eq!(built.as_slice(), carriers.as_slice());
 }
 
 #[test]
 fn obs_010_sink_credential_files_and_host_paths_are_detected() {
     let files: Vec<&str> = credential_file_names().collect();
-    assert_eq!(files, ["token_file", "headers_file"]);
+    assert_eq!(
+        files,
+        [
+            "tls_cert_file",
+            "tls_key_file",
+            "token_file",
+            "headers_file"
+        ]
+    );
 
     let file_sink: SinkConfig = serde_json::from_value(json!({
         "name": "f", "type": "file", "path": "/var/log/tt.jsonl"
@@ -104,7 +112,7 @@ fn obs_010_sink_credential_files_and_host_paths_are_detected() {
         if f.file.is_some() {
             assert!(matches!(f.support, Support::Scan | Support::Secret));
         }
-        if matches!(f.name, "token" | "headers") {
+        if matches!(f.name, "token" | "headers" | "tls_key_pem") {
             assert_eq!(f.support, Support::Secret);
         }
     }

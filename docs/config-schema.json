@@ -3963,6 +3963,46 @@
             "string",
             "null"
           ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_cert_file": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — mTLS client certificate chain PEM file (`tls://` syslog\nor `https://` webhook; auto-reloaded on disk rotation; `ADR-179` secret-folder guard via API/UI).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_cert_pem": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client certificate chain (replicates across cluster).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_key_file": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — mTLS client private key PEM file paired with `tls_cert_file`\n(`ADR-179` secret-folder guard via API/UI).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_key_pem": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client private key paired with `tls_cert_pem`\n(redacted as `(hidden)` in API, diff, audit, `keepInGit`, and support bundles).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u0009\\u000B-\\u000C\\u000E-\\u001F\\u007F-\\u009F]*$"
+        },
+        "tls_server_name": {
+          "description": "REQ: OBS-010 (T59.6, ADR-292) — optional TLS SNI / server certificate hostname override\n(e.g., when connecting by IP/VIP to a collector whose certificate SAN is a DNS name).",
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "token": {

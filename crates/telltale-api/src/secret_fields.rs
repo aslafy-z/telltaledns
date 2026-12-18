@@ -250,10 +250,12 @@ pub fn hide_credentials(kind: &str, def: &mut Value) {
         }
         "telemetry_sink" => {
             hide_url_field(o, kind, "url");
-            if let Some(v) = o.get_mut("token")
-                && !v.is_null()
-            {
-                *v = HIDDEN.into();
+            for f in ["token", "tls_key_pem"] {
+                if let Some(v) = o.get_mut(f)
+                    && !v.is_null()
+                {
+                    *v = HIDDEN.into();
+                }
             }
             if let Some(Value::Object(headers)) = o.get_mut("headers") {
                 for v in headers.values_mut() {
@@ -887,7 +889,7 @@ const ALERT_DESTINATION_POLICY: Policy = Policy {
 
 const TELEMETRY_SINK_POLICY: Policy = Policy {
     tuning: &TELEMETRY_SINK_TUNING,
-    carriers: &["token", "headers"],
+    carriers: &["token", "headers", "tls_key_pem"],
     addresses: &[("url", Shape::Web)],
 };
 
@@ -1198,7 +1200,7 @@ fn restore_upstream(
     Ok(())
 }
 
-/// First hidden marker in a `telemetry_sink` definition (`url`, `token`, or `headers.*`).
+/// First hidden marker in a `telemetry_sink` definition (`url`, `token`, `tls_key_pem`, or `headers.*`).
 fn first_sink_marker(o: &Map<String, Value>) -> Option<String> {
     if o.get("url")
         .and_then(Value::as_str)
@@ -1206,8 +1208,10 @@ fn first_sink_marker(o: &Map<String, Value>) -> Option<String> {
     {
         return Some("url".to_owned());
     }
-    if o.get("token").and_then(Value::as_str) == Some(HIDDEN) {
-        return Some("token".to_owned());
+    for f in ["token", "tls_key_pem"] {
+        if o.get(f).and_then(Value::as_str) == Some(HIDDEN) {
+            return Some(f.to_owned());
+        }
     }
     if let Some(Value::Object(headers)) = o.get("headers") {
         for (name, v) in headers {
@@ -1252,13 +1256,15 @@ fn restore_telemetry_sink(
         }
     }
     restore_url_field(written, Some(old), "url", Shape::Web, seen)?;
-    if let Some(tok) = written.get_mut("token")
-        && tok.as_str() == Some(HIDDEN)
-    {
-        let Some(kept) = old.get("token").filter(|v| !v.is_null()) else {
-            return Err(cant_save("token"));
-        };
-        *tok = seen.copy_of(kept).map_err(|()| cant_save("token"))?;
+    for f in ["token", "tls_key_pem"] {
+        if let Some(val) = written.get_mut(f)
+            && val.as_str() == Some(HIDDEN)
+        {
+            let Some(kept) = old.get(f).filter(|v| !v.is_null()) else {
+                return Err(cant_save(f));
+            };
+            *val = seen.copy_of(kept).map_err(|()| cant_save(f))?;
+        }
     }
     if let Some(Value::Object(headers)) = written.get_mut("headers") {
         for (name, v) in headers.iter_mut() {
@@ -3379,6 +3385,29 @@ mod tests {
         let mut hijacked = read.clone();
         hijacked["url"] = json!("https://attacker.example/steal");
         assert!(restore_hidden("telemetry_sink", &mut hijacked, Some(&stored)).is_err());
+
+        // Inline mTLS private key (`tls_key_pem`) is redacted, restored when tuning changes,
+        // and refused if `tls_cert_pem` or `tls_server_name` moves.
+        let stored_mtls = json!({
+            "name": "mtls-siem",
+            "type": "syslog",
+            "address": "tls://10.0.0.5:6514",
+            "tls_server_name": "siem.internal",
+            "tls_cert_pem": "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
+            "tls_key_pem": "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+            "batch": 200
+        });
+        let mut read_mtls = stored_mtls.clone();
+        hide_credentials("telemetry_sink", &mut read_mtls);
+        assert_eq!(read_mtls["tls_key_pem"], HIDDEN);
+        assert_eq!(read_mtls["tls_cert_pem"], stored_mtls["tls_cert_pem"]);
+        let mut tuned_mtls = read_mtls.clone();
+        tuned_mtls["batch"] = json!(500);
+        restore_hidden("telemetry_sink", &mut tuned_mtls, Some(&stored_mtls)).unwrap();
+        assert_eq!(tuned_mtls["tls_key_pem"], stored_mtls["tls_key_pem"]);
+        let mut moved_sni = read_mtls.clone();
+        moved_sni["tls_server_name"] = json!("evil.example");
+        assert!(restore_hidden("telemetry_sink", &mut moved_sni, Some(&stored_mtls)).is_err());
 
         // JSON Patch diff on `/telemetry/sink/...` hides secrets.
         let mut ops =

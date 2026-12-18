@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ByteSize, Cidr, ListenAddr, SafeString};
+use crate::types::{ByteSize, Cidr, ListenAddr, PemString, SafeString};
 
 /// Current config schema version. Bump with a migration when the schema changes incompatibly.
 pub const CONFIG_VERSION: u32 = 1;
@@ -2851,7 +2851,26 @@ pub struct SinkConfig {
     /// REQ: OBS-010 (T59.2, ADR-292) — inline PEM CA certificate(s) trusted besides the public
     /// roots (`tls://` syslog or `https://` webhook; writable from API/UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_ca_pem: Option<SafeString>,
+    pub tls_ca_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — mTLS client certificate chain PEM file (`tls://` syslog
+    /// or `https://` webhook; auto-reloaded on disk rotation; `ADR-179` secret-folder guard via API/UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_file: Option<SafeString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — mTLS client private key PEM file paired with `tls_cert_file`
+    /// (`ADR-179` secret-folder guard via API/UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_file: Option<SafeString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client certificate chain (replicates across cluster).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — inline PEM mTLS client private key paired with `tls_cert_pem`
+    /// (redacted as `(hidden)` in API, diff, audit, `keepInGit`, and support bundles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_pem: Option<PemString>,
+    /// REQ: OBS-010 (T59.6, ADR-292) — optional TLS SNI / server certificate hostname override
+    /// (e.g., when connecting by IP/VIP to a collector whose certificate SAN is a DNS name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<SafeString>,
     /// `syslog`: the facility number (16 = local0).
     #[serde(default = "default_sink_facility")]
     pub facility: u8,

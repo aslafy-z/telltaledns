@@ -134,36 +134,47 @@
   ];
 
   const F = (key: string, label: string, type: Field['type'], extra?: Partial<Field>): Field => ({ key, label, type, ...extra });
+  const http: Partial<Field> = { showIf: isHttp };
+  const sys: Partial<Field> = { showIf: isSys };
+  const adv: Partial<Field> = { advanced: true };
+  const netAdv: Partial<Field> = { advanced: true, showIf: isNet };
+  const httpAdv: Partial<Field> = { advanced: true, showIf: isHttp };
+  const pemAdv: Partial<Field> = { ...netAdv, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => s.trim() || undefined };
   const fields: Field[] = [
     F('type', t('Transport'), 'select', { options: ['webhook', 'syslog', 'stdout'], optionLabels: { webhook: t('HTTP / Webhook'), syslog: 'Syslog', stdout: t('Container stdout') }, initial: 'webhook' }),
     F('format', t('Format'), 'select', { optionsFor: (v) => FORMATS[kindOf(v)] ?? FORMATS.webhook, optionLabels: L, initial: 'json_lines' }),
     F('enabled', t('Enabled'), 'bool', { defaultTrue: true, initial: true }),
     F('streams', t('Streams'), 'multi', { options: ['queries', 'audit', 'anomalies', 'annotations'], optionLabels: { queries: t('DNS queries'), audit: t('Audit log'), anomalies: t('Anomalies'), annotations: t('Annotations') }, initial: ['queries'] }),
-    F('url', 'URL', 'text', { placeholder: 'https://collector.local/ingest', showIf: isHttp }),
-    F('address', t('Address'), 'text', { placeholder: 'tls://siem.local:6514', showIf: isSys }),
-    F('token', t('Auth token'), 'secret', { showIf: isHttp }),
-    F('token_scheme', t('Auth scheme'), 'text', { placeholder: 'Bearer', showIf: isHttp }),
-    F('compression', t('Compression'), 'select', { options: ['none', 'gzip', 'zstd'], showIf: isHttp }),
-    F('facility', t('Facility (0–23)'), 'number', { placeholder: '16', showIf: isSys }),
+    F('url', 'URL', 'text', http),
+    F('address', t('Address'), 'text', sys),
+    F('token', t('Auth token'), 'secret', http),
+    F('token_scheme', t('Auth scheme'), 'text', http),
+    F('compression', t('Compression'), 'select', { options: ['none', 'gzip', 'zstd'], ...http }),
+    F('facility', t('Facility (0–23)'), 'number', sys),
     F('index', t('Index'), 'text', { showIf: isIdx }),
     F('source', t('Source'), 'text', { showIf: isHec }),
     F('sourcetype', 'Sourcetype', 'text', { showIf: isHec }),
     F('labels', t('Labels (key=value)'), 'lines', { showIf: isLoki, toText: (v) => fmtMap(v, '='), fromText: (s) => parseMap(s, '=') }),
-    F('headers', t('Headers (Name: Value)'), 'lines', { showIf: isHttp, toText: (v) => fmtMap(v, ': '), fromText: (s) => parseMap(s, ':') }),
-    F('tls_ca_pem', t('Private CA (PEM)'), 'lines', { advanced: true, showIf: isNet, toText: (v) => (typeof v === 'string' ? v : ''), fromText: (s) => s.trim() || undefined }),
-    F('token_file', t('Token file'), 'text', { placeholder: '/run/secrets/siem-token', advanced: true, showIf: isHttp }),
-    F('headers_file', t('Headers file'), 'text', { advanced: true, showIf: isHttp }),
-    F('use_proxy', t('Use outbound proxy'), 'bool', { advanced: true, showIf: isHttp }),
-    F('node_only', t('This node only'), 'bool', { advanced: true }),
-    F('batch', t('Batch size'), 'number', { placeholder: '500', advanced: true, showIf: notOut }),
-    F('flush_secs', t('Flush interval (s)'), 'number', { placeholder: '2', advanced: true, showIf: notOut }),
-    F('max_buffer', t('Queue cap'), 'number', { placeholder: '10000', advanced: true }),
-    F('spill_max_bytes', t('Disk spill cap (bytes)'), 'number', { placeholder: '0', advanced: true, showIf: isHttp }),
-    F('statuses', t('Statuses'), 'multi', { options: ['blocked', 'allowed', 'error', 'cached', 'local', 'forwarded'], omitEmpty: true, advanced: true }),
-    F('rcodes', 'Rcodes', 'lines', { placeholder: 'SERVFAIL', advanced: true, toText: (v) => (Array.isArray(v) ? v.join('\n') : ''), fromText: (s) => { const l = s.split('\n').map((x) => x.trim().toUpperCase()).filter(Boolean); return l.length ? l : undefined; } }),
-    F('groups', t('Client groups'), 'lines', { advanced: true }),
-    F('min_latency_ms', t('Min latency (ms)'), 'number', { advanced: true }),
-    F('sample_every', t('Sample 1 in N'), 'number', { placeholder: '1', advanced: true }),
+    F('headers', t('Headers (Name: Value)'), 'lines', { ...http, toText: (v) => fmtMap(v, ': '), fromText: (s) => parseMap(s, ':') }),
+    F('tls_ca_pem', t('Private CA (PEM)'), 'lines', pemAdv),
+    F('tls_cert_pem', t('Client cert (PEM)'), 'lines', pemAdv),
+    F('tls_key_pem', t('Client key (PEM)'), 'lines', pemAdv),
+    F('tls_cert_file', t('Client cert file'), 'text', netAdv),
+    F('tls_key_file', t('Client key file'), 'text', netAdv),
+    F('tls_server_name', t('TLS server name'), 'text', netAdv),
+    F('token_file', t('Token file'), 'text', httpAdv),
+    F('headers_file', t('Headers file'), 'text', httpAdv),
+    F('use_proxy', t('Use outbound proxy'), 'bool', httpAdv),
+    F('node_only', t('This node only'), 'bool', adv),
+    F('batch', t('Batch size'), 'number', { ...adv, showIf: notOut }),
+    F('flush_secs', t('Flush interval (s)'), 'number', { ...adv, showIf: notOut }),
+    F('max_buffer', t('Queue cap'), 'number', adv),
+    F('spill_max_bytes', t('Disk spill cap (bytes)'), 'number', httpAdv),
+    F('statuses', t('Statuses'), 'multi', { options: ['blocked', 'allowed', 'error', 'cached', 'local', 'forwarded'], omitEmpty: true, ...adv }),
+    F('rcodes', 'Rcodes', 'lines', { ...adv, toText: (v) => (Array.isArray(v) ? v.join('\n') : ''), fromText: (s) => { const l = s.split('\n').map((x) => x.trim().toUpperCase()).filter(Boolean); return l.length ? l : undefined; } }),
+    F('groups', t('Client groups'), 'lines', adv),
+    F('min_latency_ms', t('Min latency (ms)'), 'number', adv),
+    F('sample_every', t('Sample 1 in N'), 'number', adv),
   ];
 
   const sendTest = {

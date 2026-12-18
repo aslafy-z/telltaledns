@@ -919,11 +919,11 @@ fn validate_syslog_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'
             "use udp://host:port, tcp://host:port, tls://host:port, or unix:///path",
         );
     }
-    // REQ: OBS-010 (T9.11, T59.2)
-    if (s.tls_ca.is_some() || s.tls_ca_pem.is_some()) && !a.starts_with("tls://") {
+    // REQ: OBS-010 (T9.11, T59.2, T59.6)
+    if sink_has_tls(s) && !a.starts_with("tls://") {
         r.err(
             format!("{p}.tls_ca"),
-            "only for tls:// syslog or https:// webhook sinks",
+            "TLS options are only for tls:// syslog or https:// webhook sinks",
         );
     }
     if s.facility > 23 {
@@ -937,6 +937,78 @@ fn validate_syslog_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'
             format!("{p}.format"),
             "syslog sinks support json, json_lines, or cef",
         );
+    }
+}
+
+fn sink_has_tls(s: &crate::schema::SinkConfig) -> bool {
+    s.tls_ca.is_some()
+        || s.tls_ca_pem.is_some()
+        || s.tls_cert_file.is_some()
+        || s.tls_key_file.is_some()
+        || s.tls_cert_pem.is_some()
+        || s.tls_key_pem.is_some()
+        || s.tls_server_name.is_some()
+}
+
+fn validate_sink_tls(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<'_>) {
+    const MAX_INLINE_PEM: usize = 64 * 1024;
+    if s.tls_ca.is_some() && s.tls_ca_pem.is_some() {
+        r.err(
+            format!("{p}.tls_ca_pem"),
+            "set either `tls_ca` or `tls_ca_pem`, not both",
+        );
+    }
+    if s.tls_cert_file.is_some() != s.tls_key_file.is_some() {
+        r.err(
+            format!("{p}.tls_cert_file"),
+            "set both `tls_cert_file` and `tls_key_file` together for mTLS",
+        );
+    }
+    if s.tls_cert_pem.is_some() != s.tls_key_pem.is_some() {
+        r.err(
+            format!("{p}.tls_cert_pem"),
+            "set both `tls_cert_pem` and `tls_key_pem` together for mTLS",
+        );
+    }
+    if (s.tls_cert_file.is_some() || s.tls_key_file.is_some())
+        && (s.tls_cert_pem.is_some() || s.tls_key_pem.is_some())
+    {
+        r.err(
+            format!("{p}.tls_cert_pem"),
+            "set either file-based (`tls_cert_file`/`tls_key_file`) or inline (`tls_cert_pem`/`tls_key_pem`) mTLS, not both",
+        );
+    }
+    for (field, val) in [
+        ("tls_ca_pem", s.tls_ca_pem.as_ref()),
+        ("tls_cert_pem", s.tls_cert_pem.as_ref()),
+        ("tls_key_pem", s.tls_key_pem.as_ref()),
+    ] {
+        if let Some(pem) = val {
+            let text = pem.as_str();
+            if text.len() > MAX_INLINE_PEM
+                || !text.contains("-----BEGIN ")
+                || !text.contains("-----END ")
+            {
+                r.err(
+                    format!("{p}.{field}"),
+                    "must be PEM-encoded text (<= 64 KiB) with BEGIN/END markers",
+                );
+            }
+        }
+    }
+    if let Some(sni) = s.tls_server_name.as_ref() {
+        let name = sni.as_str();
+        if name.is_empty()
+            || name.len() > 253
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            r.err(
+                format!("{p}.tls_server_name"),
+                "must be a non-empty hostname or IP address without spaces",
+            );
+        }
     }
 }
 
@@ -964,18 +1036,11 @@ fn validate_sink_common(
             r.err(format!("{p}.use_proxy"), "only for webhook sinks");
         }
     }
-    if s.tls_ca.is_some() && s.tls_ca_pem.is_some() {
-        r.err(
-            format!("{p}.tls_ca_pem"),
-            "set either `tls_ca` or `tls_ca_pem`, not both",
-        );
-    }
-    if !matches!(s.kind, crate::SinkKind::Syslog | crate::SinkKind::Webhook)
-        && (s.tls_ca.is_some() || s.tls_ca_pem.is_some())
-    {
+    validate_sink_tls(s, p, r);
+    if !matches!(s.kind, crate::SinkKind::Syslog | crate::SinkKind::Webhook) && sink_has_tls(s) {
         r.err(
             format!("{p}.tls_ca"),
-            "only for tls:// syslog or https:// webhook sinks",
+            "TLS options are only for tls:// syslog or https:// webhook sinks",
         );
     }
     if s.max_buffer < 100 || s.max_buffer > 1_000_000 {
@@ -1020,8 +1085,19 @@ fn validate_webhook_sink(s: &crate::schema::SinkConfig, p: &str, r: &mut Report<
             "a webhook sink needs an http:// or https:// `url`",
         );
     }
-    if (s.tls_ca.is_some() || s.tls_ca_pem.is_some()) && !u.starts_with("https://") {
-        r.err(format!("{p}.tls_ca"), "only for https:// webhook URLs");
+    if sink_has_tls(s) && !u.starts_with("https://") {
+        r.err(
+            format!("{p}.tls_ca"),
+            "TLS options are only for https:// webhook URLs",
+        );
+    }
+    if s.use_proxy
+        && (s.tls_cert_file.is_some() || s.tls_cert_pem.is_some() || s.tls_server_name.is_some())
+    {
+        r.err(
+            format!("{p}.use_proxy"),
+            "mTLS client certificates and `tls_server_name` cannot be combined with `use_proxy = true`",
+        );
     }
     if s.token.is_some() && s.token_file.is_some() {
         r.err(

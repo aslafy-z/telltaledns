@@ -258,6 +258,8 @@ name = "siem"
 type = "syslog"                           # RFC 5424 JSON or CEF
 address = "tls://192.168.1.20:6514"       # udp://, tcp://, or tls://host:6514
 format = "cef"
+# tls_cert_file = "/run/secrets/siem.crt" # optional mTLS (or inline tls_cert_pem / tls_key_pem)
+# tls_key_file = "/run/secrets/siem.key"  # auto-reloads on rotation; optional tls_server_name for SNI
 statuses = ["blocked"]                    # query pre-filters: statuses, rcodes, groups, min_latency_ms, sample_every</code></pre>
   <p class="muted">A destination that's slow or down never slows DNS: events drop on its own bounded queue (<code>telltale_sink_dropped_total</code>, <code>telltale_sink_sent_total</code>, <code>telltale_sink_errors_total</code>, <code>telltale_sink_spill_bytes</code>, <code>telltale_dnstap_dropped_total</code>, <code>telltale_traces_total{result="dropped"}</code>). Webhook sinks can keep refused batches on disk with <code>spill_max_bytes</code>. Every option: <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#opentelemetry-otlp">OpenTelemetry</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#event-sinks">Event sinks</a>, <a href="https://github.com/paimonsoror/telltaledns/blob/main/docs/running/monitoring.md#dnstap">dnstap</a>.</p>
 </section>

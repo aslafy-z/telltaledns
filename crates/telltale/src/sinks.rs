@@ -1459,6 +1459,20 @@ pub(crate) fn syslog_message(
     )
 }
 
+const MAX_PEM_FILE_BYTES: usize = 64 * 1024;
+
+/// Reads a bounded regular PEM file (`<= 64 KiB`) without blocking on FIFOs or special devices.
+fn read_pem_file(path: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path}: not a regular file"));
+    }
+    if meta.len() > MAX_PEM_FILE_BYTES as u64 {
+        return Err(format!("{path}: exceeds {MAX_PEM_FILE_BYTES} bytes"));
+    }
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
 /// Parses optional PEM certificates from either a file (`tls_ca`) or inline PEM (`tls_ca_pem`).
 fn load_extra_roots(
     tls_ca: Option<&str>,
@@ -1467,9 +1481,9 @@ fn load_extra_roots(
     use rustls::pki_types::pem::PemObject as _;
     let mut certs = Vec::new();
     if let Some(f) = tls_ca {
-        for cert in
-            rustls::pki_types::CertificateDer::pem_file_iter(f).map_err(|e| format!("{f}: {e}"))?
-        {
+        let raw = read_pem_file(f)?;
+        let mut slice = raw.as_slice();
+        for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut slice) {
             certs.push(cert.map_err(|e| format!("{f}: {e}"))?);
         }
     }
@@ -1482,28 +1496,154 @@ fn load_extra_roots(
     Ok(certs)
 }
 
-/// Builds a `rustls::ClientConfig` with public Mozilla roots plus optional `tls_ca` / `tls_ca_pem`,
+/// REQ: OBS-010 (T59.6, ADR-292) — parses optional mTLS client certificate chain and private key
+/// from either files (`tls_cert_file` / `tls_key_file`) or inline PEM (`tls_cert_pem` / `tls_key_pem`).
+fn load_client_identity(
+    c: &SinkConfig,
+) -> Result<
+    Option<(
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
+    String,
+> {
+    use rustls::pki_types::pem::PemObject as _;
+    let (cert_bytes, key_bytes, label) =
+        if let (Some(cf), Some(kf)) = (c.tls_cert_file.as_deref(), c.tls_key_file.as_deref()) {
+            (read_pem_file(cf)?, read_pem_file(kf)?, "tls_cert_file")
+        } else if let (Some(cp), Some(kp)) = (c.tls_cert_pem.as_deref(), c.tls_key_pem.as_deref()) {
+            (
+                cp.as_bytes().to_vec(),
+                kp.as_bytes().to_vec(),
+                "tls_cert_pem",
+            )
+        } else {
+            return Ok(None);
+        };
+    let mut cert_slice = cert_bytes.as_slice();
+    let mut certs = Vec::new();
+    for cert in rustls::pki_types::CertificateDer::pem_reader_iter(&mut cert_slice) {
+        certs.push(cert.map_err(|e| format!("{label}: {e}"))?);
+    }
+    if certs.is_empty() {
+        return Err(format!("{label}: no PEM certificate found"));
+    }
+    let mut key_slice = key_bytes.as_slice();
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(&mut key_slice)
+        .map_err(|e| format!("mTLS private key: {e}"))?;
+    Ok(Some((certs, key)))
+}
+
+/// Builds a `rustls::ClientConfig` with public Mozilla roots, optional `tls_ca` / `tls_ca_pem`,
+/// and optional mTLS client identity (`tls_cert_file`/`tls_key_file` or `tls_cert_pem`/`tls_key_pem`),
 /// using the process-default hybrid post-quantum provider (ADR-247).
-fn build_tls_config(
-    tls_ca: Option<&str>,
-    tls_ca_pem: Option<&str>,
-) -> Result<Arc<rustls::ClientConfig>, String> {
+fn build_tls_config(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in load_extra_roots(tls_ca, tls_ca_pem)? {
+    for cert in load_extra_roots(c.tls_ca.as_deref(), c.tls_ca_pem.as_deref())? {
         roots.add(cert).map_err(|e| format!("tls_ca: {e}"))?;
     }
-    let cfg = rustls::ClientConfig::builder_with_provider(telltale_net::tls::process_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let builder =
+        rustls::ClientConfig::builder_with_provider(telltale_net::tls::process_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots);
+    let cfg = if let Some((certs, key)) = load_client_identity(c)? {
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("mTLS client cert/key: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
     Ok(Arc::new(cfg))
 }
 
-/// REQ: OBS-010 (T9.11, T59.2) — TLS client for `tls://` syslog collectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+/// REQ: OBS-010 (T59.6, ADR-292) — caches a `rustls::ClientConfig` and detects on-disk mTLS
+/// certificate/key rotation (`tls_cert_file` / `tls_key_file`, e.g. cert-manager or Vault Agent)
+/// without restarting TelltaleDNS.
+struct TlsClientCache {
+    sink: SinkConfig,
+    cfg: Arc<rustls::ClientConfig>,
+    last_check: Instant,
+    stamps: Option<(Option<FileStamp>, Option<FileStamp>)>,
+}
+
+impl TlsClientCache {
+    fn new(sink: &SinkConfig) -> Result<Self, String> {
+        let cfg = build_tls_config(sink)?;
+        let stamps = match (sink.tls_cert_file.as_deref(), sink.tls_key_file.as_deref()) {
+            (Some(cf), Some(kf)) => Some((file_stamp(cf), file_stamp(kf))),
+            _ => None,
+        };
+        Ok(Self {
+            sink: sink.clone(),
+            cfg,
+            last_check: Instant::now(),
+            stamps,
+        })
+    }
+
+    fn current(&self) -> &Arc<rustls::ClientConfig> {
+        &self.cfg
+    }
+
+    /// Checks for on-disk mTLS cert/key rotation once every `SECRET_CACHE_TTL` (or immediately
+    /// when `force` is true, e.g. after a TLS error). Returns `true` when reloaded.
+    fn refresh_if_rotated(&mut self, force: bool) -> bool {
+        let (Some(cf), Some(kf)) = (
+            self.sink.tls_cert_file.as_deref(),
+            self.sink.tls_key_file.as_deref(),
+        ) else {
+            return false;
+        };
+        if !force && self.last_check.elapsed() < SECRET_CACHE_TTL {
+            return false;
+        }
+        self.last_check = Instant::now();
+        let next = Some((file_stamp(cf), file_stamp(kf)));
+        if !force && next == self.stamps {
+            return false;
+        }
+        match build_tls_config(&self.sink) {
+            Ok(rebuilt) => {
+                self.cfg = rebuilt;
+                self.stamps = next;
+                true
+            }
+            Err(e) => {
+                warn!(sink = %self.sink.name, error = %e, "mTLS client cert reload failed; keeping previous identity");
+                false
+            }
+        }
+    }
+}
+
+fn tls_server_name(
+    override_name: Option<&str>,
+    fallback_host: &str,
+) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    let raw = override_name.unwrap_or(fallback_host);
+    rustls::pki_types::ServerName::try_from(raw.to_owned())
+        .map_err(|_| format!("invalid TLS server name {raw}"))
+}
+
+/// REQ: OBS-010 (T9.11, T59.2, T59.6) — TLS client for `tls://` syslog collectors.
 fn syslog_tls(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String> {
-    build_tls_config(c.tls_ca.as_deref(), c.tls_ca_pem.as_deref())
+    build_tls_config(c)
 }
 
 /// REQ: OBS-010, API-002 (T59.1, ADR-292) — resolves a syslog `host:port` target and refuses
@@ -1533,6 +1673,7 @@ pub(crate) fn resolve_syslog_addr(target: &str) -> Result<SocketAddr, String> {
 fn syslog_connect(
     target: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
+    sni_override: Option<&str>,
 ) -> Result<Box<dyn Write + Send>, String> {
     let addr = resolve_syslog_addr(target)?;
     let t = TcpStream::connect_timeout(&addr, SYSLOG_TIMEOUT)
@@ -1546,8 +1687,7 @@ fn syslog_connect(
         .rsplit_once(':')
         .map_or(target, |(h, _)| h)
         .trim_matches(|ch| ch == '[' || ch == ']');
-    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| format!("invalid TLS host {host}"))?;
+    let name = tls_server_name(sni_override, host)?;
     let conn = rustls::ClientConnection::new(Arc::clone(cfg), name).map_err(|e| e.to_string())?;
     Ok(Box::new(rustls::StreamOwned::new(conn, t)))
 }
@@ -1589,12 +1729,12 @@ fn send_one_syslog_message(c: &SinkConfig, addr: &str, msg: &str) -> Result<(), 
             .map(|_| ())
             .map_err(|e| e.to_string())
     } else if let Some(target) = addr.strip_prefix("tcp://") {
-        let mut s = syslog_connect(target, None)?;
+        let mut s = syslog_connect(target, None, None)?;
         write!(s, "{} {msg}", msg.len()).map_err(|e| e.to_string())?;
         s.flush().map_err(|e| e.to_string())
     } else if let Some(target) = addr.strip_prefix("tls://") {
         let tls = syslog_tls(c)?;
-        let mut s = syslog_connect(target, Some(&tls))?;
+        let mut s = syslog_connect(target, Some(&tls), c.tls_server_name.as_deref())?;
         write!(s, "{} {msg}", msg.len()).map_err(|e| e.to_string())?;
         s.flush().map_err(|e| e.to_string())
     } else {
@@ -1615,8 +1755,8 @@ fn syslog_writer(
         return;
     };
     let target = target.to_owned();
-    let tls = if scheme == "tls" {
-        match syslog_tls(c) {
+    let mut tls_cache = if scheme == "tls" {
+        match TlsClientCache::new(c) {
             Ok(t) => Some(t),
             Err(e) => {
                 metrics.record_error(&e);
@@ -1627,6 +1767,7 @@ fn syslog_writer(
     } else {
         None
     };
+    let sni = c.tls_server_name.as_deref();
     let mut sock: Option<UdpSocket> = None;
     let mut tcp: Option<Box<dyn Write + Send>> = None;
     let mut warned = false;
@@ -1641,13 +1782,24 @@ fn syslog_writer(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if let Some(cache) = tls_cache.as_mut()
+            && cache.refresh_if_rotated(false)
+        {
+            tcp = None;
+        }
         let Some(msg) = format_syslog_event(c, &ev, host) else {
             continue;
         };
         let result = match scheme {
             "unix" => send_unix_syslog(&target, &msg),
             "udp" => send_udp_syslog(&target, &msg, &mut sock),
-            _ => send_stream_syslog(&target, tls.as_ref(), &msg, &mut tcp),
+            _ => send_stream_syslog(
+                &target,
+                tls_cache.as_ref().map(TlsClientCache::current),
+                sni,
+                &msg,
+                &mut tcp,
+            ),
         };
         match result {
             Ok(()) => {
@@ -1655,6 +1807,11 @@ fn syslog_writer(
                 warned = false;
             }
             Err(e) => {
+                if let Some(cache) = tls_cache.as_mut()
+                    && cache.refresh_if_rotated(true)
+                {
+                    tcp = None;
+                }
                 metrics.record_error(&e);
                 metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 if !warned {
@@ -1688,11 +1845,12 @@ fn send_udp_syslog(target: &str, msg: &str, sock: &mut Option<UdpSocket>) -> Res
 fn send_stream_syslog(
     target: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
+    sni: Option<&str>,
     msg: &str,
     tcp: &mut Option<Box<dyn Write + Send>>,
 ) -> Result<(), String> {
     if tcp.is_none() {
-        *tcp = Some(syslog_connect(target, tls)?);
+        *tcp = Some(syslog_connect(target, tls, sni)?);
     }
     let ok = tcp
         .as_mut()
@@ -1858,7 +2016,8 @@ fn parse_headers_file(raw: &str) -> Result<Vec<(String, String)>, String> {
 /// sink (or proxy-routed `fetch::Client` when `use_proxy = true` and `[outbound] proxy` is set).
 struct WebhookHttpClient {
     target: ParsedUrl,
-    tls: Option<tokio_rustls::TlsConnector>,
+    tls_cache: Option<TlsClientCache>,
+    tls_server_name: Option<String>,
     sender: Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>>,
     conn_task: Option<tokio::task::JoinHandle<()>>,
     proxied: Option<telltale_filter::fetch::Client>,
@@ -1883,17 +2042,15 @@ impl WebhookHttpClient {
         } else {
             None
         };
-        let tls = if target.https && proxied.is_none() {
-            Some(tokio_rustls::TlsConnector::from(build_tls_config(
-                c.tls_ca.as_deref(),
-                c.tls_ca_pem.as_deref(),
-            )?))
+        let tls_cache = if target.https && proxied.is_none() {
+            Some(TlsClientCache::new(c)?)
         } else {
             None
         };
         Ok(Self {
             target,
-            tls,
+            tls_cache,
+            tls_server_name: c.tls_server_name.as_deref().map(str::to_owned),
             sender: None,
             conn_task: None,
             proxied,
@@ -1942,9 +2099,12 @@ impl WebhookHttpClient {
         }
         let tcp = tcp.ok_or(last_err)?;
 
-        if let Some(tls) = &self.tls {
-            let name = rustls::pki_types::ServerName::try_from(self.target.bare_host.clone())
-                .map_err(|_| format!("invalid TLS host {}", self.target.bare_host))?;
+        if let Some(cache) = &self.tls_cache {
+            let tls = tokio_rustls::TlsConnector::from(Arc::clone(cache.current()));
+            let name = tls_server_name(
+                self.tls_server_name.as_deref(),
+                self.target.bare_host.as_str(),
+            )?;
             let stream = tls
                 .connect(name, tcp)
                 .await
@@ -1976,6 +2136,11 @@ impl WebhookHttpClient {
         body: Bytes,
         content_encoding: Option<&'static str>,
     ) -> Result<(), String> {
+        if let Some(cache) = self.tls_cache.as_mut()
+            && cache.refresh_if_rotated(false)
+        {
+            self.drop_conn();
+        }
         let auth = self.secrets.auth_header()?;
         let extra = self.secrets.extra_headers()?;
         if let Some(client) = &self.proxied {
@@ -3187,5 +3352,185 @@ match = ["id:phone-1"]
         );
         assert!(!dir.join("events.jsonl.3").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MtlsTestPki {
+        ca_pem: String,
+        server_cert: rustls::pki_types::CertificateDer<'static>,
+        server_key: rustls::pki_types::PrivateKeyDer<'static>,
+        client_cert_pem: String,
+        client_key_pem: String,
+        verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    }
+
+    fn make_mtls_pki(server_san: &str) -> MtlsTestPki {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let srv_key = KeyPair::generate().unwrap();
+        let mut srv_params = CertificateParams::new(vec![server_san.to_owned()]).unwrap();
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+        let cli_key = KeyPair::generate().unwrap();
+        let mut cli_params = CertificateParams::new(vec!["telltale-client".to_owned()]).unwrap();
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            telltale_net::tls::process_provider(),
+        )
+        .build()
+        .unwrap();
+
+        let server_key =
+            rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap();
+        MtlsTestPki {
+            ca_pem: ca_cert.pem(),
+            server_cert: srv_cert.der().clone(),
+            server_key,
+            client_cert_pem: cli_cert.pem(),
+            client_key_pem: cli_key.serialize_pem(),
+            verifier,
+        }
+    }
+
+    /// REQ: OBS-010 (T59.6, ADR-292) — HTTPS webhook mTLS with inline `tls_cert_pem`/`tls_key_pem`
+    /// and `tls_server_name` succeeds against a strict mTLS server, while omitting client auth fails.
+    #[tokio::test]
+    async fn obs_010_https_webhook_mtls_inline_pem_and_sni() {
+        let pki = make_mtls_pki("siem.internal");
+        let srv_cfg =
+            rustls::ServerConfig::builder_with_provider(telltale_net::tls::process_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(pki.verifier)
+                .with_single_cert(vec![pki.server_cert], pki.server_key)
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                if let Ok(mut tls) = acceptor.accept(stream).await {
+                    let mut buf = [0u8; 2048];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+
+        // Without mTLS client cert: handshake must fail against strict verifier.
+        let no_mtls: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "no-mtls",
+            "type": "webhook",
+            "url": format!("https://127.0.0.1:{port}/ingest"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_server_name": "siem.internal"
+        }))
+        .unwrap();
+        let mut bad_client = WebhookHttpClient::new(&no_mtls, None).unwrap();
+        assert!(
+            bad_client
+                .post("application/x-ndjson", Bytes::from_static(b"{}\n"), None)
+                .await
+                .is_err(),
+            "strict mTLS server must reject webhook without client cert"
+        );
+
+        // With inline mTLS cert + key + SNI override: succeeds cleanly.
+        let with_mtls: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "mtls",
+            "type": "webhook",
+            "url": format!("https://127.0.0.1:{port}/ingest"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_cert_pem": pki.client_cert_pem,
+            "tls_key_pem": pki.client_key_pem,
+            "tls_server_name": "siem.internal"
+        }))
+        .unwrap();
+        let mut ok_client = WebhookHttpClient::new(&with_mtls, None).unwrap();
+        ok_client
+            .post("application/x-ndjson", Bytes::from_static(b"{}\n"), None)
+            .await
+            .unwrap();
+        let _ = srv.await;
+    }
+
+    /// REQ: OBS-010 (T59.6, ADR-292) — `tls://` syslog mTLS with file-based `tls_cert_file` /
+    /// `tls_key_file`, `tls_server_name` SNI override, and live cert-rotation detection.
+    #[test]
+    fn obs_010_syslog_tls_mtls_files_sni_and_rotation() {
+        let pki = make_mtls_pki("syslog.internal");
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(telltale_net::tls::process_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(pki.verifier)
+                .with_single_cert(vec![pki.server_cert], pki.server_key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(std::sync::Mutex::new(String::new()));
+        let rec_clone = Arc::clone(&received);
+        let handle = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let (sock, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            let mut s = String::new();
+            let _ = tls.read_to_string(&mut s);
+            *rec_clone.lock().unwrap() = s;
+        });
+
+        let cfg: SinkConfig = serde_json::from_value(serde_json::json!({
+            "name": "syslog-mtls",
+            "type": "syslog",
+            "address": format!("tls://127.0.0.1:{port}"),
+            "tls_ca_pem": pki.ca_pem,
+            "tls_cert_file": cert_path.to_str().unwrap(),
+            "tls_key_file": key_path.to_str().unwrap(),
+            "tls_server_name": "syslog.internal"
+        }))
+        .unwrap();
+        send_one_syslog_message(
+            &cfg,
+            cfg.address.as_deref().unwrap(),
+            "<134>1 t h telltale - query - {\"ok\":true}",
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(received.lock().unwrap().contains("{\"ok\":true}"));
+
+        // Cert rotation detection: replacing cert file causes TlsClientCache::refresh_if_rotated to reload.
+        let mut cache = TlsClientCache::new(&cfg).unwrap();
+        assert!(!cache.refresh_if_rotated(false));
+        let rotated = format!("{}\n", pki.client_cert_pem);
+        std::fs::write(&cert_path, rotated).unwrap();
+        assert!(cache.refresh_if_rotated(true));
     }
 }

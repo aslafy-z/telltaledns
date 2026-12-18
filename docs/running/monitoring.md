@@ -428,6 +428,9 @@ type = "syslog"                          # RFC 5424
 address = "tls://siem.local:6514"        # udp://, tcp://, tls:// (RFC 5425), or unix:// (config file only)
 format = "cef"                           # json (default) or cef (Sentinel / QRadar / Wazuh)
 # tls_ca_pem = "-----BEGIN CERTIFICATE-----\n..." # inline PEM (replicates across cluster); tls_ca = path (file only)
+# tls_cert_file = "/run/secrets/siem-client.crt"  # mTLS client cert (auto-reloads on disk rotation)
+# tls_key_file = "/run/secrets/siem-client.key"   # mTLS client private key (or inline tls_cert_pem / tls_key_pem)
+# tls_server_name = "siem.internal"               # optional TLS SNI / SAN hostname override
 facility = 16                            # local0
 streams = ["queries", "audit", "anomalies"]
 statuses = ["blocked"]                   # query pre-filters: statuses, rcodes, groups, min_latency_ms, sample_every
@@ -452,6 +455,7 @@ keep = 3
 - **Pre-filters (DNS query stream only):** narrow high-volume query traffic before encoding with `statuses` (`blocked`, `allowed`, `error`, `cached`, `local`, `forwarded`), `rcodes` (e.g. `["SERVFAIL", "NXDOMAIN"]`), `groups`, `min_latency_ms`, and `sample_every` (1 in N matching queries).
 - **Zero DNS hot-path impact:** query events are batched off the query path and routed on dedicated low-priority background threads. Each sink has its own bounded queue (`max_buffer`, default 10,000 events) and worker thread. When a destination is slow or unreachable, only that sink drops events (logged once a minute and counted in `telltale_sink_dropped_total{sink}`); DNS answering and the local query log never block. Webhook batches retry twice (1 s, 2 s) and expose `telltale_sink_sent_total{sink,stream}`, `telltale_sink_errors_total{sink}`, and `telltale_sink_spill_bytes{sink}`.
 - **Spill to disk** (webhook sinks, `spill_max_bytes`): instead of dropping, refused batches append to `<data_dir>/sinks/<name>.spill` and replay oldest-first once the collector recovers (up to 20 batches per pass; survives restarts; capped at `spill_max_bytes`).
+- **Mutual TLS (mTLS) & SNI override:** both `https://` webhooks and `tls://` syslog sinks support mTLS client certificates via either mounted files (`tls_cert_file` + `tls_key_file`, automatically reloaded every 60 s or on TLS error when `cert-manager` or Vault rotates certs, with `ADR-179` secret-folder checks via API/UI) or inline PEM (`tls_cert_pem` + `tls_key_pem`, where `tls_key_pem` is redacted as `(hidden)` everywhere and never replayed across target/SNI changes). Set `tls_server_name` when connecting by IP or VIP to a collector whose certificate SAN is a hostname.
 - **Live hot reload & cluster sharing:** adding, editing, disabling (`enabled = false`), or removing sinks reloads live with no restart (unchanged sinks keep running without interruption). Non-`node_only` sinks replicate across a cluster from the primary; host-path sinks (`type = "file"`, `unix://`, `tls_ca` file path) stay config-file-only and are withheld on replicas (`ADR-251`). Link-local and cloud-metadata addresses are refused for both webhooks and syslog. Under GitOps authority (`authority = "gitops"`), write controls lock while **Send test** and delivery health stay active.
 
 ## Device anomalies

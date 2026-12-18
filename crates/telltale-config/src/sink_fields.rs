@@ -35,10 +35,18 @@ fn headers_file_of(s: &SinkConfig) -> Option<&SafeString> {
     s.headers_file.as_ref()
 }
 
+fn tls_cert_file_of(s: &SinkConfig) -> Option<&SafeString> {
+    s.tls_cert_file.as_ref()
+}
+
+fn tls_key_file_of(s: &SinkConfig) -> Option<&SafeString> {
+    s.tls_key_file.as_ref()
+}
+
 use Placement::{Carrier, Routing, Tuning};
 use Support::{Plain, Scan, Secret, Url, Word};
 
-const FIELDS: [SinkField; 34] = [
+const FIELDS: [SinkField; 39] = [
     SinkField {
         name: "name",
         placement: Tuning,
@@ -113,6 +121,41 @@ const FIELDS: [SinkField; 34] = [
         name: "tls_ca_pem",
         placement: Routing,
         support: Scan,
+        list: false,
+        file: None,
+    },
+    SinkField {
+        name: "tls_cert_file",
+        placement: Routing,
+        support: Scan,
+        list: false,
+        file: Some(tls_cert_file_of),
+    },
+    SinkField {
+        name: "tls_key_file",
+        placement: Routing,
+        support: Scan,
+        list: false,
+        file: Some(tls_key_file_of),
+    },
+    SinkField {
+        name: "tls_cert_pem",
+        placement: Routing,
+        support: Plain,
+        list: false,
+        file: None,
+    },
+    SinkField {
+        name: "tls_key_pem",
+        placement: Carrier,
+        support: Secret,
+        list: false,
+        file: None,
+    },
+    SinkField {
+        name: "tls_server_name",
+        placement: Routing,
+        support: Plain,
         list: false,
         file: None,
     },

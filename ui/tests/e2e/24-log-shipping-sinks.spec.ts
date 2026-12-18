@@ -392,3 +392,42 @@ test('api_002 operator does not see or fetch external log sinks', async ({ page 
   expect(askedKinds).not.toContain('telemetry_sink');
   expect(askedHealth).toBe(false);
 });
+
+test('obs_010 mTLS client cert, key, and SNI fields appear in Advanced mode and submit cleanly', async ({ page }) => {
+  await mockCluster(page, null);
+  await page.addInitScript(() => localStorage.setItem('telltale.mode.admin', 'advanced'));
+  await page.route('**/api/v1/config/entries?**', (r) =>
+    new URL(r.request().url()).searchParams.get('kind') === 'telemetry_sink'
+      ? r.fulfill({ json: { items: [] } })
+      : r.fallback(),
+  );
+  await page.route('**/api/v1/system/sinks', (r) => r.fulfill({ json: { items: [], missingNodes: [] } }));
+  const sent = await captureSinkPut(page, (s) => ({
+    applied: !s.dry,
+    configVersion: 14,
+    impact: s.dry ? 'Adds mTLS sink.' : '',
+    warnings: [],
+  }));
+
+  await signIn(page);
+  await page.goto('/#/settings?tab=system');
+  const card = page.getByTestId('editor-telemetry_sink');
+  await card.getByRole('button', { name: 'Add log sink', exact: true }).click();
+  const drawer = page.getByRole('dialog');
+  await drawer.getByTestId('preset-select').selectOption('syslog-cef');
+  await drawer.getByLabel('Client cert (PEM)', { exact: true }).fill('-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----');
+  await drawer.getByLabel('Client key (PEM)', { exact: true }).fill('-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----');
+  await drawer.getByLabel('TLS server name', { exact: true }).fill('siem.internal');
+  await drawer.getByRole('button', { name: 'Check', exact: true }).click();
+  await drawer.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(drawer).toHaveCount(0);
+
+  expect(sent).toHaveLength(2);
+  expect(sent[1].body).toMatchObject({
+    type: 'syslog',
+    format: 'cef',
+    tls_cert_pem: '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+    tls_key_pem: '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+    tls_server_name: 'siem.internal',
+  });
+});
