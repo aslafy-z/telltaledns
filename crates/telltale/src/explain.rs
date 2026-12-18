@@ -108,6 +108,9 @@ pub(crate) enum CachedAnswer {
     Wire(Vec<u8>),
     /// Why there is none to read (said to the user in `chain_note`).
     Unavailable(String),
+    /// Names are hidden at this query-log privacy level: none is read, and none is shown, here or
+    /// in any other place an explanation names a name that the query log would hash (ADR-293).
+    Hidden(String),
 }
 
 /// Reads the cached answer of the explained name for a routing view (`None`: no route chose one).
@@ -486,7 +489,7 @@ fn explain_steps(
                     pause: st.pause,
                     qtype: req.qtype,
                 };
-                explain_chased(&mut e, st, &cx, &q, groups, source);
+                explain_chased(&mut e, st, &cx, &q, groups, source, cached);
             }
             return Ok(e);
         }
@@ -666,7 +669,7 @@ fn fill_chain(
 ) {
     let wire = match answer {
         CachedAnswer::Wire(w) => w,
-        CachedAnswer::Unavailable(why) => {
+        CachedAnswer::Unavailable(why) | CachedAnswer::Hidden(why) => {
             e.chain_note = Some(why);
             return;
         }
@@ -1031,29 +1034,51 @@ fn explain_chased(
     q: &Query<'_>,
     groups: &[Box<str>],
     source: &impl Fn(&str) -> Option<Vec<u8>>,
+    cached: CachedReader<'_>,
 ) {
     use crate::pipeline::chase::{Chased, local_chase_target};
     let router = &st.dynamic.router;
     let (target, special) = match local_chase_target(cx.policy, router, q, groups, cx.group) {
         Chased::No | Chased::Local => return,
         Chased::TooLong => {
-            e.summary = "answered from local records, but the chain of CNAMEs is longer than 8 names (or loops): SERVFAIL".into();
+            e.summary = "answered from local records, but the chain of CNAMEs is longer than 8 names, or passes back and forth between local sources: SERVFAIL".into();
             return;
         }
         Chased::Resolve { target, special } => (target, special),
     };
-    let t = target.display().to_string();
-    let head = format!(
-        "answered from local records: a CNAME to {t}, which is not local data. The name asked is not filtered; {t} meets what a direct query for it would"
-    );
+    // REQ: FLT-013 (ADR-293) — the target is a name the query log would hash at a privacy level
+    // that hides names (the switch that hides a cached answer's chain): it is not named, and
+    // neither is a rule that names it, nor the route that matched it.
+    let hidden = match cached(None) {
+        CachedAnswer::Hidden(why) => Some(why),
+        _ => None,
+    };
+    let (t, head) = if let Some(why) = &hidden {
+        (
+            "the target".to_owned(),
+            format!(
+                "answered from local records: a CNAME to a name that is not local data ({why}). The name asked is not filtered; the target meets what a direct query for it would"
+            ),
+        )
+    } else {
+        let t = target.display().to_string();
+        let head = format!(
+            "answered from local records: a CNAME to {t}, which is not local data. The name asked is not filtered; {t} meets what a direct query for it would"
+        );
+        (t, head)
+    };
     let wire = target.as_wire();
     let mut blocked: Option<String> = None;
     let quick = quick_decision(cx.policy, wire, cx.ident, cx.client, cx.clients, cx.pause);
     match quick {
-        Some((true, desc)) => e
+        Some((true, desc)) if hidden.is_none() => e
             .notes
             .push(format!("{t} is allowed by a quick rule ({desc})")),
-        Some((false, desc)) => blocked = Some(format!("a quick rule ({desc})")),
+        Some((true, _)) => e.notes.push("the target is allowed by a quick rule".into()),
+        Some((false, desc)) if hidden.is_none() => {
+            blocked = Some(format!("blocked by a quick rule ({desc})"));
+        }
+        Some((false, _)) => blocked = Some("blocked by a quick rule".into()),
         None => {
             if let Some(reason) = schedule_reason(st, cx.clients, cx.ident, cx.group) {
                 blocked = Some(reason.clone());
@@ -1062,13 +1087,13 @@ fn explain_chased(
                 && let Some(v) = list_verdict(cx, f, wire, &mut Scratch::default(), source)
                 && v.block
             {
-                blocked = Some(format!("list {}", v.list));
+                blocked = Some(format!("blocked by list {}", v.list));
             }
         }
     }
     if let Some(by) = blocked {
         e.summary = format!(
-            "{head}: blocked by {by} for group {}, so the answer is {} and {t} is not resolved",
+            "{head}: {by} for group {}, so the answer is {} and {t} is not resolved",
             cx.group.name,
             block_answer_text(cx.group.block.mode)
         );
@@ -1099,11 +1124,13 @@ fn explain_chased(
                 "{head}: not blocked, so it is resolved like any name (upstream group {}) and its records follow the CNAME",
                 sel.group.name
             );
-            e.route = Some(RouteInfo {
-                group: sel.group.name.clone(),
-                routed: sel.routed,
-                source: route_source(&sel),
-            });
+            if hidden.is_none() {
+                e.route = Some(RouteInfo {
+                    group: sel.group.name.clone(),
+                    routed: sel.routed,
+                    source: route_source(&sel),
+                });
+            }
         }
         None => {
             e.summary = format!("{head}: no upstream group serves it, so the CNAME alone answers");
@@ -1281,7 +1308,7 @@ pub(crate) fn answered_early(
                 return Err((Outcome::Local, "answered from local records".into()));
             }
             // REQ: DNS-018 — an authoritative zone this client's groups see answers before
-            // any filtering (the pipeline's `zone_answer`).
+            // any filtering (the pipeline's `zone_hit`).
             if let Some(z) = policy.zones.iter().find(|z| {
                 q.qname.is_subdomain_of(&z.apex)
                     && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))

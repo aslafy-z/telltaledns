@@ -1178,3 +1178,44 @@ fn dns_010_the_simulation_decides_a_chased_cname_on_its_target() {
     let s = tally("");
     assert_eq!(s.unchanged, 6);
 }
+
+// REQ: DNS-010, FLT-005, OBS-024 (ADR-293) — a quick rule for a chased target blocks it in the
+// simulation, as it does in the pipeline, and a chain too long to follow is decided on nothing: a
+// rule for the name it ends at changes no answer (the pipeline answers SERVFAIL for the chain).
+#[test]
+fn dns_010_the_simulation_applies_a_quick_rule_and_leaves_a_too_long_chain_alone() {
+    let _s = serial();
+    let rec =
+        "[[record]]\nname = \"app.home.arpa\"\ntype = \"CNAME\"\nvalue = \"tracker.example\"\n";
+    let lab = Lab::new(rec);
+    lab.log("app.home.arpa", 7, 6, t0_s(), false);
+    let s = lab
+        .simulate(lab.candidate(&format!(
+            "{rec}[[rule]]\nid = \"qb\"\naction = \"block\"\ndomain = \"tracker.example\"\n"
+        )))
+        .finish(None);
+    assert_eq!(s.newly_blocked.queries, 6);
+    let mut long = String::new();
+    for i in 0..9 {
+        let to = if i == 8 {
+            "far.example".to_owned()
+        } else {
+            format!("h{}.home.arpa", i + 1)
+        };
+        std::fmt::Write::write_fmt(
+            &mut long,
+            format_args!(
+                "[[record]]\nname = \"h{i}.home.arpa\"\ntype = \"CNAME\"\nvalue = \"{to}\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    let lab = Lab::new(&long);
+    lab.log("h0.home.arpa", 7, 6, t0_s(), false);
+    let s = lab
+        .simulate(lab.candidate(&format!(
+            "{long}[[list]]\nname = \"new\"\nrules = [\"||far.example^\"]\n"
+        )))
+        .finish(None);
+    assert_eq!(s.unchanged, 6);
+}

@@ -1635,7 +1635,7 @@ impl ApiBackend {
     ) -> crate::explain::CachedAnswer {
         use crate::explain::CachedAnswer;
         if privacy >= 1 {
-            return CachedAnswer::Unavailable(format!(
+            return CachedAnswer::Hidden(format!(
                 "query-log privacy level {privacy} hides names, so the names an answer points to are not shown"
             ));
         }
