@@ -1666,7 +1666,7 @@ fn load_client_identity(
 > {
     use rustls::pki_types::pem::PemObject as _;
     // REQ: OBS-010 (ADR-292) — files and inline text for the pair are one or the other, whether
-    // each is complete or not (the validator says so too; a sink that bypassed it is refused here).
+    // each is complete or not (the validator says so too; a sink that did not go through it is refused here).
     if (c.tls_cert_file.is_some() || c.tls_key_file.is_some())
         && (c.tls_cert_pem.is_some() || c.tls_key_pem.is_some())
     {
