@@ -119,10 +119,11 @@ struct Miss {
     dns64: Option<Dns64>,
 }
 
-/// What [`Pipeline::resolve_stage`] decided: an answer now, or a miss to resolve.
+/// What [`Pipeline::resolve_stage`] decided: an answer now, or a miss to resolve. The miss is
+/// boxed, so that a cache hit (the common case) returns a value no larger than a [`Response`].
 enum Staged {
     Now(Response),
-    Later(Miss),
+    Later(Box<Miss>),
 }
 
 /// A deferred answer, settled: the answer (none: dropped), the outcome with its status and rule,
@@ -1345,13 +1346,13 @@ impl Pipeline {
         ident: Identity,
         out: &mut [u8],
     ) -> Option<Hit> {
-        chase::local_hit(
-            policy,
-            self.settings.edns_payload,
-            q,
-            policy.clients.group_names(ident),
-            out,
-        )
+        // The client's groups matter only to a zone, so a node without zones looks nothing up.
+        let groups: &[Box<str>] = if policy.zones.is_empty() {
+            &[]
+        } else {
+            policy.clients.group_names(ident)
+        };
+        chase::local_hit(policy, self.settings.edns_payload, q, groups, out)
     }
 
     /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
@@ -1839,7 +1840,7 @@ impl Pipeline {
                 let this = Arc::clone(self);
                 let (peer, oc) = (meta.peer.ip(), *oc);
                 Response::Deferred(Box::pin(async move {
-                    let settled = this.deferred_answer(&treq, miss, transport, who, oc).await;
+                    let settled = this.deferred_answer(&treq, *miss, transport, who, oc).await;
                     let wrap = chase::Wrap::Name(target);
                     this.settle(
                         &orig,
@@ -2118,12 +2119,12 @@ impl Pipeline {
                 );
                 let stale = Client::from_query(&q, edns);
                 let Some(len) = self.cache.get_stale(&key, &q.qname, &stale, start, out) else {
-                    return Staged::Later(Miss {
+                    return Staged::Later(Box::new(Miss {
                         key,
                         view: sel.view,
                         stale_ok: true,
                         dns64: None,
-                    });
+                    }));
                 };
                 // Overloaded (no permit for the refresh): still answered, as `stale`.
                 oc.status = if self.prefetch(req, key, sel.view) {
@@ -2141,18 +2142,18 @@ impl Pipeline {
                 };
                 Staged::Now(Response::Ready(self.finish(&q, out, len, meta.transport)))
             }
-            Lookup::Expired => Staged::Later(Miss {
+            Lookup::Expired => Staged::Later(Box::new(Miss {
                 key,
                 view: sel.view,
                 stale_ok: true,
                 dns64,
-            }),
-            Lookup::Miss => Staged::Later(Miss {
+            })),
+            Lookup::Miss => Staged::Later(Box::new(Miss {
                 key,
                 view: sel.view,
                 stale_ok: false,
                 dns64,
-            }),
+            })),
         }
     }
 

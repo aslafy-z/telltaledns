@@ -22,8 +22,9 @@ const CHAIN_BYTES: usize = 1536;
 const AUTH_BYTES: usize = 384;
 /// The room for the data of one record whose names are written out (an SOA is the longest).
 pub(super) const RDATA_BYTES: usize = 560;
-/// The room for the answer of the target on a cache hit: what a UDP answer can be. A larger one
-/// (TCP) takes the path of a miss.
+/// The room for the target's answer when the client asks over UDP. A cached answer that does not
+/// fit comes back truncated (the client asks again over a stream); the other transports get a
+/// buffer of the largest message instead.
 const INNER_BYTES: usize = 4096;
 
 /// Wire-form records of one section: each owned by a full name or by a pointer to the question
@@ -382,7 +383,7 @@ pub(super) fn chase_chain(
         let Ok(n) = build_query(&mut buf, 0, &target, q.qtype, class::IN, true, None) else {
             return Chase::TooLong;
         };
-        let Ok(tq) = parse_query(&buf[..n]) else {
+        let Some(Ok(tq)) = buf.get(..n).map(parse_query) else {
             return Chase::TooLong;
         };
         if let Some(next) = local_hit(policy, payload, &tq, groups, scratch) {
@@ -497,8 +498,8 @@ fn in_chain(c: &ChainRef<'_>, asked: &NameBuf, t: &NameBuf) -> bool {
 impl Pipeline {
     /// REQ: DNS-010, DNS-018, FLT-007, FLT-014 (ADR-293) — the answer to `q`, whose local answer
     /// (`out[..len]`, an [`Hit::External`]) ends in a CNAME to a name that is not local data.
-    /// Cold: only such a query comes here.
-    #[cold]
+    /// Out of line: only such a query comes here.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // handle_sync's own state; one decision
     pub(super) fn local_chase(
         self: &Arc<Self>,
@@ -582,14 +583,23 @@ impl Pipeline {
         if q.header.flags.cd() {
             buf[3] |= 0x10; // the checking-disabled bit
         }
-        let treq = &buf[..n];
+        let treq = buf.get(..n).unwrap_or_default();
         let Ok(tq) = parse_query(treq) else {
             return self.chase_failed(q, meta, out, oc, "CNAME target not usable");
         };
-        let mut inner = [0u8; INNER_BYTES];
+        // A UDP client gets what fits a UDP answer (a larger cached one comes back truncated, and
+        // so does ours); a stream client gets the target's whole answer.
         let (transport, peer) = (meta.transport, meta.peer.ip());
+        let mut small = [0u8; INNER_BYTES];
+        let mut large = Vec::new();
+        let inner: &mut [u8] = if transport == Transport::Udp {
+            &mut small
+        } else {
+            large.resize(MAX_RESPONSE, 0);
+            &mut large
+        };
         match self.resolve_stage(
-            treq, &tq, special, groups, who, meta, &mut inner, start, oc, true,
+            treq, &tq, special, groups, who, meta, inner, start, oc, true,
         ) {
             Staged::Now(Response::Ready(n)) => {
                 let resp = inner.get(..n).unwrap_or_default();
@@ -623,7 +633,7 @@ impl Pipeline {
                 let (wrap, orig, treq, oc) =
                     (Wrap::Chain(chain.owned()), req.to_vec(), treq.to_vec(), *oc);
                 Response::Deferred(Box::pin(async move {
-                    let settled = this.deferred_answer(&treq, miss, transport, who, oc).await;
+                    let settled = this.deferred_answer(&treq, *miss, transport, who, oc).await;
                     this.settle(
                         &orig,
                         peer,
