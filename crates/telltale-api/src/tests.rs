@@ -951,7 +951,7 @@ async fn send(
     let resp = app.router.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
         .await
         .unwrap();
     (
@@ -2440,8 +2440,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 147 with API-002's 16 cluster-shared configuration endpoints (dnssec, special, slo,
     // upstream_check, local, identify, alerts_settings, zones, access, agents, updates, probe,
     // drill, clients_settings, filter_settings, kubernetes_settings); 148 with OPS-005's
-    // /settings/diff (ADR-287).
-    assert_eq!(paths.len(), 148);
+    // /settings/diff (ADR-287); 151 with OBS-010's /telemetry/sinks/{name},
+    // /telemetry/sinks/{name}/test, and /system/sinks (T59.3, ADR-292).
+    assert_eq!(paths.len(), 151);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -7214,7 +7215,7 @@ async fn text_get(
         .unwrap();
     let resp = app.router.clone().oneshot(req).await.unwrap();
     let (status, headers) = (resp.status(), resp.headers().clone());
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
         .await
         .unwrap();
     (
@@ -7403,7 +7404,7 @@ async fn import_post(
         .await
         .unwrap();
     let (status, headers) = (resp.status(), resp.headers().clone());
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20)
         .await
         .unwrap();
     (
@@ -9750,4 +9751,103 @@ async fn flt_013_explain_chain_is_an_additive_field() {
         serde_json::from_value::<crate::model::ExplainChainHop>(v).unwrap(),
         hop
     );
+}
+
+/// REQ: OBS-010, API-002, OPS-005 (T59.3, ADR-292) — `/api/v1/telemetry/sinks/{name}` (PUT/DELETE)
+/// and `/test` (POST) are admin-only (never operators, viewers, or agents); `GET /config/entries`
+/// hides `telemetry_sink` from non-admins and redacts secrets for admins; `GET /system/sinks` is
+/// readable by signed-in users and agents with `analytics:read`; under `GitOps` authority, writes
+/// return 409 `gitops_managed` while `/test` remains allowed.
+#[tokio::test]
+async fn obs_010_telemetry_sink_routes_enforce_admin_redaction_and_gitops() {
+    let backend = Arc::new(RemoveBackend::new());
+    backend
+        .entries
+        .lock()
+        .unwrap()
+        .push(crate::model::ConfigEntry {
+            kind: "telemetry_sink".into(),
+            name: "splunk".into(),
+            source: "override".into(),
+            definition: Some(serde_json::json!({
+                "name": "splunk",
+                "type": "webhook",
+                "format": "splunk_hec",
+                "url": "https://u:pw@splunk.internal:8088/services/collector?tok=xyz",
+                "token": "hec-secret",
+                "headers": { "X-Api": "hdr-secret" }
+            })),
+            credentials: None,
+        });
+    let app = app_over(Arc::clone(&backend) as Shared);
+
+    let op_tok = bearer_for(&app, "op", auth::Role::Operator, "write");
+    let agent_tok = agent_token(&app, "ag", &["analytics:read", "config:read"]).await;
+
+    // Operator cannot PUT, DELETE, or POST /test on telemetry sinks.
+    let put_op = Request::put("/api/v1/telemetry/sinks/splunk")
+        .header("authorization", format!("Bearer {op_tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"type":"stdout"}"#))
+        .unwrap();
+    assert_eq!(send(&app, put_op).await.0, StatusCode::FORBIDDEN);
+
+    let test_op = Request::post("/api/v1/telemetry/sinks/splunk/test")
+        .header("authorization", format!("Bearer {op_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, test_op).await.0, StatusCode::FORBIDDEN);
+
+    // Agent cannot write or test telemetry sinks, but CAN read /api/v1/system/sinks with analytics:read.
+    let put_ag = Request::put("/api/v1/telemetry/sinks/splunk")
+        .header("authorization", format!("Bearer {agent_tok}"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"type":"stdout"}"#))
+        .unwrap();
+    assert_eq!(send(&app, put_ag).await.0, StatusCode::FORBIDDEN);
+
+    let sys_ag = Request::get("/api/v1/system/sinks")
+        .header("authorization", format!("Bearer {agent_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, sys_ag).await.0, StatusCode::OK);
+
+    // Non-admin does not see `telemetry_sink` in /api/v1/config/entries.
+    let entries_op = Request::get("/api/v1/config/entries?kind=telemetry_sink")
+        .header("authorization", format!("Bearer {op_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, v) = send(&app, entries_op).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["items"].as_array().unwrap().len(), 0);
+
+    // Admin sees `telemetry_sink` with `token`, `headers`, and URL credentials redacted.
+    let (s, _, v) = get(&app, "/api/v1/config/entries?kind=telemetry_sink").await;
+    assert_eq!(s, StatusCode::OK);
+    let def = &v["items"][0]["definition"];
+    assert_eq!(def["token"], crate::secret_fields::HIDDEN);
+    assert_eq!(def["headers"]["X-Api"], crate::secret_fields::HIDDEN);
+    assert!(!def["url"].as_str().unwrap().contains("pw"));
+    assert!(!def["url"].as_str().unwrap().contains("xyz"));
+
+    // Under GitOps authority, PUT returns 409 gitops_managed while POST /test reaches the backend.
+    let git_app = app_over(Arc::new(GitopsBackend {
+        inner: Fake::default(),
+    }));
+    let put_git = Request::put("/api/v1/telemetry/sinks/splunk")
+        .header("authorization", format!("Bearer {}", git_app.bearer))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"type":"stdout"}"#))
+        .unwrap();
+    let (s, _, v) = send(&git_app, put_git).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "gitops_managed");
+
+    let test_git = Request::post("/api/v1/telemetry/sinks/splunk/test")
+        .header("authorization", format!("Bearer {}", git_app.bearer))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&git_app, test_git).await;
+    // Fake backend returns 503 unavailable (proving it was NOT blocked by 403 or 409 gitops_managed).
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
 }

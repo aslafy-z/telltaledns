@@ -22,6 +22,7 @@ pub mod schedule;
 pub mod schema;
 pub mod services;
 pub mod shared;
+pub mod sink_fields;
 mod types;
 pub mod url_secrets;
 mod validate;

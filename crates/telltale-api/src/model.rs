@@ -1558,6 +1558,51 @@ pub struct AlertTest {
     pub error: Option<String>,
 }
 
+/// REQ: OBS-010 (T59.3, ADR-292) — result of `POST /api/v1/telemetry/sinks/{name}/test`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SinkTest {
+    pub ok: bool,
+    /// Round-trip delivery time in milliseconds.
+    pub latency_ms: u64,
+    /// Why it wasn't delivered (credentials scrubbed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// REQ: OBS-010 (T59.3, ADR-292) — live delivery health of one external event sink on one node.
+/// Contains zero credentials or secret URLs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSinkRow {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub format: String,
+    pub streams: Vec<String>,
+    pub enabled: bool,
+    pub sent_total: u64,
+    pub dropped_total: u64,
+    pub errors_total: u64,
+    pub spill_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+/// REQ: OBS-010 (T59.3, ADR-292) — response of `GET /api/v1/system/sinks` (federated across
+/// cluster nodes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSinksView {
+    pub items: Vec<SystemSinkRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_nodes: Vec<String>,
+}
+
 /// REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list.
 #[derive(Debug, Clone, Default, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
