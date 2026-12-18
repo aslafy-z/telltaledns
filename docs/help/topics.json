@@ -350,7 +350,7 @@
       "summary": "Names TelltaleDNS answers itself, like nas.home.arpa → 192.168.1.10, so you type a name instead of an address.",
       "when": "You run a NAS, printer, or server at home and want a name for it.",
       "example": "nas.home.arpa → 192.168.1.10, and a wildcard *.dev.home.arpa → 192.168.1.20.",
-      "caution": "Use home.arpa (made for this) or a domain you own, not an invented .local or .lan name that might clash.",
+      "caution": "Use home.arpa (made for this) or a domain you own, not an invented .local or .lan name that might clash. A name that points to a name outside your list is looked up for the device.",
       "diagram": "local",
       "docs": "local-records"
     },

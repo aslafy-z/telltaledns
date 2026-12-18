@@ -314,6 +314,7 @@ device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "va
         <li>Manage inline authoritative zones under <b>Manage zones</b> (with optional per-group split horizon), and set <code>default_ttl</code> and <code>auto_ptr</code> under <b>Local DNS defaults</b>.</li>
         <li>To send a domain to your router or another server, use <b>Send a domain to another server</b>.</li>
       </ol>
+      <p>A CNAME to a name that isn't one of your local names (for example a domain you forward to your router) is looked up for the device, and the answer carries the addresses of the name it points to. A name under a zone that the zone doesn't list gets &ldquo;no such name&rdquo;, also where a forwarded domain serves it: zones answer first.</p>
       <p>Each change is previewed in a sentence and a diagram before it's saved, and every name has a <b>Test</b> link to Explain. Entries from config files can be overridden or hidden except file-backed paths (<code>zone.file</code> and <code>[local] hosts_files</code> stay in the config file).</p>
     </div>
     <div class="panel" id="local-file"><h3>Config file</h3>
