@@ -45,7 +45,9 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
    tag, not of `main`). It needs a code owner's approval or an administrator's bypass, like
    any change to `main`. Once it is merged, CI and the edge build start by themselves and
    edge builds are named `<next>-edge.N`.
-5. **After:** the README's release badge updates itself. Deployments that follow edge pin
+5. **After:** the README's release badge updates itself, and the pull request from step 4
+   also points the project site's badge (`site/index.html`) at the release just made
+   (`bump.sh` does it only when `deploy/release/notes/vX.Y.Z.md` exists). Deployments that follow edge pin
    the next edge chart as usual.
 
 The workflow opens the pull request with its own token, which needs **Settings → Actions →
