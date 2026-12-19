@@ -286,7 +286,7 @@ pub(crate) fn receive(
     }
     let dir = shipped_root(data_dir).join(peer);
     let incoming = dir.join(".incoming");
-    std::fs::create_dir_all(&incoming).map_err(|e| e.to_string())?;
+    retry_removed(|| std::fs::create_dir_all(&incoming)).map_err(|e| e.to_string())?;
     let tmp = incoming.join(format!("{}-{}-{}.seg.part", c.hour, c.node, c.part));
     let io = |e: io::Error| e.to_string();
     let mut f = if c.offset == 0 {
@@ -351,52 +351,66 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
-/// Creates the half-received file; the sweeper may remove the (empty) `.incoming` directory
-/// between the caller's `create_dir_all` and here, so it is made again, a few times at most.
+/// Creates the half-received file (and its `.incoming` folder).
 fn create_tmp(incoming: &Path, tmp: &Path) -> io::Result<std::fs::File> {
     create_tmp_with(incoming, tmp, &|| {})
 }
 
-/// [`create_tmp`], calling `between` before each attempt: where a sweep may remove `incoming`
-/// (a test removes it there, on purpose).
+/// [`create_tmp`], calling `between` after the folder exists and before the file is made: where a
+/// sweep may remove the (empty) folder (a test removes it there, on purpose).
 fn create_tmp_with(incoming: &Path, tmp: &Path, between: &dyn Fn()) -> io::Result<std::fs::File> {
+    retry_removed(|| {
+        std::fs::create_dir_all(incoming)?;
+        between();
+        std::fs::File::create(tmp)
+    })
+}
+
+/// Moves a finished file into place (making its day folder first).
+fn place(tmp: &Path, dest: &Path) -> io::Result<()> {
+    place_with(tmp, dest, &|| {})
+}
+
+/// [`place`], calling `between` after the folders exist and before the move: where a sweep may
+/// remove them (a test removes them there, on purpose).
+fn place_with(tmp: &Path, dest: &Path, between: &dyn Fn()) -> io::Result<()> {
+    retry_removed(|| {
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        between();
+        std::fs::rename(tmp, dest)
+    })
+}
+
+/// REQ: CLU-007 (ADR-299) — runs a step that makes a folder and then uses it, again from the start
+/// when it fails because a folder is gone (`NotFound`): the sweep removes empty folders, and one
+/// it removes between the two moments is made again. That covers `create_dir_all` too, which
+/// reports `NotFound` when a folder it just made is removed before the next level. A sweep
+/// removes each folder once a pass and passes are at least a minute apart, so a second miss in a
+/// row needs a second pass in the same microseconds; after `PLACE_TRIES` the error says so, and
+/// nothing is lost: the part stays in `.incoming` unacknowledged and the sender sends it again.
+fn retry_removed<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 1;
     loop {
-        between();
-        match std::fs::File::create(tmp) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => {
-                tries += 1;
-                std::fs::create_dir_all(incoming)?;
+        match step() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => tries += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "a folder was removed {PLACE_TRIES} times in a row while a shipped part \
+                         was filed (the sender sends it again): {e}"
+                    ),
+                ));
             }
             r => return r,
         }
     }
 }
 
-/// Moves a finished file into place; the sweeper may remove the (empty) day directory between
-/// `create_dir_all` and `rename`, so both are repeated, a few times at most.
-fn place(tmp: &Path, dest: &Path) -> io::Result<()> {
-    place_with(tmp, dest, &|| {})
-}
-
-/// [`place`], calling `between` after the directories exist and before the move: where a sweep
-/// may remove them (a test removes them there, on purpose).
-fn place_with(tmp: &Path, dest: &Path, between: &dyn Fn()) -> io::Result<()> {
-    let mut tries = 1;
-    loop {
-        if let Some(p) = dest.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        between();
-        match std::fs::rename(tmp, dest) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => tries += 1,
-            r => return r,
-        }
-    }
-}
-
-/// How often `place` and `create_tmp` try.
-const PLACE_TRIES: u32 = 3;
+/// How often a step that makes a folder and then uses it is tried ([`retry_removed`]).
+const PLACE_TRIES: u32 = 8;
 /// Parts of one hour and node that a sender can have numbered again (a restart within the
 /// hour, on a node that keeps its ID): the name's part number plus `k << 20`, for `k` up to this.
 const REMAP_SLOTS: u32 = 64;
@@ -1329,35 +1343,29 @@ mod tests {
         assert_eq!(ids[1].0.part, 1 << 20);
     }
 
-    // REQ: CLU-007 (ADR-299) — a part is filed even while the sweeper removes the empty date
-    // directories around it.
+    // REQ: CLU-007 (ADR-299) — a part is filed when the sweep removes the whole empty date tree
+    // (day, month and year) between making it and the move, however many times short of the
+    // bound: the hook does what the sweep does, at that moment, `removals` times.
     #[test]
     fn clu_007_place_survives_a_pruned_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("sender");
-        let day = root.join("2026/12/18");
-        let stop = Arc::new(AtomicBool::new(false));
-        let pruner = {
-            let (stop, root) = (Arc::clone(&stop), root.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    retention::prune_empty(&root, u64::MAX);
-                    std::thread::sleep(Duration::from_micros(150));
+        let dest = root.join("2026/12/18/00-0-0.seg");
+        let from = tmp.path().join("in.part");
+        for removals in 0..PLACE_TRIES {
+            std::fs::write(&from, b"x").unwrap();
+            let calls = std::cell::Cell::new(0);
+            place_with(&from, &dest, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= removals {
+                    assert_eq!(retention::prune_empty(&root, u64::MAX), 3);
                 }
             })
-        };
-        let from = tmp.path().join("incoming");
-        std::fs::create_dir_all(&from).unwrap();
-        for i in 0..200 {
-            let tmp_file = from.join(format!("{i}.part"));
-            std::fs::write(&tmp_file, b"x").unwrap();
-            let dest = day.join(format!("{i}.seg"));
-            place(&tmp_file, &dest).unwrap();
-            assert!(dest.exists());
+            .unwrap();
+            assert_eq!(calls.get(), removals + 1);
+            assert!(dest.exists() && !from.exists(), "{removals} removals");
             std::fs::remove_file(&dest).unwrap();
         }
-        stop.store(true, Ordering::Relaxed);
-        pruner.join().unwrap();
     }
 
     // REQ: CLU-007 (ADR-299) — a part over `MAX_SEGMENT` is refused by its size, before it is
@@ -1676,39 +1684,34 @@ mod tests {
         assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 1);
     }
 
-    // REQ: CLU-007 (ADR-299) — parts a sender delivers while the sweeper runs on the same
-    // directories (it removes empty sender, `.incoming` and date directories) are all filed.
+    // REQ: CLU-007 (ADR-299) — a sweep before every delivery (it removes the empty sender,
+    // `.incoming` and date folders each time) loses nothing: all the parts are filed. The moments
+    // inside a delivery are covered by the hook tests of `place` and `create_tmp`.
     #[test]
-    fn clu_007_receive_racing_the_sweeper_loses_nothing() {
+    fn clu_007_parts_delivered_between_sweeps_are_all_filed() {
         let tmp = tempfile::tempdir().unwrap();
-        let dd = tmp.path().to_str().unwrap().to_owned();
-        let stats = Arc::new(Stats::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let sweeper = {
-            let (dd, stats, stop) = (dd.clone(), Arc::clone(&stats), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    sweep_pass(
-                        &dd,
-                        (30, 0),
-                        (now_s(), false, false),
-                        &stats,
-                        &|| false,
-                        &|p| std::fs::remove_file(p),
-                    );
-                    std::thread::sleep(Duration::from_micros(300));
-                }
-            })
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        let sweep = || {
+            sweep_pass(
+                dd,
+                (30, 0),
+                (now_s(), false, false),
+                &stats,
+                &|| false,
+                &|p| std::fs::remove_file(p),
+            )
         };
         for part in 0..60 {
+            sweep();
             assert_eq!(
-                deliver(&dd, &stats, part, &[u8::try_from(part).unwrap(); 10]).unwrap(),
+                deliver(dd, &stats, part, &[u8::try_from(part).unwrap(); 10]).unwrap(),
                 b"done"
             );
         }
-        stop.store(true, Ordering::Relaxed);
-        sweeper.join().unwrap();
-        assert_eq!(list_segments(&sender_dir(&dd)).unwrap().len(), 60);
+        sweep();
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 60);
+        assert_eq!(stats.segments_received.load(Ordering::Relaxed), 60);
     }
 
     // REQ: CLU-007 (ADR-299) — parts outside the hours this node keeps are acknowledged and
@@ -1780,16 +1783,17 @@ mod tests {
         );
     }
 
-    // REQ: CLU-007 (ADR-299) — the move into place is repeated when the day folder was removed
-    // between making it and the move: twice is survived; a third time is an error, and the file
-    // is still there to be received again.
+    // REQ: CLU-007 (ADR-299) — the move into place is made again when the day folder was removed
+    // between making it and the move: up to `PLACE_TRIES - 1` removals in a row are survived. One
+    // more is an error that says why; the part is still in `.incoming`, not acknowledged, and the
+    // sender's next send files it.
     #[test]
     fn clu_007_place_retries_a_removed_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let from = tmp.path().join("in.part");
         let dest = tmp.path().join("s/2026/12/18/00-0-0.seg");
         let day = dest.parent().unwrap().to_owned();
-        for (removals, ok) in [(0, true), (1, true), (2, true), (3, false)] {
+        for removals in 0..=PLACE_TRIES {
             std::fs::write(&from, b"x").unwrap();
             let calls = std::cell::Cell::new(0);
             let r = place_with(&from, &dest, &|| {
@@ -1798,13 +1802,19 @@ mod tests {
                     std::fs::remove_dir(&day).unwrap();
                 }
             });
-            assert_eq!(r.is_ok(), ok, "{removals} removals");
-            if ok {
-                assert!(dest.exists() && !from.exists());
+            if removals < PLACE_TRIES {
+                r.unwrap();
+                assert!(dest.exists() && !from.exists(), "{removals} removals");
                 std::fs::remove_file(&dest).unwrap();
             } else {
-                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
-                assert!(from.exists(), "nothing is lost");
+                let e = r.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                assert!(e.to_string().contains("sender sends it again"), "{e}");
+                assert_eq!(calls.get(), PLACE_TRIES, "tried the bound, no more");
+                assert!(from.exists() && !dest.exists(), "nothing is lost or filed");
+                // The sender's next send of the part files it.
+                place(&from, &dest).unwrap();
+                assert!(dest.exists());
             }
         }
     }
@@ -1815,22 +1825,57 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let incoming = tmp.path().join("s/.incoming");
         let part = incoming.join("1-0-0.seg.part");
-        for (removals, ok) in [(0, true), (1, true), (2, true), (3, false)] {
-            std::fs::create_dir_all(&incoming).unwrap();
+        for removals in 0..=PLACE_TRIES {
             let calls = std::cell::Cell::new(0);
             let r = create_tmp_with(&incoming, &part, &|| {
                 calls.set(calls.get() + 1);
                 if calls.get() <= removals {
-                    let _ = std::fs::remove_dir(&incoming);
+                    std::fs::remove_dir(&incoming).unwrap();
                 }
             });
-            assert_eq!(r.is_ok(), ok, "{removals} removals");
-            if ok {
+            if removals < PLACE_TRIES {
+                drop(r.unwrap());
                 std::fs::remove_file(&part).unwrap();
             } else {
-                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
+                let e = r.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                assert!(e.to_string().contains("sender sends it again"), "{e}");
+                assert_eq!(calls.get(), PLACE_TRIES);
+                assert!(!part.exists(), "nothing was written");
             }
         }
+    }
+
+    // REQ: CLU-007 (ADR-299) — a step that fails with `NotFound` from anywhere inside it (the
+    // folder it made was removed before the next level of `create_dir_all`, say) is run again; any
+    // other error is returned at once; the last `NotFound` is returned with the reason.
+    #[test]
+    fn clu_007_retry_removed_runs_the_whole_step_again() {
+        let calls = std::cell::Cell::new(0u32);
+        let missing = || io::Error::from(io::ErrorKind::NotFound);
+        let r = retry_removed(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < PLACE_TRIES {
+                Err(missing())
+            } else {
+                Ok(calls.get())
+            }
+        });
+        assert_eq!(r.unwrap(), PLACE_TRIES);
+        calls.set(0);
+        let r: io::Result<()> = retry_removed(|| {
+            calls.set(calls.get() + 1);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls.get(), 1, "not retried");
+        calls.set(0);
+        let r: io::Result<()> = retry_removed(|| {
+            calls.set(calls.get() + 1);
+            Err(missing())
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls.get(), PLACE_TRIES);
     }
 
     // REQ: CLU-007 (ADR-299) — a retired sender whose only other file is a stale half-received
