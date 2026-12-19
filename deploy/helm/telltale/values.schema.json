@@ -208,6 +208,27 @@
         }
       }
     },
+    "podDisruptionBudget": {
+      "description": "REQ: OPS-002 (ADR-295) — a PodDisruptionBudget for the controller (the StatefulSet's one pod). Off by default: with one replica minAvailable 1 refuses every eviction.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "minAvailable": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+%?$"
+            }
+          ]
+        }
+      }
+    },
     "secretMounts": {
       "type": "array",
       "items": {
@@ -323,6 +344,70 @@
         "ephemeralTtlSeconds": {
           "type": "integer",
           "minimum": 60
+        },
+        "podDisruptionBudget": {
+          "description": "REQ: OPS-002, CLU-009 (ADR-295) — a PodDisruptionBudget for the resolver pods (kind: Deployment, replicas of 2 or more). Set one of maxUnavailable and minAvailable; both empty is maxUnavailable: 1.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxUnavailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+%?)?$"
+                }
+              ]
+            },
+            "minAvailable": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^([0-9]+%?)?$"
+                }
+              ]
+            },
+            "unhealthyPodEvictionPolicy": {
+              "description": "Kubernetes 1.27 and later; empty leaves it out.",
+              "enum": [
+                "",
+                "AlwaysAllow",
+                "IfHealthyBudget"
+              ]
+            }
+          }
+        },
+        "spread": {
+          "description": "REQ: OPS-002, CLU-009 (ADR-295) — a topology spread constraint for the Deployment's pods.",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "topologyKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxSkew": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "whenUnsatisfiable": {
+              "enum": [
+                "ScheduleAnyway",
+                "DoNotSchedule"
+              ]
+            }
+          }
         },
         "site": {
           "description": "REQ: FLT-005, CLU-009 (ADR-220, ADR-234) \u2014 the resolver pods' site: a fixed value, or a container env valueFrom read for each pod. Both empty: cluster.site.",

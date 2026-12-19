@@ -116,6 +116,16 @@ spaced or indented) or an inline array (`upstream = [`). Not a route's `upstream
 {{- .Files.Get (printf "files/upstreams/%s.toml" $set) | trimSuffix "\n" }}
 {{- end }}
 {{- end }}
+{{/* REQ: OPS-002, CLU-009 (ADR-295) — the resolver pods get a PodDisruptionBudget: mode scaled, a
+Deployment of 2 or more pods, and not switched off. Decided from the values alone. */}}
+{{- define "telltale.resolverPdb" -}}
+{{- $r := .Values.resolvers }}
+{{- if and (include "telltale.scaled" .) (eq $r.kind "Deployment") $r.podDisruptionBudget.enabled (ge (int $r.replicas) 2) }}true{{ end }}
+{{- end }}
+{{/* A budget number: an integer, or a percentage as a quoted string. Empty: nothing. */}}
+{{- define "telltale.pdbNumber" -}}
+{{- if kindIs "string" . }}{{ if hasSuffix "%" . }}{{ . | quote }}{{ else if . }}{{ int . }}{{ end }}{{ else if not (kindIs "invalid" .) }}{{ int . }}{{ end }}
+{{- end }}
 {{/* The controller's in-cluster cluster URL (what resolver pods join). */}}
 {{- define "telltale.clusterURL" -}}
 https://{{ include "telltale.fullname" . }}-cluster.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}

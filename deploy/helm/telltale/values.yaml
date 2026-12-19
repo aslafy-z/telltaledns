@@ -88,6 +88,27 @@ resolvers:
   # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
   # Not a required one with a DaemonSet: its rollout's new pod would never be scheduled.
   affinity: {}
+  # REQ: OPS-002, CLU-009 (ADR-295) — a PodDisruptionBudget for the resolver pods, so a node drain
+  # takes them down one at a time. Rendered with `kind: Deployment` and `replicas` of 2 or more
+  # (none with a DaemonSet, one pod per node, or with fewer replicas). Set one of
+  # `maxUnavailable` and `minAvailable` (an integer or a percentage like "50%"); both empty is
+  # `maxUnavailable: 1`, which with 2 replicas keeps one up. Pods that are not ready (the controller
+  # is down) stay evictable (`unhealthyPodEvictionPolicy`, Kubernetes 1.27 and later).
+  # On a SINGLE-NODE cluster `kubectl drain` waits for a replacement pod that cannot be scheduled
+  # while the node is cordoned: set `enabled: false` there (also under Argo CD or Flux).
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: ""
+    minAvailable: ""
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  # REQ: OPS-002, CLU-009 (ADR-295) — a soft topology spread for the Deployment's pods (a DaemonSet
+  # runs one per node already): the scheduler prefers different nodes and still places the pods on
+  # a cluster too small for it (`whenUnsatisfiable: ScheduleAnyway`). Needs no affinity of yours.
+  spread:
+    enabled: true
+    topologyKey: kubernetes.io/hostname
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
 
 image:
   repository: ghcr.io/paimonsoror/telltale
@@ -405,6 +426,14 @@ networkPolicy:
   # REQ: CLU-009 — extra CIDRs allowed to reach the cluster port (9443) in `mode: scaled`
   # (e.g. nodes outside Kubernetes such as a Pi). Empty: only this release's own pods.
   clusterFrom: []
+
+# REQ: OPS-002 (ADR-295) — a PodDisruptionBudget for the controller (the StatefulSet's one pod; in
+# `mode: allInOne` the only pod). Off: with one replica `minAvailable: 1` refuses every eviction, so a
+# node drain stops at it until you move the pod by hand. Turn it on to have automated node upgrades
+# stop and ask. The resolver pods have their own (`resolvers.podDisruptionBudget`).
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
 
 podAnnotations: {}
 podLabels: {}
