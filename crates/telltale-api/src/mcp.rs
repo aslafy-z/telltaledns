@@ -937,23 +937,35 @@ fn fold_settings_diff(comparison: &mut Value, include_same: bool) {
     let total = rows.len();
     map.insert("entries".into(), Value::Array(Vec::new()));
     // What the answer says besides the rows is bounded too: `leftOut` (one row per stored entry the
-    // merge leaves out) gives way, from its end, until the rest takes at most half the answer.
+    // merge leaves out) gives way, from its end, until the rest takes at most half the answer. One
+    // pass: the answer without those rows is measured once, then each row once.
     let size = |v: &Value| serde_json::to_string(v).map_or(0, |t| t.len());
-    let left_out_total = comparison
-        .get("leftOut")
-        .and_then(Value::as_array)
-        .map(Vec::len);
-    while size(comparison) > MAX_BYTES / 2
-        && let Some(Value::Array(l)) = comparison.get_mut("leftOut")
-        && l.pop().is_some()
-    {}
-    let left_out_cut = left_out_total.filter(|n| {
-        comparison
-            .get("leftOut")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            != Some(*n)
-    });
+    let left_out = comparison
+        .get_mut("leftOut")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take);
+    let mut left_out_cut = None;
+    if let Some(mut listed) = left_out {
+        let mut used = size(comparison);
+        let total = listed.len();
+        let mut keep = 0;
+        for r in &listed {
+            // The row's text and the comma before it.
+            let need = size(r).saturating_add(1);
+            if used.saturating_add(need) > MAX_BYTES / 2 {
+                break;
+            }
+            used += need;
+            keep += 1;
+        }
+        listed.truncate(keep);
+        if keep < total {
+            left_out_cut = Some(total);
+        }
+        if let Some(Value::Array(l)) = comparison.get_mut("leftOut") {
+            *l = listed;
+        }
+    }
     let mut room = MAX_BYTES
         .saturating_sub(DIFF_RESERVE)
         .saturating_sub(size(comparison));
@@ -4592,6 +4604,40 @@ mod tests {
         assert_eq!(big["leftOutTotal"], 400);
         assert!(big["leftOut"].as_array().unwrap().len() < 400);
         assert!(big.get("truncated").is_some() && big.get("notCompared").is_some());
+    }
+
+    // REQ: API-016, AGT-009 (ADR-298, review condition 1) — the fold counts bytes of the text as
+    // sent: a name of multibyte characters (more bytes than characters) and one of characters that
+    // are escaped (a quote, a backslash, a newline: two bytes each) are cut by bytes, never inside
+    // a row, and the trailing keys stay.
+    #[test]
+    fn api_016_settings_diff_fold_counts_multibyte_and_escaped_names_in_bytes() {
+        let name = |i: usize| format!("{i:03}-{}", "é\"\\\n".repeat(30));
+        let raw = diff_body(
+            (0..200)
+                .map(|i| ("record", name(i), "added"))
+                .collect::<Vec<_>>(),
+        );
+        // Few characters, many bytes: 200 rows of 124 characters are over the answer's room.
+        assert!(capped(&raw).1, "the unfolded answer is cut");
+        let mut cmp = raw;
+        fold_settings_diff(&mut cmp, false);
+        let mut out = serde_json::Map::new();
+        out.insert("comparison".into(), cmp.clone());
+        add_missing_nodes(&mut out);
+        let (text, cut) = capped(&Value::Object(out));
+        assert!(!cut && text.len() <= MAX_BYTES, "{} bytes", text.len());
+        for key in ["truncated", "reloadPending", "notCompared", "leftOut"] {
+            assert!(cmp.get(key).is_some(), "`{key}` is in the answer");
+        }
+        assert_eq!(cmp["entriesTruncated"], true);
+        assert_eq!(cmp["entriesTotal"], 200);
+        let kept = cmp["entries"].as_array().unwrap();
+        assert!((1..200).contains(&kept.len()), "{}", kept.len());
+        // Whole rows, in order: each name is read back as it was written.
+        for (i, row) in kept.iter().enumerate() {
+            assert_eq!(row["name"], name(i));
+        }
     }
 
     // REQ: API-016 (ADR-271) — the prompt that sent an agent to `get_config section upstreams` for
