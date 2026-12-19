@@ -531,8 +531,8 @@ fn clocked_pass(
     stop: &dyn Fn() -> bool,
     remove: &dyn Fn(&Path) -> io::Result<()>,
 ) -> retention::Report {
-    let step = clock.check(wall_s, mono);
-    if let Some(seconds) = step {
+    let jump = clock.check(wall_s, mono);
+    if let Some(seconds) = jump {
         warn!(
             seconds,
             "the system clock changed: this pass of the shipped query log sweep measures age \
@@ -542,7 +542,7 @@ fn clocked_pass(
     sweep_pass(
         data_dir,
         keep,
-        (wall_s, step.is_some(), first),
+        (wall_s, jump.is_some(), first),
         stats,
         stop,
         remove,
@@ -1828,10 +1828,10 @@ mod tests {
         let file = |part: u32| segment_path(tmp.path(), hour, 0, part);
         let stats = Stats::default();
         let mut refused = HashSet::new();
-        let sent = std::sync::Mutex::new(Vec::new());
+        let calls = std::sync::Mutex::new(Vec::new());
         let away = AtomicBool::new(true);
         let send = |id: SegmentId, _path: PathBuf| {
-            sent.lock().unwrap().push(id.part);
+            calls.lock().unwrap().push(id.part);
             std::future::ready(match id.part {
                 0 => Err(Fail::Refused("too large".into())),
                 2 if away.load(Ordering::Relaxed) => Err(Fail::Retry("away".into())),
@@ -1842,7 +1842,7 @@ mod tests {
         stats.pending.store(round.len() as u64, Ordering::Relaxed);
         ship_parts(round, &stats, &mut refused, &send).await;
         assert_eq!(
-            *sent.lock().unwrap(),
+            *calls.lock().unwrap(),
             [0, 1, 2],
             "the retry stops the round"
         );
@@ -1852,10 +1852,10 @@ mod tests {
         assert_eq!(stats.bytes_shipped.load(Ordering::Relaxed), 7);
         // The next round: the refused part is passed over again without a second report.
         away.store(false, Ordering::Relaxed);
-        sent.lock().unwrap().clear();
+        calls.lock().unwrap().clear();
         let round = closed(tmp.path(), &|| Writer::Idle);
         ship_parts(round, &stats, &mut refused, &send).await;
-        assert_eq!(*sent.lock().unwrap(), [0, 2, 3]);
+        assert_eq!(*calls.lock().unwrap(), [0, 2, 3]);
         assert!(file(0).exists() && !file(2).exists() && !file(3).exists());
         assert_eq!(stats.errors.load(Ordering::Relaxed), 2, "told once");
         assert_eq!(stats.segments_shipped.load(Ordering::Relaxed), 3);
