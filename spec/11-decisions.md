@@ -6662,3 +6662,19 @@ REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS
 - Amends the tab list of ADR-121 only in the label `Audit & logs` and the order; no spec text names the moved cards' tab except history lines.
 
 REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
+
+## ADR-296 — Public numbers say what was measured; the plain-HTTP default and the first-admin step are noticed; current practice is written down (Proposed)
+
+**Context:** the 0.13.0 review found README, site and docs figures that no longer match the repository's own measurements: an image of about 13 MiB against 15.4 to 16.2 MiB; idle memory of 14 MiB against 13.7 MiB at 40 s and 16.1 MiB at 3 min (October 2026, shipped build) and a later comparison run on the gate VM that read 21.0 and 23.4 MiB, whose build is not recorded. Also a gate row marked pass whose p99 part measured above its limit on a VM (ADR-145 is Proposed), a first-run path that never says the web UI and API use plain HTTP by default, and no page that says what has stayed compatible or how to go back.
+
+**Decision:**
+1. A public number carries what it was measured on and when, or is dropped. Where two readings exist (idle memory: 13.7 MiB at 40 s and 16.1 MiB at 3 min), both are quoted. The 21.0 and 23.4 MiB probe (T59.5, build not recorded) appears only on the gate and performance pages, labelled as not re-measured on the shipped build. Image sizes are the size gate's (`deploy/image/size.py`), with the commit.
+2. The recompile row states all three p99 readings (+12.5 %, +19 %, +33 %; 44 to 49.5 µs on one thread) and that a Raspberry Pi 4 was not measured. T10.3 stays ticked with an "Amended" line, because its 8 s criterion is met. ADR-145 is not changed here.
+3. The quick starts (README, Compose README, start page, running guide) and the installer's closing text say in one neutral sentence that the web UI and API use plain HTTP by default, and how to turn on HTTPS. No installer prompt and no default change (owner decision). The Chinese closing lines are a draft.
+4. `docs/stability.md` and `docs/recovery.md` describe what the project has done and cite their evidence. They state no deprecation window and no promise of fixes for earlier minors, and they name what is not yet written up (the order of a cluster rollback, and going back with Helm). A commitment is added only when the owner states it.
+
+**Alternatives:** a TLS prompt in the installer (declined for now); making self-signed TLS the default (browsers warn until the certificate is trusted, and `telltale ctl` from another machine needs `--ca-file`); waiting for 1.0 to write the pages.
+
+**Consequences:** README and site show older, honest numbers until the shipped build's idle memory is read again; the recompile row reads as partly open until ADR-145 is decided. The installer text grows by four short lines of catalog text.
+
+REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.

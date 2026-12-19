@@ -80,6 +80,7 @@ Kubernetes (Helm) is covered in [`docs/running/kubernetes.md`](docs/running/kube
 | [FAQ](https://paimonsoror.github.io/telltaledns/faq.html) | Quick answers to what people ask most: replacing other setups, root-server resolving, blocking categories, per-device encrypted DNS, clusters |
 | [`EXECUTIVE-SUMMARY.md`](EXECUTIVE-SUMMARY.md) | What TelltaleDNS is built around, and the projects that inspired it |
 | [`docs/analysis.md`](docs/analysis.md) | Design notes: what we learned from Pi-hole and Technitium |
+| [`docs/stability.md`](docs/stability.md), [`docs/recovery.md`](docs/recovery.md) | What has stayed compatible between releases, and how to go back to an earlier version |
 | [`spec/`](spec/00-overview.md) | The build specification (requirements, architecture, ADRs, roadmap) |
 | [`AGENTS.md`](AGENTS.md) | Instructions for the agent or developer implementing it |
 

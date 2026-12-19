@@ -24,6 +24,9 @@ does, what to check, and what to do when a step fails. Decision record: ADR-097.
   isn't installable.
 - `:sha-<7 chars>` images are immutable. Pin one (with chart `X.Y.Z-edge.N`) to deploy a
   specific edge build through GitOps.
+- What users are told about compatibility and going back is on [Stability and
+  compatibility](stability.md) and [Recovery and rollback](recovery.md); keep them true when a
+  release changes how upgrades or rollbacks work.
 
 ## Cutting a release
 
