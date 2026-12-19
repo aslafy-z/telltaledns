@@ -311,12 +311,13 @@ Every query event is also written to the **query log** on disk, in `<data_dir>/q
 [telemetry.qlog]
 enabled = true
 retention_days = 30          # delete older hours
-retention_bytes = "2GiB"     # and the oldest hours beyond this total
+retention_bytes = "2GiB"     # and the oldest hours beyond this total (shipped logs: all senders together)
 privacy_level = 0            # 0 full; 1 hide domains; 2 hide domains and clients; 3 no per-query log
 flush_interval_secs = 10     # write at least this often (a crash loses at most this much detail)
 fsync = false                # true: sync every write (slower on SD cards)
 ```
 - Writes are sequential and batched, about one every 10 seconds on a quiet network, so it's gentle on SD cards. A slow or full disk never slows DNS: if the writer falls behind, rows are dropped and counted (`telltale_qlog_rows_dropped_total`). The store reports on itself too: `telltale_qlog_block_write_seconds` (the time block writes take; `rate(..._sum) / rate(..._count)` is the average), `telltale_qlog_segments` (segment files on disk), and `telltale_qlog_write_errors_total`.
+- Logs other nodes ship to this one (ship mode, see [running](../running.md)) are swept as one set: by `retention_days`, and oldest first across senders within `retention_bytes`, which counts them apart from this node's own log. `telltale_qlog_received_bytes`, `telltale_qlog_received_removed_segments_total{reason}`, `telltale_qlog_received_removed_bytes_total{reason}`, `telltale_qlog_received_last_sweep_timestamp_seconds` and `telltale_qlog_received_dropped_total{reason}` report on it, and `telltale_qlog_ship_oldest_pending_age_seconds` on a sender that is behind.
 - `privacy_level = 1` stores each name as a hash, so identical names still group together but can't be read back; `2` also drops client addresses; `3` keeps no per-query log at all (counters, top lists, and graphs still work).
 - What the levels cover: everything TelltaleDNS keeps or shows, as on Pi-hole. The query log, the live tail, [event sinks](#event-sinks), the dashboard's top lists, a device's page, and the hourly top lists kept in `rollups.db` all show hashed names at 1 and above, and no client addresses at 2 and above (every query then counts as one client). Anomaly detection and new-device alerts are off at 1 and above: their findings name domains and devices. The masked-client warning is off at 2 and above. Counts, graphs, and latency keep working at every level.
 - What level 1 protects against: the hash is keyed with a random key kept in `<data_dir>/privacy.key` (in a cluster, the primary's, which every node adopts so logs group the same everywhere). Someone holding the log but not the key can't check whether a name they suspect was queried. Anyone with the key and the log can; keep the data directory private, or use level 3.
