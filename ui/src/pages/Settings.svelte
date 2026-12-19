@@ -1179,6 +1179,7 @@
                 {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
               {:else if info.update.state === 'up_to_date'}
                 <span class="badge ok">{t('Up to date')}</span>
+                {#if info.build.channel === 'stable' && info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{t("What's new")}</a>{/if}
               {:else if info.update.state === 'newer'}
                 {info.update.latest ? t('Newer than the published {channel} build ({version})', { channel: info.build.channel, version: info.update.latest }) : t('Newer than the published {channel} build', { channel: info.build.channel })}
               {:else if info.update.state === 'off'}
