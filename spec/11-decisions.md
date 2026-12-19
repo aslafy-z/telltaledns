@@ -6681,7 +6681,7 @@ REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
 ## ADR-297 — The query-log writer closes idle parts and reports its failures (Proposed)
 
-**Context:** OBS-003, CLU-007, OBS-015, CLU-004, NFR-007. The 0.13.0 review found that a ship-mode node closes its part only when a query arrives (so the last rows of a quiet node wait until the next one), and that a query log that can't be written is invisible: `write_errors` is counted and nothing reads it. Checking the writer showed a third problem: a block that fails to write takes its dictionary entries with it, and an entry's ID is its place in the part, so every later block of that part showed the wrong name and client for its rows, with no error.
+**Context:** OBS-003, CLU-007, OBS-015, CLU-004, NFR-007. The 0.13.0 review found that a ship-mode node closes its part only when a query arrives (so the last rows of a quiet node wait until the next one), and that a query log that can't be written is invisible: `write_errors` is counted and nothing reads it. Checking the writer showed a third problem: a block that fails to write takes its dictionary entries with it, and an entry's ID is its place in the part, so the names of later blocks of that part could be read wrongly, with no error.
 
 **Decision:**
 1. A ship-mode part is finished on a timer: `Builder::tick` (every 25 ms on the aggregator thread) sends `Finish` when `rotate_after` has passed since the part opened; the next query opens the next part. The writer marks the part it has open (`Stats::open_part`: set before the file exists, cleared after its footer), so the shipper can treat every other part as closed instead of every part but the newest. A directory the shipper emptied between the writer's `create_dir_all` and `create_new` is made again once.
@@ -6691,7 +6691,7 @@ REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 5. Not done: a flush and final delivery on shutdown (a replaced pod loses the rows of its open part, up to `interval_secs`), a row cap for shipped parts, a streaming hash for them, and an in-product alert kind (the reason's alert table row says so; a chart rule on the gauge is the way).
 
 **Consequences:**
-- About 3 KB of code and strings, one new dependency edge (`tracing` in `telltale-store`, already in the tree), about 200 B of UI.
+- Measured: the stripped release binary, `gzip -9`, grows by 5,068 B (16,541,576 B to 16,546,644 B: the `tracing` call sites, the new strings and the failure state), and the UI core bundle by 114 B. One new dependency edge (`tracing` in `telltale-store`, already in the tree).
 - Nothing on the DNS path changes: the new work is a comparison per 25 ms tick and per-block bookkeeping on the writer thread.
 - A node on a volume that was already failing starts to log, show the reason and set the gauge on the first scrape after the upgrade.
 - A part left by a crashed run is sent as soon as it is no longer the open one; receivers read parts without a footer by walking their blocks.

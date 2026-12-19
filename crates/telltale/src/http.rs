@@ -1431,7 +1431,8 @@ fn render_qlog(w: &mut PromWriter, q: &telltale_store::qlog::Stats) {
     )
     .sample("telltale_qlog_segments", &[], q.segments.load(Relaxed));
     // REQ: OBS-015, NFR-007 (ADR-297) — 1 while the query log counts as failing (the health
-    // reason `query_log_failing`): two blocks failed in a row, until one is written again.
+    // reason `query_log_failing`): two blocks failed in a row (or two within five minutes), until a block
+    // has been written and a minute has passed since the last failure.
     w.family(
         "telltale_qlog_writer_failing",
         "gauge",

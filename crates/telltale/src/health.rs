@@ -387,7 +387,8 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
 }
 
 /// REQ: OBS-015, OBS-003 (ADR-297) — the reason `query_log_failing`: the writer failed two blocks
-/// in a row (or two within five minutes) and has not written one for a minute since.
+/// in a row (or two within five minutes); it clears a minute after the last failure, once a block
+/// has been written again.
 pub(crate) fn query_log_reason(f: &telltale_store::qlog::Failing) -> HealthReason {
     use telltale_store::qlog::Cause;
     let why = match f.cause {

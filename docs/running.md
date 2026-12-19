@@ -2661,8 +2661,10 @@ mode = "ship"
   link. Once the target has checked and stored the whole file, the node deletes its copy.
 - The file is closed when `interval_secs` has passed since it opened, whether or not queries
   keep coming (the first query after a quiet spell opens the next file), and the node sends
-  it within 15 seconds. A node that is stopped or replaced, a pod in a rollout for one, loses
-  what its open file held, up to `interval_secs` of rows; a shorter interval narrows that.
+  it at its next check, which runs every 15 seconds. A pod replaced without its data volume (a
+  rollout, for one) loses what its open file held, up to `interval_secs` of rows; a shorter
+  interval narrows that. A node that is stopped and started again with its data folder closes the
+  file on the way down and sends it after the start.
 - The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`. Its query-log search
   includes them, and each row shows the node it came from.
 - Shipped logs expire: about two minutes after start and then hourly, the target removes parts

@@ -1097,8 +1097,8 @@ fn obs_003_blocks_queued_behind_a_failed_one_are_dropped() {
     );
 }
 
-/// REQ: OBS-003 (ADR-297) — a part that fails at its footer when it is closed
-/// it is still read (its blocks are walked), and a footer is not a failed block: the query log is
+/// REQ: OBS-003 (ADR-297) — a part whose footer fails when it is closed
+/// is still read (its blocks are walked), and a footer is not a failed block: the query log is
 /// not "failing", and the builder isn't made to start over.
 #[test]
 fn obs_003_a_footer_that_fails_on_close_is_not_a_failed_block() {
