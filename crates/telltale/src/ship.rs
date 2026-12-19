@@ -265,7 +265,7 @@ pub(crate) fn receive(
     // REQ: CLU-007 (T10.7) — only hours this node keeps: a segment past retention, or more
     // than a day ahead of this node's clock, is acknowledged and dropped (the sweeper would
     // delete it, and an error would make the sender retry it forever). Both are counted; a
-    // part ahead of the clock says so in the log (a clock that is wrong loses parts this way).
+    // part ahead of the clock says so in the log, at most once an hour.
     let now = now_s();
     let now_hour = now / 3600;
     let ahead = c.hour > now_hour + 24;
@@ -354,23 +354,40 @@ fn hash_file(path: &Path) -> io::Result<String> {
 /// Creates the half-received file; the sweeper may remove the (empty) `.incoming` directory
 /// between the caller's `create_dir_all` and here, so it is made again, a few times at most.
 fn create_tmp(incoming: &Path, tmp: &Path) -> io::Result<std::fs::File> {
-    for _ in 0..PLACE_TRIES - 1 {
+    create_tmp_with(incoming, tmp, &|| {})
+}
+
+/// [`create_tmp`], calling `between` before each attempt: where a sweep may remove `incoming`
+/// (a test removes it there, on purpose).
+fn create_tmp_with(incoming: &Path, tmp: &Path, between: &dyn Fn()) -> io::Result<std::fs::File> {
+    let mut tries = 1;
+    loop {
+        between();
         match std::fs::File::create(tmp) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(incoming)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => {
+                tries += 1;
+                std::fs::create_dir_all(incoming)?;
+            }
             r => return r,
         }
     }
-    std::fs::File::create(tmp)
 }
 
 /// Moves a finished file into place; the sweeper may remove the (empty) day directory between
 /// `create_dir_all` and `rename`, so both are repeated, a few times at most.
 fn place(tmp: &Path, dest: &Path) -> io::Result<()> {
+    place_with(tmp, dest, &|| {})
+}
+
+/// [`place`], calling `between` after the directories exist and before the move: where a sweep
+/// may remove them (a test removes them there, on purpose).
+fn place_with(tmp: &Path, dest: &Path, between: &dyn Fn()) -> io::Result<()> {
     let mut tries = 1;
     loop {
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p)?;
         }
+        between();
         match std::fs::rename(tmp, dest) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => tries += 1,
             r => return r,
@@ -478,33 +495,58 @@ pub(crate) async fn run_sweeper(
                 q.retention_bytes.bytes(),
             )
         };
-        let wall = now_s();
-        let jump = clock.check(wall, Instant::now());
-        if let Some(s) = jump {
-            warn!(
-                seconds = s,
-                "the system clock changed: this pass of the shipped query log sweep measures age \
-                 from the newest segment held"
-            );
-        }
+        let (wall, mono) = (now_s(), Instant::now());
         let first = last_end.is_none();
-        let (ship, stopped) = (Arc::clone(&src.ship), stop.clone());
+        let (ship, stopped, mut watch) = (Arc::clone(&src.ship), stop.clone(), clock);
         let pass = tokio::task::spawn_blocking(move || {
-            sweep_pass(
+            clocked_pass(
                 &data_dir,
                 (days, bytes),
-                (wall, jump.is_some(), first),
+                (&mut watch, wall, mono),
+                first,
                 &ship,
                 &|| *stopped.borrow(),
                 &|p| std::fs::remove_file(p),
             );
+            watch
         })
         .await;
-        if let Err(e) = pass {
-            warn!("shipped query log sweep failed: {e}");
+        match pass {
+            Ok(watch) => clock = watch,
+            Err(e) => warn!("shipped query log sweep failed: {e}"),
         }
         last_end = Some(Instant::now());
     }
+}
+
+/// REQ: OBS-003 (ADR-299) — one pass of the sweeper with the clock check that feeds it: when the
+/// wall clock stepped since the last pass (`clock`), the pass measures age from the newest part
+/// held, and says so.
+fn clocked_pass(
+    data_dir: &str,
+    keep: (u32, u64),
+    (clock, wall_s, mono): (&mut ClockWatch, u64, Instant),
+    first: bool,
+    stats: &Stats,
+    stop: &dyn Fn() -> bool,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> retention::Report {
+    let step = clock.check(wall_s, mono);
+    if let Some(seconds) = step {
+        warn!(
+            seconds,
+            "the system clock changed: this pass of the shipped query log sweep measures age \
+             from the newest segment held"
+        );
+    }
+    sweep_pass(
+        data_dir,
+        keep,
+        (wall_s, step.is_some(), first),
+        stats,
+        stop,
+        remove,
+    )
 }
 
 /// One pass: stale half-received files, then every sender's directory as one set. Logs what it
@@ -764,6 +806,51 @@ fn skips_part(f: &Fail) -> bool {
     matches!(f, Fail::Refused(_))
 }
 
+/// REQ: CLU-007 (ADR-299) — one round of delivery, oldest part first. A delivered part is removed
+/// from the sender; a part refused for good (`Fail::Refused`) is told once and passed over; a part
+/// to retry (`Fail::Retry`) ends the round, so the order holds. `send` delivers one part.
+async fn ship_parts<F>(
+    parts: Vec<(SegmentId, PathBuf)>,
+    stats: &Stats,
+    refused: &mut HashSet<SegmentId>,
+    send: impl Fn(SegmentId, PathBuf) -> F,
+) where
+    F: Future<Output = Result<u64, Fail>>,
+{
+    for (id, path) in parts {
+        match send(id, path.clone()).await {
+            Ok(n) => {
+                let _ = tokio::task::spawn_blocking(move || remove(&path, id, now_s())).await;
+                stats.segments_shipped.fetch_add(1, Ordering::Relaxed);
+                stats.bytes_shipped.fetch_add(n, Ordering::Relaxed);
+                stats.pending.fetch_sub(1, Ordering::Relaxed);
+            }
+            Err(f) => {
+                let (Fail::Retry(why) | Fail::Refused(why)) = &f;
+                // A refused part is told once; it stays for the buffer's limit.
+                if !skips_part(&f) || refused.insert(id) {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    if skips_part(&f) {
+                        warn!("query log part not shipped, kept for the buffer limit: {why}");
+                    } else {
+                        debug!("query log shipping paused: {why}");
+                    }
+                    *stats
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+                }
+                if !skips_part(&f) {
+                    break;
+                }
+            }
+        }
+    }
+    if refused.len() > 256 {
+        refused.clear();
+    }
+}
+
 /// The shipper: until `stop`, delivers closed parts of `qlog` to the target. `writer` says which
 /// part is open (asked after the directory is listed, see [`closed`]).
 pub(crate) async fn run(
@@ -809,42 +896,11 @@ pub(crate) async fn run(
             ),
             Some(t) if t == me => {}
             Some(t) => {
-                for (id, path) in parts {
-                    match ship_one(&cluster, &t, id, &path).await {
-                        Ok(n) => {
-                            let done = path.clone();
-                            let _ = tokio::task::spawn_blocking(move || remove(&done, id, now_s()))
-                                .await;
-                            stats.segments_shipped.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes_shipped.fetch_add(n, Ordering::Relaxed);
-                            stats.pending.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        Err(f) => {
-                            let (Fail::Retry(why) | Fail::Refused(why)) = &f;
-                            // A refused part is told once; it stays for the buffer's limit.
-                            if !skips_part(&f) || refused.insert(id) {
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
-                                if skips_part(&f) {
-                                    warn!(
-                                        "query log part not shipped, kept for the buffer limit: {why}"
-                                    );
-                                } else {
-                                    debug!("query log shipping paused: {why}");
-                                }
-                                *stats
-                                    .last_error
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
-                            }
-                            if !skips_part(&f) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if refused.len() > 256 {
-                    refused.clear();
-                }
+                let (cluster, to) = (&*cluster, t.as_str());
+                ship_parts(parts, &stats, &mut refused, move |id, path| async move {
+                    ship_one(cluster, to, id, &path).await
+                })
+                .await;
             }
         }
         // REQ: CLU-007 (ADR-299) — once an hour, empty directories of days that are over.
@@ -1634,6 +1690,175 @@ mod tests {
                 .lines()
                 .any(|l| l == "telltale_qlog_ship_oldest_pending_age_seconds 0")
         );
+    }
+
+    // REQ: CLU-007 (ADR-299) — the move into place is repeated when the day folder was removed
+    // between making it and the move: twice is survived; a third time is an error, and the file
+    // is still there to be received again.
+    #[test]
+    fn clu_007_place_retries_a_removed_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("in.part");
+        let dest = tmp.path().join("s/2026/12/18/00-0-0.seg");
+        let day = dest.parent().unwrap().to_owned();
+        for (removals, ok) in [(0, true), (1, true), (2, true), (3, false)] {
+            std::fs::write(&from, b"x").unwrap();
+            let calls = std::cell::Cell::new(0);
+            let r = place_with(&from, &dest, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= removals {
+                    std::fs::remove_dir(&day).unwrap();
+                }
+            });
+            assert_eq!(r.is_ok(), ok, "{removals} removals");
+            if ok {
+                assert!(dest.exists() && !from.exists());
+                std::fs::remove_file(&dest).unwrap();
+            } else {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert!(from.exists(), "nothing is lost");
+            }
+        }
+    }
+
+    // REQ: CLU-007 (ADR-299) — the same for the half-received file and its `.incoming` folder.
+    #[test]
+    fn clu_007_create_tmp_retries_a_removed_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let incoming = tmp.path().join("s/.incoming");
+        let part = incoming.join("1-0-0.seg.part");
+        for (removals, ok) in [(0, true), (1, true), (2, true), (3, false)] {
+            std::fs::create_dir_all(&incoming).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let r = create_tmp_with(&incoming, &part, &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= removals {
+                    let _ = std::fs::remove_dir(&incoming);
+                }
+            });
+            assert_eq!(r.is_ok(), ok, "{removals} removals");
+            if ok {
+                std::fs::remove_file(&part).unwrap();
+            } else {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
+            }
+        }
+    }
+
+    // REQ: CLU-007 (ADR-299) — a retired sender whose only other file is a stale half-received
+    // one goes in the same pass (the stale file is removed first); a fresh one keeps its sender.
+    #[test]
+    fn clu_007_a_retired_sender_with_a_stale_partial_goes_in_one_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let wall = now_s();
+        let hour = wall / 3600;
+        let (retired, fresh) = (shipped_root(dd).join("bb"), shipped_root(dd).join("cc"));
+        parts_in(&retired, &[(hour - 40 * 24, 0)]);
+        parts_in(&fresh, &[(hour - 40 * 24, 0)]);
+        let partial = |sender: &Path| {
+            let dir = sender.join(".incoming");
+            std::fs::create_dir_all(&dir).unwrap();
+            let f = dir.join("1-0-0.seg.part");
+            std::fs::write(&f, b"half").unwrap();
+            f
+        };
+        let (stale, young) = (partial(&retired), partial(&fresh));
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * PARTIAL_MAX_AGE)
+            .unwrap();
+        let r = sweep_pass(
+            dd,
+            (30, u64::MAX),
+            (wall, false, false),
+            &Stats::default(),
+            &|| false,
+            &|p| std::fs::remove_file(p),
+        );
+        assert_eq!(r.expired.files, 2);
+        assert!(!retired.exists(), "the stale partial went first");
+        assert!(young.exists(), "a partial that is still arriving stays");
+    }
+
+    // REQ: OBS-003 (ADR-299) — the sweeper's clock check feeds its pass: a pass after a step of
+    // the wall clock measures age from the newest part held, and the next steady pass from the
+    // wall clock. (Without the check passed on, the first pass would expire everything.)
+    #[test]
+    fn obs_003_a_stepped_clock_pass_measures_from_the_newest_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let (wall0, t0) = (2_000_000_000u64, Instant::now());
+        let h0 = wall0 / 3600;
+        let dir = shipped_root(dd).join("aa");
+        parts_in(&dir, &[(h0 - 1, 0), (h0 - 20 * 24, 0), (h0 - 40 * 24, 0)]);
+        let stats = Stats::default();
+        let mut clock = ClockWatch::new(wall0, t0);
+        let mut pass = |wall: u64, mono: Instant| {
+            clocked_pass(
+                dd,
+                (30, u64::MAX),
+                (&mut clock, wall, mono),
+                false,
+                &stats,
+                &|| false,
+                &|p| std::fs::remove_file(p),
+            )
+        };
+        // The wall clock jumps five years in an hour of monotonic time.
+        let jump = 5 * 365 * 86_400;
+        let r = pass(wall0 + jump, t0 + Duration::from_secs(3600));
+        assert_eq!(r.reference_hour, h0, "an hour past the newest part");
+        assert_eq!((r.expired.files, r.kept.files), (1, 2));
+        // An hour later on both clocks: steady, so age is the wall clock's.
+        let r = pass(wall0 + jump + 3600, t0 + Duration::from_secs(7200));
+        assert_eq!(r.reference_hour, (wall0 + jump + 3600) / 3600);
+        assert_eq!((r.expired.files, r.kept.files), (2, 0));
+    }
+
+    // REQ: CLU-007 (ADR-299) — a round of delivery goes past a part refused for good (told once),
+    // stops at a part to retry, and removes what was delivered.
+    #[tokio::test]
+    async fn clu_007_a_refused_part_does_not_hold_back_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hour = now_s() / 3600 - 5;
+        parts_in(tmp.path(), &[(hour, 0), (hour, 1), (hour, 2), (hour, 3)]);
+        let file = |part: u32| segment_path(tmp.path(), hour, 0, part);
+        let stats = Stats::default();
+        let mut refused = HashSet::new();
+        let sent = std::sync::Mutex::new(Vec::new());
+        let away = AtomicBool::new(true);
+        let send = |id: SegmentId, _path: PathBuf| {
+            sent.lock().unwrap().push(id.part);
+            std::future::ready(match id.part {
+                0 => Err(Fail::Refused("too large".into())),
+                2 if away.load(Ordering::Relaxed) => Err(Fail::Retry("away".into())),
+                _ => Ok(7),
+            })
+        };
+        let round = closed(tmp.path(), &|| Writer::Idle);
+        stats.pending.store(round.len() as u64, Ordering::Relaxed);
+        ship_parts(round, &stats, &mut refused, &send).await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [0, 1, 2],
+            "the retry stops the round"
+        );
+        assert!(file(0).exists() && !file(1).exists() && file(2).exists() && file(3).exists());
+        assert_eq!(stats.errors.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.segments_shipped.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.bytes_shipped.load(Ordering::Relaxed), 7);
+        // The next round: the refused part is passed over again without a second report.
+        away.store(false, Ordering::Relaxed);
+        sent.lock().unwrap().clear();
+        let round = closed(tmp.path(), &|| Writer::Idle);
+        ship_parts(round, &stats, &mut refused, &send).await;
+        assert_eq!(*sent.lock().unwrap(), [0, 2, 3]);
+        assert!(file(0).exists() && !file(2).exists() && !file(3).exists());
+        assert_eq!(stats.errors.load(Ordering::Relaxed), 2, "told once");
+        assert_eq!(stats.segments_shipped.load(Ordering::Relaxed), 3);
     }
 
     /// REQ: CLU-007 (ADR-299) — the count-based check behind the 60 s ship interval: with a tree of

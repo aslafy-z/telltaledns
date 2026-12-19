@@ -1704,7 +1704,7 @@ pub(crate) fn render_ship(w: &mut PromWriter, s: &crate::ship::Stats) {
         if oldest == 0 {
             0
         } else {
-            now.saturating_sub(oldest * 3600)
+            now.saturating_sub(oldest.saturating_mul(3600))
         },
     );
 }
