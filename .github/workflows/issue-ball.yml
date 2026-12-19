@@ -1,0 +1,49 @@
+# Issue triage helper: when someone other than the maintainers answers an issue that is waiting
+# for the reporter, hand the ball back. The label `waiting for reporter` comes off and
+# `needs maintainer reply` goes on. Flipping it back the other way is manual.
+#
+# Runs only for a new comment on an issue (not a pull request) from a person (not a bot) whose
+# association with the repository is not OWNER, MEMBER or COLLABORATOR, and only while the issue
+# carries `waiting for reporter`. Every other comment ends the run at the job condition.
+#
+# Rule for this file: never interpolate event text into scripts. The script body has no
+# expressions at all; the only event values it sees are the issue number and the repository name,
+# passed through `env:` and quoted. Label names are fixed in the script. The comment text,
+# issue title and issue body are never read, passed on or printed. No checkout, no third-party
+# actions: the `gh` CLI that GitHub-hosted runners ship with does the work.
+name: issue-ball
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  flip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write # labels only: create the new label, change labels on the issue
+    # `github.event.issue.pull_request` is only present when the issue is a pull request.
+    # The login check is a second guard: the repository owner never flips the label, even if the
+    # association field were missing or odd on an event.
+    if: >-
+      github.event.comment.user.type != 'Bot'
+      && github.event.comment.user.login != github.repository_owner
+      && !github.event.issue.pull_request
+      && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+      && contains(github.event.issue.labels.*.name, 'waiting for reporter')
+    steps:
+      - name: Flip waiting-for-reporter to needs-maintainer-reply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -eu
+          # The label may not exist yet (first run, or someone deleted it); a repeat is harmless.
+          gh label create "needs maintainer reply" --color d93f0b \
+            --description "The reporter answered; the maintainer's reply is next" || true
+          gh issue edit "$NUMBER" \
+            --remove-label "waiting for reporter" \
+            --add-label "needs maintainer reply"
