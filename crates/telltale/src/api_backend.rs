@@ -3505,6 +3505,8 @@ impl Backend for ApiBackend {
                 &self.src.pipeline.current().router,
             ),
             stored_refused: stored_refused.as_deref(),
+            // REQ: OBS-015, OBS-003 (ADR-297) — its query log can't be written.
+            query_log: self.src.qlog.as_ref().and_then(|q| q.failing_now()),
         });
         // REQ: FLT-005, CLU-002 (ADR-220) — its groups follow another site than `[cluster] site` says.
         reasons.extend(crate::site_scope::reasons(

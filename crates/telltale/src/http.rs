@@ -1387,7 +1387,7 @@ fn render_qlog(w: &mut PromWriter, q: &telltale_store::qlog::Stats) {
         ),
         (
             "telltale_qlog_rows_dropped_total",
-            "Query-log rows dropped because the writer fell behind.",
+            "Query-log rows dropped: the writer fell behind, or the block they were in could not be written.",
             &q.rows_dropped,
         ),
         (
@@ -1430,6 +1430,18 @@ fn render_qlog(w: &mut PromWriter, q: &telltale_store::qlog::Stats) {
         "Query-log segment files on disk.",
     )
     .sample("telltale_qlog_segments", &[], q.segments.load(Relaxed));
+    // REQ: OBS-015, NFR-007 (ADR-297) — 1 while the query log counts as failing (the health
+    // reason `query_log_failing`): two blocks failed in a row, until one is written again.
+    w.family(
+        "telltale_qlog_writer_failing",
+        "gauge",
+        "1 while the query log cannot be written (the health reason query_log_failing), else 0.",
+    )
+    .sample(
+        "telltale_qlog_writer_failing",
+        &[],
+        u64::from(q.failing_now().is_some()),
+    );
 }
 
 /// REQ: FLT-006, OBS-005 (ADR-183) — the MAC table by source: the kernel's neighbor table, and

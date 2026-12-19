@@ -6845,7 +6845,8 @@ export interface components {
              *     ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`TELLTALE_CLUSTER_SITE` is empty, or unset
-             *     where a site is required: the node uses its `[cluster] site`).
+             *     where a site is required: the node uses its `[cluster] site`), `query_log_failing` (a node's
+             *     query log can't be written: degraded, never severe).
              * @example upstream_down
              */
             code: string;
