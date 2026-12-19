@@ -519,7 +519,7 @@ fn obs_003_sweep_does_not_follow_linked_folders() {
         let at = sender.join(link);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(outside.join(link), &at).unwrap();
-        let r = sweep(&[sender.clone()], &plan(30, u64::MAX));
+        let r = sweep(std::slice::from_ref(&sender), &plan(30, u64::MAX));
         assert_eq!(
             (r.expired.files, r.kept.files, r.stats),
             (0, 0, 0),
