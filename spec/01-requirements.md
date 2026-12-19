@@ -163,7 +163,7 @@ AGT-001..012 are defined in `13 §2`. Summary: agent-ready OpenAPI (P0); dry-run
 | ID | Pri | Requirement |
 |---|---|---|
 | OPS-001 | P0 | Multi-arch OCI image (linux/amd64, linux/arm64, linux/arm/v7) built `FROM scratch`/distroless with a static musl binary; runs as non-root. |
-| OPS-002 | P0 | Helm chart: resolver Deployment/DaemonSet, controller StatefulSet (or all-in-one), Services (UDP+TCP), PDB, HPA, ServiceMonitor, NetworkPolicy, probes, cert-manager integration. |
+| OPS-002 | P0 | Helm chart: resolver Deployment/DaemonSet, controller StatefulSet (or all-in-one), Services (UDP+TCP), a resolver PodDisruptionBudget (`maxUnavailable: 1` with two or more replicas) and a soft topology spread, default upstreams when `config` names none (ADR-295), ServiceMonitor, NetworkPolicy, probes, cert-manager integration. No HPA (ADR-295). |
 | OPS-003 | P0 | Client-IP preservation guidance and defaults (externalTrafficPolicy: Local, hostNetwork option, PROXY protocol). The chart validates and warns when client IPs would be masked. |
 | OPS-004 | P0 | Raspberry Pi / Linux: a static binary + systemd unit + install script (primary path); the same image via Docker/Podman Compose, and on Kubernetes (OPS-002), are supported alternatives. |
 | OPS-005 | P0 | Declarative config file (TOML) + env overrides; config can be seeded from a ConfigMap; GitOps mode (config file is the source of truth, API writes are rejected or written back as a PR-able diff). |
