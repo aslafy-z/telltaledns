@@ -2681,6 +2681,10 @@ mode = "ship"
   may keep part of that node's log). On the target itself, it reads only the target's own rows,
   not the logs others shipped to it. While the target runs an older version (a rolling upgrade),
   it still answers with the logs shipped to it too; those rows keep the node they came from.
+  A search scoped to a site (`scope=site:<name>`) reads what that site's nodes hold
+  themselves, not what they delivered, and what it returns also depends on whether the node that
+  keeps the shipped logs is in that site: read the history of a node in ship mode with
+  `scope=node:` or with no scope.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
   target. So cluster-wide searches never count a row twice, and recent rows are searchable
   from the sender through the cluster until they're delivered.
