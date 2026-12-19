@@ -566,7 +566,7 @@ Rules watch:
 | `update_available` | a newer TelltaleDNS build is out | version |
 | `sync_lag` | a replica (never a witness) is behind the primary's configuration (set `for_secs`, say 300, so a normal sync stays quiet) | node |
 | `new_device` | a device TelltaleDNS has never seen starts asking, on any node (quiet for the first day after a fresh start, while every device is new) | device |
-| `disk_full` | a node's data disk is more than `threshold` % full (default 90) | node |
+| `disk_full` | a node's data disk is more than `threshold` % full (default 90); a change the API refuses with `507 storage_unwritable` ("nothing was saved ... the volume is full") is the same condition | node |
 | `plan_pending` | an AI agent's change waits for approval (`[agents] require_approval`) | plan |
 | `slo_burn` | a [service-level objective](#service-level-objectives) spends its error budget fast (14.4× over 1 hour and 5 minutes, or 6× over 6 hours and 30 minutes) | objective |
 | `probe_failing` | a [listener check](#listener-checks) (or an extra target) got no answer twice in a row, on any node | node and target |
