@@ -63,8 +63,10 @@ resolvers() { render "$@" --show-only templates/resolvers.yaml; }
 refused() { # label needle <helm arguments...>
   local label=$1 needle=$2 out
   shift 2
+  # helm 3 words a schema error with the dotted name (resolvers.podDisruptionBudget.enabled: ...), helm 4
+  # with a slash path (at '/resolvers/podDisruptionBudget/enabled': ...): read both as the dotted name.
   if out=$(render "$@" 2>&1); then bad "$label: rendered"
-  elif grep -qF -- "$needle" <<<"$out"; then ok "$label: refused, naming $needle"
+  elif grep -qF -- "$needle" <<<"${out//\//.}"; then ok "$label: refused, naming $needle"
   else bad "$label: refused without naming $needle: $out"; fi
 }
 
