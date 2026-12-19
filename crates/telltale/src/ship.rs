@@ -691,9 +691,6 @@ fn target(cluster: &Cluster, to: Option<&str>) -> Option<String> {
 }
 
 /// What the query-log writer is doing, as far as the shipper may know (REQ: CLU-007).
-// `Open` and `Idle` are built by the closure the query-log writer's state gives `run` (a later
-// change); until then only `Unknown` is passed, and the tests build all three.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Writer {
     /// Nothing says: the newest part is taken to be the open one (what ship mode always did).
@@ -702,6 +699,16 @@ pub(crate) enum Writer {
     Open(SegmentId),
     /// No part is open: every part on disk is finished.
     Idle,
+}
+
+/// REQ: CLU-007, OBS-003 (ADR-297, ADR-299) — the writer's state as `run` is given it: the part
+/// the writer has open, none open, or (no writer to ask) unknown. Asked AFTER the directory is
+/// listed (see [`closed`]).
+pub(crate) fn writer_state(qlog: Option<&telltale_store::qlog::Stats>) -> Writer {
+    match qlog {
+        None => Writer::Unknown,
+        Some(stats) => stats.open_part().map_or(Writer::Idle, Writer::Open),
+    }
 }
 
 /// REQ: CLU-007 (ADR-299) — closed parts, oldest first. The directory is listed FIRST and
@@ -1386,6 +1393,87 @@ mod tests {
 
     fn ids(v: &[(SegmentId, PathBuf)]) -> Vec<(u64, u32)> {
         v.iter().map(|(id, _)| (id.hour, id.part)).collect()
+    }
+
+    // REQ: CLU-007, OBS-003 (ADR-297, ADR-299) — the closure `server.rs` gives `run` is
+    // `writer_state` over the node's query-log source: no source is `Unknown`, a source with no
+    // part open is `Idle`, and a source with a part open is `Open(that part)`, which `closed`
+    // then leaves out of the round (an idle node's last part is shipped, an open one is not).
+    #[test]
+    fn clu_007_the_shipper_reads_the_writers_state() {
+        use telltale_store::qlog::{Builder, Settings};
+        use telltale_telemetry::event::QueryEvent;
+        use telltale_telemetry::{Proto, Status};
+
+        assert_eq!(writer_state(None), Writer::Unknown, "no source");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut b = Builder::spawn(Settings {
+            dir: tmp.path().to_owned(),
+            node: 0,
+            privacy: 0,
+            flush_interval: Duration::from_secs(1),
+            fsync: false,
+            retention_days: 30,
+            retention_bytes: u64::MAX,
+            rotate_after: Some(Duration::from_secs(3600)),
+        })
+        .unwrap();
+        let stats = b.stats();
+        assert_eq!(writer_state(Some(&stats)), Writer::Idle, "nothing written");
+
+        let now_us = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap();
+        let ev = QueryEvent {
+            ts_us: now_us,
+            client_ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 9],
+            client_ref: 0,
+            group: 0,
+            qtype: 1,
+            qclass: 1,
+            rcode: Some(0),
+            status: Status::Forwarded,
+            proto: Proto::Udp,
+            flags: 0x8180,
+            rule: None,
+            upstream: 1,
+            attempts: 1,
+            t_total_us: 900,
+            t_dnssec_us: 0,
+            t_upstream_us: 800,
+            resp_size: 60,
+            answers: 1,
+        };
+        let wire = telltale_proto::NameBuf::from_presentation("a.example").unwrap();
+        b.push(&ev, wire.as_wire());
+        b.tick(Instant::now() + Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(writer_state(Some(&stats)), Writer::Open(_)) {
+            assert!(Instant::now() < deadline, "the writer never opened a part");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let Writer::Open(open) = writer_state(Some(&stats)) else {
+            unreachable!("the loop ends on Open")
+        };
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| writer_state(Some(&stats)))),
+            Vec::<(u64, u32)>::new(),
+            "the one part on disk is the open one: nothing to ship"
+        );
+        assert_eq!(list_segments(tmp.path()).unwrap()[0].0, open);
+
+        // Dropping the writer finishes its part: it is closed and goes out.
+        drop(b);
+        assert_eq!(writer_state(Some(&stats)), Writer::Idle);
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| writer_state(Some(&stats)))),
+            [(open.hour, open.part)]
+        );
     }
 
     // REQ: CLU-007 (ADR-299) — which parts are closed follows what the writer says; a part left

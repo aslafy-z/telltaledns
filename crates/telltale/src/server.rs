@@ -2081,8 +2081,12 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
             std::path::Path::new(cfg.node.data_dir.as_str()).join("qlog"),
             cfg.telemetry.ship.to.as_ref().map(ToString::to_string),
             Arc::clone(&sources.ship),
-            // The part the writer has open isn't known here yet: the newest one is taken to be it.
-            || crate::ship::Writer::Unknown,
+            // REQ: CLU-007 — the part the writer has open is not shipped; with none open, every
+            // part on disk is finished (an idle node's last part goes out on the next check).
+            {
+                let qlog = sources.qlog.clone();
+                move || crate::ship::writer_state(qlog.as_deref())
+            },
             http_stopped.clone(),
         ));
     }
