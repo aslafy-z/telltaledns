@@ -6679,6 +6679,25 @@ REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.
 
 REQ: NFR-001, OPS-001, API-003, OPS-004, DOC-006.
 
+## ADR-297 — The query-log writer closes idle parts and reports its failures (Proposed)
+
+**Context:** OBS-003, CLU-007, OBS-015, CLU-004, NFR-007. The 0.13.0 review found that a ship-mode node closes its part only when a query arrives (so the last rows of a quiet node wait until the next one), and that a query log that can't be written is invisible: `write_errors` is counted and nothing reads it. Checking the writer showed a third problem: a block that fails to write takes its dictionary entries with it, and an entry's ID is its place in the part, so every later block of that part showed the wrong name and client for its rows, with no error.
+
+**Decision:**
+1. A ship-mode part is finished on a timer: `Builder::tick` (every 25 ms on the aggregator thread) sends `Finish` when `rotate_after` has passed since the part opened; the next query opens the next part. The writer marks the part it has open (`Stats::open_part`: set before the file exists, cleared after its footer), so the shipper can treat every other part as closed instead of every part but the newest. A directory the shipper emptied between the writer's `create_dir_all` and `create_new` is made again once.
+2. A failed block abandons its part, whichever step failed: the file is cut back to its last good block and closed (deleted if it holds none), the block's rows and the blocks of that part already queued are dropped and counted (up to the queue depth of 8 blocks plus the rows the builder holds, for one failure), and the builder starts a new part on its next tick. Carrying the lost entries into the next block was considered and not done: it keeps the loss to one block, but needs the file to be known-good after a failed write, which a full or failing volume does not promise.
+3. Failures are logged (the first at once, then at most once a minute, with the cause and no row data), and the query log counts as failing after two failed blocks in a row or two within 5 minutes. That raises the degraded reason `query_log_failing` (params `cause` and `failures`) and sets the gauge `telltale_qlog_writer_failing`; it clears a minute after the last failure once a block has been written again. A node that gets no queries writes no block, so the state stays until its next block. A footer that fails is counted as a write error but is not a failed block. Readiness and DNS are untouched.
+4. `telltale_qlog_rows_dropped_total` counts the rows of failed blocks too.
+5. Not done: a flush and final delivery on shutdown (a replaced pod loses the rows of its open part, up to `interval_secs`), a row cap for shipped parts, a streaming hash for them, and an in-product alert kind (the reason's alert table row says so; a chart rule on the gauge is the way).
+
+**Consequences:**
+- About 3 KB of code and strings, one new dependency edge (`tracing` in `telltale-store`, already in the tree), about 200 B of UI.
+- Nothing on the DNS path changes: the new work is a comparison per 25 ms tick and per-block bookkeeping on the writer thread.
+- A node on a volume that was already failing starts to log, show the reason and set the gauge on the first scrape after the upgrade.
+- A part left by a crashed run is sent as soon as it is no longer the open one; receivers read parts without a footer by walking their blocks.
+
+REQ: OBS-003, CLU-007, OBS-015, CLU-004, NFR-007.
+
 ## ADR-299 — Shipped query logs expire, share one byte limit, and the receiver streams (Proposed)
 
 **Context:** OBS-003, CLU-007, CLU-004, ADR-055, ADR-295. A node that receives query logs from nodes in ship mode ran retention only when a part arrived and only on that sender's directory. A resolver pod has a new node ID at every start, so its directory was never visited again and its history never expired; the byte limit was per sender, so N senders held N times `retention_bytes`; the acknowledgement waited for a listing of every file the sender had delivered; the receiver read a whole part into memory to hash it; and a part delivered earlier must not be replaced by another file of the same name.
