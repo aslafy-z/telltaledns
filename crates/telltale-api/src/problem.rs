@@ -408,12 +408,12 @@ impl Problem {
 
     /// REQ: AGT-001, API-002 (ADR-298) — a state-database write refused for want of room or rights.
     /// No path and no SQLite text. The words fit a change and a sign-in alike (the same database
-    /// keeps both): nothing was saved.
+    /// keeps both): nothing was changed. True of a read that met the same fault as of a write.
     pub fn storage(fault: StorageFault) -> Self {
         match fault {
             StorageFault::Full => Self::new(
                 Code::StorageUnwritable,
-                "nothing was saved: the volume that holds the node's data directory is full",
+                "nothing was changed: the volume that holds the node's data directory is full",
             )
             .hint(
                 "Free space on that volume, or enlarge it (on Kubernetes, the persistent volume \
@@ -422,11 +422,12 @@ impl Problem {
             ),
             StorageFault::ReadOnly => Self::new(
                 Code::StorageUnwritable,
-                "nothing was saved: the node can't open or write its data directory",
+                "nothing was changed: the node can't open or write its data directory",
             )
             .hint(
-                "Check that the data directory is writable by the user the node runs as and is not \
-                 mounted read-only, then repeat the request. DNS keeps answering.",
+                "Check that the data directory is there, is writable by the user the node runs as \
+                 and is not mounted read-only, and that the node has not run out of open files, then \
+                 repeat the request. DNS keeps answering.",
             ),
         }
     }
@@ -439,6 +440,8 @@ impl Problem {
 /// (`api_002_no_state_error_becomes_a_problem_by_hand`, in the `telltale` crate) fails if a new
 /// site builds `Problem::internal` from one by hand.
 impl From<&StateError> for Problem {
+    // Called from about a hundred sites: one copy, not one per site.
+    #[inline(never)]
     fn from(e: &StateError) -> Self {
         e.storage_fault()
             .map_or_else(|| Self::internal(e.to_string()), Self::storage)

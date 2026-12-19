@@ -61,13 +61,13 @@ for i in $(seq 5); do dig +short +time=1 -p 25993 @127.0.0.1 sim.mcp.test >/dev/
 sleep 2 # the query log flushes every second here
 
 # REQ: API-003 (ADR-298) — a refused first-admin setup is 401 and one warning in the log, which
-# never holds the setup token that was sent.
+# never holds what was sent.
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
   -d '{"setupToken":"not-the-setup-token-b7a","username":"admin","password":"mcp-e2e-pass-1"}' "$API/api/v1/auth/setup")
-[ "$code" = 401 ] || fail "a wrong setup token answered $code, not 401"
+[ "$code" = 401 ] || fail "a wrong setup code answered $code, not 401"
 sleep 0.3
-grep -q 'first-admin setup refused' "$E/node.log" || fail "a refused setup left no line in the log"
-! grep -q 'not-the-setup-token-b7a' "$E/node.log" || fail "the log holds the setup token that was sent"
+grep -q 'first-admin setup attempt was refused' "$E/node.log" || fail "a refused setup left no line in the log"
+! grep -q 'not-the-setup-token-b7a' "$E/node.log" || fail "the log holds what was sent"
 ST=$(cat "$E/data/setup-token")
 CSRF=$(curl -sf -c "$E/jar" -H 'content-type: application/json' \
   -d "{\"setupToken\":\"$ST\",\"username\":\"admin\",\"password\":\"mcp-e2e-pass-1\"}" \

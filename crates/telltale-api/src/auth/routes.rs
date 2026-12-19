@@ -1273,18 +1273,17 @@ pub(crate) async fn setup(
         Ok((user, sess, info))
     })
     .await;
-    // REQ: API-003 (ADR-298) — a refused attempt (the setup token didn't match) is logged, at most
+    // REQ: API-003 (ADR-298) — a refused attempt is logged, at most
     // once a minute, with how many there were and the address of the last: an install that was never
     // set up is open to whoever reaches the port, and this is how its operator would hear of someone
-    // trying. Never the setup token that was sent, nor its length. Not an audit row: that would be an
+    // trying. Never what was sent, nor its length. Not an audit row: that would be an
     // unthrottled write on an open route.
     if let Err(p) = &done
         && p.code == Code::Unauthorized
         && let Some(n) = auth.proxy_hint.setup_refused(auth.proxy_hint.now_ms())
     {
         tracing::warn!(
-            "first-admin setup refused: the setup token didn't match (it is in <data_dir>/setup-token); \
-             {n} attempt(s) since the last line, last from {ip}"
+            "a first-admin setup attempt was refused; {n} attempt(s) since the last line, last from {ip}"
         );
     }
     let (user, sess, info) = done?;

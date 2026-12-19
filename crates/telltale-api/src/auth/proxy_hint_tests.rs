@@ -693,16 +693,16 @@ fn setup_attempt(
     ))
 }
 
-/// REQ: API-003 (ADR-298) — a refused first-admin setup (the setup token didn't match) is logged at
+/// REQ: API-003 (ADR-298) — a refused first-admin setup attempt is logged at
 /// most once a minute, with how many attempts there were since the last line and the address of the
-/// last one; the line never holds what was sent (nor its length); the right setup token logs nothing, and
+/// last one; the line never holds what was sent (nor its length); the right credential logs nothing, and
 /// neither does an attempt after setup is done (the route answers 409 before the check).
 #[test]
 fn api_003_a_refused_setup_logs_once_a_minute_and_never_the_token_sent() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let right = "the-right-setup-token-0123456789";
+    let right = "the-right-code-0123456789";
     let new_auth = || {
         let a = Arc::new(auth(&[]));
         a.set_setup_token(right.to_owned());
@@ -727,9 +727,7 @@ fn api_003_a_refused_setup_logs_once_a_minute_and_never_the_token_sent() {
     let (level, text) = &lines[0];
     assert_eq!(*level, tracing::Level::WARN);
     for want in [
-        "first-admin setup refused",
-        "setup token didn't match",
-        "<data_dir>/setup-token",
+        "first-admin setup attempt was refused",
         "1 attempt(s) since the last line",
         "last from 203.0.113.9",
     ] {
@@ -756,7 +754,7 @@ fn api_003_a_refused_setup_logs_once_a_minute_and_never_the_token_sent() {
         "{lines:?}"
     );
 
-    // The right setup token: no line; and once the admin exists, a late attempt is a 409 with no line.
+    // The right credential: no line; and once the admin exists, a late attempt is a 409 with no line.
     let (done, lines) = said(|| setup_attempt(&rt, &a, right));
     assert!(done.is_ok(), "{:?}", done.err());
     assert!(lines.is_empty(), "{lines:?}");
