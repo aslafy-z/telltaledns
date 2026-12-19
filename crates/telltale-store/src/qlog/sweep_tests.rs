@@ -144,9 +144,8 @@ fn obs_003_sweep_expires_when_every_sender_is_retired() {
     );
 }
 
-// REQ: OBS-003 — the age reference: the wall clock when it is steady; after a step of the clock
-// (either way) no further than an hour past the newest segment held, so a clock that is wrong
-// can't expire history.
+// REQ: OBS-003 — the age reference: the wall clock when it is steady; in a pass after a step of
+// the clock (either way), no further than an hour past the newest segment held.
 #[test]
 fn obs_003_sweep_reference_follows_the_newest_segment_after_a_step() {
     let years = 5 * 8760;
@@ -173,7 +172,7 @@ fn obs_003_sweep_reference_follows_the_newest_segment_after_a_step() {
     let r = sweep(&[d], &p);
     assert_eq!(r.reference_hour, NOW);
     assert_eq!((r.expired.files, r.kept.files), (1, 2));
-    // The same clock with no step noticed (it was wrong when the process started): all go.
+    // The same wall clock with no step noticed: age is measured from it.
     let (_t, d) = build();
     let mut p = plan(30, u64::MAX);
     p.wall_hour += years;
@@ -254,8 +253,8 @@ fn obs_003_sweep_budget_is_one_total_oldest_first() {
     assert_eq!(sweep(&dirs, &plan(30, 900)).over_budget.files, 0);
 }
 
-// REQ: OBS-003 — a part stamped with an hour ahead of the reference sorts as now, not as newest:
-// a sender can't make its data outlast the others'.
+// REQ: OBS-003 — oldest first by delivery-clamped hour: a part stamped ahead of the reference
+// sorts at the reference.
 #[test]
 fn obs_003_sweep_budget_sort_key_is_clamped_to_the_reference() {
     let tmp = tempfile::tempdir().unwrap();
@@ -288,7 +287,8 @@ fn obs_003_zero_budget_is_not_a_wipe() {
 }
 
 // REQ: OBS-003 — the sweep touches segment files only: unfinished transfers, unknown files, a
-// directory or link named like a segment, a name that isn't the canonical one, a linked sender.
+// directory or link named like a segment, a name that isn't the canonical one; links are not
+// followed (a linked sender folder).
 #[test]
 fn obs_003_sweep_leaves_unfinished_and_unknown_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -492,4 +492,92 @@ fn obs_003_sweep_makes_one_stat_per_segment() {
     let s = retention::scan(&dirs, &plan(30, u64::MAX), retention::Pace::NONE, &|| false);
     assert_eq!(s.stats, 1200);
     assert_eq!(s.keep.files + s.expire.files, 1200);
+}
+
+// REQ: OBS-003 (ADR-299) — links are not followed in the year, month and day folders: a segment
+// behind a linked folder is neither listed nor deleted, and no folder behind one is removed. The
+// same files, not behind a link, are swept.
+#[cfg(unix)]
+#[test]
+fn obs_003_sweep_does_not_follow_linked_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    let old = NOW - 40 * 24;
+    let behind = put(&outside, old, 0, 0, 10);
+    // An empty day beside it (the same month: `NOW` is mid-month).
+    let empty = segment_path(&outside, old - 24, 0, 0)
+        .parent()
+        .unwrap()
+        .to_owned();
+    std::fs::create_dir_all(&empty).unwrap();
+    let day = behind.parent().unwrap().strip_prefix(&outside).unwrap();
+    let month = day.parent().unwrap();
+    let year = month.parent().unwrap();
+    // A sender whose year, whose month, and whose day is a link to the folder it stands for.
+    for (n, link) in [year, month, day].into_iter().enumerate() {
+        let sender = tmp.path().join(format!("{n:02x}"));
+        let at = sender.join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.join(link), &at).unwrap();
+        let r = sweep(&[sender.clone()], &plan(30, u64::MAX));
+        assert_eq!(
+            (r.expired.files, r.kept.files, r.stats),
+            (0, 0, 0),
+            "nothing behind a linked {link:?} is listed"
+        );
+        assert_eq!(retention::prune_empty(&sender, u64::MAX), 0);
+        assert!(behind.exists() && empty.exists(), "linked {link:?}");
+    }
+    let r = sweep(&[outside], &plan(30, u64::MAX));
+    assert_eq!(r.expired.files, 1);
+    assert!(!behind.exists() && !empty.exists());
+}
+
+// REQ: OBS-003 — a sender folder that can't be read is counted and left alone, and the others
+// are swept (skipped when the user can read it anyway).
+#[cfg(unix)]
+#[test]
+fn obs_003_sweep_counts_an_unreadable_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (shut, open) = (tmp.path().join("aa"), tmp.path().join("bb"));
+    let kept = put(&shut, NOW - 40 * 24, 0, 0, 10);
+    let gone = put(&open, NOW - 40 * 24, 0, 0, 10);
+    let year = kept.ancestors().nth(3).unwrap().to_owned();
+    std::fs::set_permissions(&year, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let blocked = std::fs::read_dir(&year).is_err();
+    let s = retention::scan(
+        &[shut, open],
+        &plan(30, u64::MAX),
+        retention::Pace::NONE,
+        &|| false,
+    );
+    let unreadable = s.unreadable;
+    let r = s.execute(retention::Pace::NONE, &|| false, &|p| {
+        std::fs::remove_file(p)
+    });
+    std::fs::set_permissions(&year, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if blocked {
+        assert_eq!(unreadable, 1);
+        assert_eq!((r.expired.files, r.failed), (1, 0));
+        assert!(kept.exists() && !gone.exists());
+    }
+}
+
+// REQ: OBS-003 — a file name that isn't text is ignored, and its folder stays.
+#[cfg(unix)]
+#[test]
+fn obs_003_sweep_ignores_a_name_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("aa");
+    let real = put(&dir, NOW - 40 * 24, 0, 0, 10);
+    let odd = real
+        .parent()
+        .unwrap()
+        .join(std::ffi::OsStr::from_bytes(b"00-0-\xff.seg"));
+    std::fs::write(&odd, b"x").unwrap();
+    let r = sweep(&[dir], &plan(30, u64::MAX));
+    assert_eq!((r.expired.files, r.failed), (1, 0));
+    assert!(odd.exists() && odd.parent().unwrap().exists());
 }

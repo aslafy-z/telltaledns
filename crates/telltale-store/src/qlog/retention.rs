@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{days_from_civil, list_segments, segment_path};
+use super::{YEARS, days_from_civil, list_segments, list_segments_unlinked, segment_path};
 
 /// Deletes segments older than `days` (by hour) and then the oldest ones until the total is
 /// within `max_bytes`. Never deletes `current` (the part being written). Empty date
@@ -68,7 +68,7 @@ pub struct Plan {
     /// The wall clock, in hours since the epoch.
     pub wall_hour: u64,
     /// The clock stepped since the last pass ([`ClockWatch`]): age is then measured from the
-    /// newest segment held (at most the wall clock), so a wrong clock can't expire history.
+    /// newest segment held (at most the wall clock).
     pub stepped: bool,
     /// Keep this many days (at least one).
     pub days: u32,
@@ -183,8 +183,9 @@ pub struct Report {
 /// REQ: OBS-003, CLU-007 — looks at every directory in `dirs` (one per sender) and plans the
 /// pass: segments older than the plan's days expire, then, if what is left is over the byte
 /// limit, the oldest go until the total is at 90% of it (oldest by delivery-clamped hour, across
-/// all senders). One `symlink_metadata` per file, paced; deletes nothing. A symlinked directory or
-/// file is left alone. `stop` is asked before each directory and file.
+/// all senders). One `symlink_metadata` per file, paced; deletes nothing. Links are not followed:
+/// a linked sender folder, year, month or day folder, or file is not looked into or listed.
+/// `stop` is asked before each directory and file.
 pub fn scan(dirs: &[PathBuf], plan: &Plan, pace: Pace, stop: &dyn Fn() -> bool) -> Scan {
     let mut s = Scan::default();
     let mut pacer = Pacer { pace, n: 0 };
@@ -196,7 +197,7 @@ pub fn scan(dirs: &[PathBuf], plan: &Plan, pace: Pace, stop: &dyn Fn() -> bool) 
         if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let Ok(list) = list_segments(dir) else {
+        let Ok(list) = list_segments_unlinked(dir) else {
             s.unreadable += 1;
             continue;
         };
@@ -238,8 +239,8 @@ pub fn scan(dirs: &[PathBuf], plan: &Plan, pace: Pace, stop: &dyn Fn() -> bool) 
 impl Scan {
     fn decide(&mut self, plan: &Plan) {
         self.newest_hour = self.entries.iter().map(|e| e.hour).max();
-        // REQ: OBS-003 — age is measured from the wall clock, unless the clock stepped since
-        // the last pass: then no further than an hour past the newest segment held.
+        // REQ: OBS-003 — the age reference is the wall hour; in a pass after a clock step, the
+        // wall hour or the hour after the newest segment held, whichever is less.
         self.reference_hour = match self.newest_hour {
             Some(n) if plan.stepped => plan.wall_hour.min(n + 1),
             _ => plan.wall_hour,
@@ -261,7 +262,7 @@ impl Scan {
             .sum();
         if plan.max_bytes > 0 && total > plan.max_bytes {
             let low_water = plan.max_bytes - plan.max_bytes / 10;
-            // A sender stamps the hour of its parts: one stamped ahead sorts as now, not later.
+            // Oldest first by delivery-clamped hour: an hour past the reference counts as it.
             let reference = self.reference_hour;
             let mut by_age: Vec<usize> = (0..self.entries.len())
                 .filter(|i| self.entries[*i].fate == Fate::Keep)
@@ -364,16 +365,18 @@ impl Scan {
 /// of an hour ago: nothing the writer is about to create in is ever removed.
 pub fn prune_empty(dir: &Path, before_day: u64) -> u64 {
     let before = i64::try_from(before_day).unwrap_or(i64::MAX);
+    // Real folders only: a link is not followed (`DirEntry::file_type` doesn't look through one).
     let names = |p: &Path| -> Vec<(i64, PathBuf)> {
         std::fs::read_dir(p)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
             .collect()
     };
     let mut removed = 0;
-    for (y, yp) in names(dir) {
+    for (y, yp) in names(dir).into_iter().filter(|(y, _)| YEARS.contains(y)) {
         for (m, mp) in names(&yp) {
             if !(1..=12).contains(&m) {
                 continue;
