@@ -8,23 +8,27 @@
 //! the oldest give way when it's full.
 //!
 //! The receiver keeps them unchanged (the same columnar files, so nothing is re-encoded)
-//! under `<data_dir>/qlog-nodes/<node-id>/`, with its own retention. Its query-log search
-//! includes them, labelled with the node they came from. Every row lives in exactly one place
-//! (the sender's buffer until delivered, then the receiver), so federated reads never count
-//! a row twice.
+//! under `<data_dir>/qlog-nodes/<node-id>/`. Its query-log search includes them, labelled with
+//! the node they came from. Every row lives in exactly one place (the sender's buffer until
+//! delivered, then the receiver), so federated reads never count a row twice.
 //!
-//! None of this is on the query path: the shipper is a background task, and the receiver
-//! runs on blocking threads (CLU-004).
+//! The receiver does no retention work while it acknowledges a part (ADR-299): [`run_sweeper`]
+//! expires shipped logs by age, and keeps all of them within one byte limit, in the background.
+//!
+//! None of this is on the query path: the shipper and the sweeper are background tasks, and
+//! the receiver and the sweep's file work run on blocking threads (CLU-004).
 
-use std::io::{self, Read as _, Write as _};
+use std::collections::HashSet;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use telltale_cluster::net::Cluster;
-use telltale_store::qlog::{SegmentId, list_segments, retention, segment_path};
+use telltale_store::qlog::retention::{self, ClockWatch, Pace, Plan};
+use telltale_store::qlog::{SegmentId, list_segments, segment_path};
 use tracing::{debug, info, warn};
 
 /// The RPC that carries one chunk of a segment.
@@ -178,6 +182,27 @@ pub(crate) struct Stats {
     pub(crate) pending: AtomicU64,
     pub(crate) segments_received: AtomicU64,
     pub(crate) last_error: Mutex<Option<String>>,
+    /// The hour of the oldest closed part still waiting here; 0: none.
+    pub(crate) oldest_pending_hour: AtomicU64,
+    /// Bytes of shipped logs held here: set by each sweep, raised by each part received.
+    pub(crate) held_bytes: AtomicU64,
+    /// Bytes of parts received, ever: a sweep keeps what arrived while it ran.
+    received_bytes: AtomicU64,
+    /// The bytes held passed `retention_bytes` since the last sweep: a sweep is due.
+    pub(crate) sweep_wanted: AtomicBool,
+    pub(crate) poke: tokio::sync::Notify,
+    /// Shipped segments the sweep removed, by reason.
+    pub(crate) expired_segments: AtomicU64,
+    pub(crate) expired_bytes: AtomicU64,
+    pub(crate) budget_segments: AtomicU64,
+    pub(crate) budget_bytes: AtomicU64,
+    /// Wall clock of the last finished sweep; 0: none yet.
+    pub(crate) last_sweep_s: AtomicU64,
+    /// Parts acknowledged and dropped because their hour is past retention or ahead of the clock.
+    pub(crate) dropped_old: AtomicU64,
+    pub(crate) dropped_ahead: AtomicU64,
+    /// When the clock warning for `dropped_ahead` was last logged.
+    warned_ahead_s: AtomicU64,
 }
 
 /// One chunk's description; the chunk's bytes follow it in the RPC body.
@@ -215,6 +240,10 @@ fn decode(body: &[u8]) -> Result<(Chunk, &[u8]), String> {
 
 /// Stores one chunk from `peer` (its mTLS node ID). Answers `done` once the whole file is
 /// verified and in place, `more` before that.
+///
+/// REQ: CLU-007 (ADR-299) — nothing here lists or deletes anything but this part's own files:
+/// retention is the sweeper's work ([`run_sweeper`]), so an acknowledgement never waits for it.
+/// `retention_bytes` only tells when the sweeper should be woken early.
 pub(crate) fn receive(
     data_dir: &str,
     peer: &str,
@@ -234,17 +263,25 @@ pub(crate) fn receive(
         ));
     }
     // REQ: CLU-007 (T10.7) — only hours this node keeps: a segment past retention, or more
-    // than a day ahead of this node's clock, is acknowledged and dropped (retention would
-    // delete it, and an error would make the sender retry it forever).
-    let now_hour = now_s() / 3600;
-    if c.hour > now_hour + 24
-        || now_hour.saturating_sub(c.hour) > u64::from(retention_days.max(1)) * 24
-    {
-        debug!(
-            node = peer,
-            hour = c.hour,
-            "shipped segment outside retention: dropped"
-        );
+    // than a day ahead of this node's clock, is acknowledged and dropped (the sweeper would
+    // delete it, and an error would make the sender retry it forever). Both are counted; a
+    // part ahead of the clock says so in the log (a clock that is wrong loses parts this way).
+    let now = now_s();
+    let now_hour = now / 3600;
+    let ahead = c.hour > now_hour + 24;
+    if ahead || now_hour.saturating_sub(c.hour) > u64::from(retention_days.max(1)) * 24 {
+        if ahead {
+            stats.dropped_ahead.fetch_add(1, Ordering::Relaxed);
+            if hourly(&stats.warned_ahead_s, now) {
+                warn!(
+                    "shipped query log parts dated more than a day ahead of this node's clock are \
+                     being dropped: check the clock of this node and of the senders"
+                );
+            }
+        } else {
+            stats.dropped_old.fetch_add(1, Ordering::Relaxed);
+            debug!("shipped segment outside retention: dropped");
+        }
         return Ok(b"done".to_vec());
     }
     let dir = shipped_root(data_dir).join(peer);
@@ -262,7 +299,7 @@ pub(crate) fn receive(
                 "{open} segments from this node are still unfinished; finish or wait for them"
             ));
         }
-        std::fs::File::create(&tmp).map_err(io)?
+        create_tmp(&incoming, &tmp).map_err(io)?
     } else {
         let f = std::fs::OpenOptions::new()
             .append(true)
@@ -280,25 +317,105 @@ pub(crate) fn receive(
     }
     f.sync_all().map_err(io)?;
     drop(f);
-    let mut bytes = Vec::new();
-    std::fs::File::open(&tmp)
-        .and_then(|mut f| f.read_to_end(&mut bytes))
-        .map_err(io)?;
-    if blake3::hash(&bytes).to_hex().as_str() != c.hash {
+    // REQ: CLU-007 (ADR-299) — hashed from the file in pieces: memory per call is the chunk
+    // and a small buffer, however large the part and however many senders finish at once.
+    if hash_file(&tmp).map_err(io)? != c.hash {
         let _ = std::fs::remove_file(&tmp);
         return Err("checksum mismatch; resend".into());
     }
-    let dest = segment_path(&dir, c.hour, c.node, c.part);
-    if let Some(p) = dest.parent() {
-        std::fs::create_dir_all(p).map_err(io)?;
-    }
-    std::fs::rename(&tmp, &dest).map_err(io)?;
-    stats.segments_received.fetch_add(1, Ordering::Relaxed);
-    sweep_partials(data_dir, now_s());
-    if let Err(e) = retention::enforce(&dir, now_hour, retention_days, retention_bytes, None) {
-        warn!(node = peer, "shipped query log retention: {e}");
+    if store(&dir, &tmp, &c).map_err(io)? {
+        stats.segments_received.fetch_add(1, Ordering::Relaxed);
+        stats.received_bytes.fetch_add(c.total, Ordering::Relaxed);
+        let held = stats.held_bytes.fetch_add(c.total, Ordering::Relaxed) + c.total;
+        if retention_bytes > 0 && held > retention_bytes {
+            stats.sweep_wanted.store(true, Ordering::Relaxed);
+            stats.poke.notify_one();
+        }
     }
     Ok(b"done".to_vec())
+}
+
+/// True at most once an hour per `slot` (the wall-clock second of the last time).
+fn hourly(slot: &AtomicU64, now_s: u64) -> bool {
+    let last = slot.load(Ordering::Relaxed);
+    now_s.saturating_sub(last) >= 3600
+        && slot
+            .compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// The BLAKE3 of a file, hex, read in pieces.
+fn hash_file(path: &Path) -> io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    h.update_reader(std::fs::File::open(path)?)?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Creates the half-received file; the sweeper may remove the (empty) `.incoming` directory
+/// between the caller's `create_dir_all` and here, so it is made again, a few times at most.
+fn create_tmp(incoming: &Path, tmp: &Path) -> io::Result<std::fs::File> {
+    for _ in 0..PLACE_TRIES - 1 {
+        match std::fs::File::create(tmp) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(incoming)?,
+            r => return r,
+        }
+    }
+    std::fs::File::create(tmp)
+}
+
+/// Moves a finished file into place; the sweeper may remove the (empty) day directory between
+/// `create_dir_all` and `rename`, so both are repeated, a few times at most.
+fn place(tmp: &Path, dest: &Path) -> io::Result<()> {
+    let mut tries = 1;
+    loop {
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        match std::fs::rename(tmp, dest) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < PLACE_TRIES => tries += 1,
+            r => return r,
+        }
+    }
+}
+
+/// How often `place` and `create_tmp` try.
+const PLACE_TRIES: u32 = 3;
+/// Parts of one hour and node that a sender can have numbered again (a restart within the
+/// hour, on a node that keeps its ID): the name's part number plus `k << 20`, for `k` up to this.
+const REMAP_SLOTS: u32 = 64;
+/// Part numbers below this get a second name when theirs is taken by a different file.
+const REMAP_FROM: u32 = 1 << 20;
+
+/// REQ: CLU-007 (ADR-299) — files the finished part under its name. A resend of a part this
+/// node already holds (a lost acknowledgement) is the same bytes and adds nothing; a different
+/// file under the same name (the sender restarted within the hour and numbered its parts again)
+/// is kept next to it, under the part number plus `k << 20` (names alone give the order the
+/// search follows, so it sorts after the first). After `REMAP_SLOTS` such files, the last
+/// replaces the first, as before. Returns whether a new file was stored.
+fn store(dir: &Path, tmp: &Path, c: &Chunk) -> io::Result<bool> {
+    let slots = if c.part < REMAP_FROM { REMAP_SLOTS } else { 0 };
+    for k in 0..=slots {
+        let dest = segment_path(dir, c.hour, c.node, c.part + (k << 20));
+        match std::fs::metadata(&dest) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                place(tmp, &dest)?;
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+            // The same size first: a file of another size can't be the same file, and
+            // reading a few hundred megabytes for each slot would hold the sender up.
+            Ok(m) if m.len() == c.total && hash_file(&dest)? == c.hash => {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(false);
+            }
+            Ok(_) => {}
+        }
+    }
+    warn!(
+        "shipped query log: every numbering of a part is taken by a different file; replacing the first"
+    );
+    place(tmp, &segment_path(dir, c.hour, c.node, c.part))?;
+    Ok(true)
 }
 
 /// Unfinished segments a sender may have at once (it sends one at a time).
@@ -307,26 +424,178 @@ const MAX_IN_FLIGHT: usize = 4;
 /// How long a half-received segment may wait for the rest of it.
 const PARTIAL_MAX_AGE: Duration = Duration::from_hours(24);
 
-/// REQ: CLU-007 (review 05-11) — at most once an hour, removes half-received segments
-/// (`.incoming/*.part`) older than a day, under every sender: a transfer that stopped, or a
-/// resolver pod that died mid-way (its node ID is never used again, so nothing retries it).
-fn sweep_partials(data_dir: &str, now_s: u64) {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let last = LAST.load(Ordering::Relaxed);
-    if now_s.saturating_sub(last) < 3600
-        || LAST
-            .compare_exchange(last, now_s, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
+/// The sweeper's first pass, this long after start (the node has settled; not a boot-time load).
+const FIRST_PASS: Duration = Duration::from_secs(120);
+/// A pass at least this often.
+const PASS_EVERY: Duration = Duration::from_secs(3600);
+/// An early pass (the byte limit passed) at most this often.
+const POKED_EVERY: Duration = Duration::from_secs(60);
+/// How often the sweeper looks at the clock.
+const SWEEP_TICK: Duration = Duration::from_secs(15);
+/// A pass pauses 20 ms after every 2,000 file operations: a Pi's SD card keeps answering.
+const PACE: Pace = Pace {
+    every: 2000,
+    pause: Duration::from_millis(20),
+};
+
+/// REQ: OBS-003, CLU-007 (ADR-299) — when a sweep is due: the first one `FIRST_PASS` after
+/// start, then one every hour, and one at most every minute while the byte limit is passed.
+/// `since_last` is the time since the previous pass ended.
+pub(crate) fn sweep_due(since_start: Duration, since_last: Option<Duration>, poked: bool) -> bool {
+    match since_last {
+        None => since_start >= FIRST_PASS,
+        Some(a) => a >= PASS_EVERY || (poked && a >= POKED_EVERY),
     }
-    let removed = remove_partials(&shipped_root(data_dir), PARTIAL_MAX_AGE);
-    if removed > 0 {
+}
+
+/// REQ: OBS-003, CLU-007 (ADR-299) — the background sweep of shipped query logs, until `stop`.
+/// It reads the configuration at every pass, so a changed `retention_days` or `retention_bytes`
+/// applies at the next one. Each pass runs on a blocking thread and never overlaps itself.
+pub(crate) async fn run_sweeper(
+    src: Arc<crate::http::Sources>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let started = Instant::now();
+    let mut last_end: Option<Instant> = None;
+    let mut clock = ClockWatch::new(now_s(), started);
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(SWEEP_TICK) => {}
+            () = src.ship.poke.notified() => {}
+            r = stop.changed() => if r.is_err() || *stop.borrow() { return; },
+        }
+        let wanted = src.ship.sweep_wanted.load(Ordering::Relaxed);
+        if !sweep_due(started.elapsed(), last_end.map(|t| t.elapsed()), wanted) {
+            continue;
+        }
+        src.ship.sweep_wanted.store(false, Ordering::Relaxed);
+        let (data_dir, days, bytes) = {
+            let cfg = src.config.load();
+            let q = &cfg.telemetry.qlog;
+            (
+                cfg.node.data_dir.to_string(),
+                q.retention_days,
+                q.retention_bytes.bytes(),
+            )
+        };
+        let wall = now_s();
+        let jump = clock.check(wall, Instant::now());
+        if let Some(s) = jump {
+            warn!(
+                seconds = s,
+                "the system clock changed: this pass of the shipped query log sweep measures age \
+                 from the newest segment held"
+            );
+        }
+        let first = last_end.is_none();
+        let (ship, stopped) = (Arc::clone(&src.ship), stop.clone());
+        let pass = tokio::task::spawn_blocking(move || {
+            sweep_pass(
+                &data_dir,
+                (days, bytes),
+                (wall, jump.is_some(), first),
+                &ship,
+                &|| *stopped.borrow(),
+                &|p| std::fs::remove_file(p),
+            );
+        })
+        .await;
+        if let Err(e) = pass {
+            warn!("shipped query log sweep failed: {e}");
+        }
+        last_end = Some(Instant::now());
+    }
+}
+
+/// One pass: stale half-received files, then every sender's directory as one set. Logs what it
+/// removed (always, on the `first` pass), and records the totals in `stats`.
+pub(crate) fn sweep_pass(
+    data_dir: &str,
+    (days, max_bytes): (u32, u64),
+    (wall_s, stepped, first): (u64, bool, bool),
+    stats: &Stats,
+    stop: &dyn Fn() -> bool,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> retention::Report {
+    let arrived_before = stats.received_bytes.load(Ordering::Relaxed);
+    let partials = remove_partials(&shipped_root(data_dir), PARTIAL_MAX_AGE);
+    if partials > 0 {
         info!(
-            files = removed,
+            files = partials,
             "shipped query log: removed half-received segments older than a day"
         );
     }
+    let dirs: Vec<PathBuf> = shipped_dirs(data_dir).into_iter().map(|(_, p)| p).collect();
+    let plan = Plan {
+        wall_hour: wall_s / 3600,
+        stepped,
+        days,
+        max_bytes,
+    };
+    let scan = retention::scan(&dirs, &plan, PACE, stop);
+    if scan.expire.files + scan.over_budget.files > 0 {
+        // Said before the deletes start, so a pass that is cut short leaves a trace.
+        info!(
+            expiring = scan.expire.files,
+            expiring_bytes = scan.expire.bytes,
+            over_limit = scan.over_budget.files,
+            over_limit_bytes = scan.over_budget.bytes,
+            "shipped query logs: sweeping"
+        );
+    }
+    if scan.unreadable > 0 {
+        warn!(
+            directories = scan.unreadable,
+            "shipped query logs: directories that couldn't be read were left alone"
+        );
+    }
+    let r = scan.execute(PACE, stop, remove);
+    if r.interrupted {
+        return r;
+    }
+    let add = |c: &AtomicU64, n: u64| c.fetch_add(n, Ordering::Relaxed);
+    add(&stats.expired_segments, r.expired.files);
+    add(&stats.expired_bytes, r.expired.bytes);
+    add(&stats.budget_segments, r.over_budget.files);
+    add(&stats.budget_bytes, r.over_budget.bytes);
+    // What arrived while the pass ran may or may not be in its listing: counted once more, so the
+    // total errs high until the next pass, which makes the sweep early, never late.
+    let arrived = stats
+        .received_bytes
+        .load(Ordering::Relaxed)
+        .saturating_sub(arrived_before);
+    stats
+        .held_bytes
+        .store(r.kept.bytes.saturating_add(arrived), Ordering::Relaxed);
+    stats.last_sweep_s.store(wall_s, Ordering::Relaxed);
+    if first || r.expired.files + r.over_budget.files > 0 {
+        info!(
+            expired = r.expired.files,
+            expired_bytes = r.expired.bytes,
+            over_limit = r.over_budget.files,
+            over_limit_bytes = r.over_budget.bytes,
+            senders = r.senders,
+            empty_directories = r.removed_dirs,
+            kept = r.kept.files,
+            kept_bytes = r.kept.bytes,
+            oldest_kept_hour = r.oldest_kept_hour,
+            days,
+            "shipped query logs: swept"
+        );
+    }
+    if r.failed > 0 {
+        warn!(
+            failed = r.failed,
+            error = r.first_error.as_deref().unwrap_or(""),
+            "shipped query logs: some segments couldn't be removed"
+        );
+    }
+    if max_bytes == 0 && r.kept.files > 0 {
+        warn!(
+            "retention_bytes is 0: shipped query logs have no byte limit, only retention_days applies"
+        );
+    }
+    r
 }
 
 /// Removes `<root>/<sender>/.incoming/*.part` files last written more than `max_age` ago.
@@ -379,28 +648,53 @@ fn target(cluster: &Cluster, to: Option<&str>) -> Option<String> {
     }
 }
 
-/// Closed parts, oldest first: every segment except the newest (the one being written).
-fn closed(qlog: &Path) -> Vec<(SegmentId, PathBuf)> {
+/// What the query-log writer is doing, as far as the shipper may know (REQ: CLU-007).
+// `Open` and `Idle` are built by the closure the query-log writer's state gives `run` (a later
+// change); until then only `Unknown` is passed, and the tests build all three.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// Nothing says: the newest part is taken to be the open one (what ship mode always did).
+    Unknown,
+    /// This part is open.
+    Open(SegmentId),
+    /// No part is open: every part on disk is finished.
+    Idle,
+}
+
+/// REQ: CLU-007 (ADR-299) — closed parts, oldest first. The directory is listed FIRST and
+/// `writer` is asked AFTERWARDS: a part that is not in the list can't be shipped, and one in the
+/// list that `writer` doesn't name as open was finished before it was asked. Asked first, a
+/// part the writer opened between the two would be in the list, taken for finished, shipped
+/// half-written and deleted.
+fn closed(qlog: &Path, writer: &dyn Fn() -> Writer) -> Vec<(SegmentId, PathBuf)> {
     let mut segs = list_segments(qlog).unwrap_or_default();
     segs.sort_by_key(|(id, _)| *id);
-    segs.pop();
+    match writer() {
+        Writer::Unknown => {
+            segs.pop();
+        }
+        Writer::Open(open) => segs.retain(|(id, _)| *id != open),
+        Writer::Idle => {}
+    }
     segs
 }
 
+/// Why a part wasn't delivered.
+enum Fail {
+    /// Not now: the next round tries again (the target is away, a chunk was refused).
+    Retry(String),
+    /// Never, in this form: the next part may go.
+    Refused(String),
+}
+
 /// Delivers one segment; `Ok` once the receiver has it all.
-async fn ship_one(cluster: &Cluster, to: &str, id: SegmentId, path: &Path) -> Result<u64, String> {
+async fn ship_one(cluster: &Cluster, to: &str, id: SegmentId, path: &Path) -> Result<u64, Fail> {
     let p = path.to_owned();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(p))
+    let bytes = tokio::task::spawn_blocking(move || read_part(&p))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Fail::Retry(e.to_string()))??;
     let total = bytes.len() as u64;
-    if total > MAX_SEGMENT {
-        return Err(format!(
-            "{} is too large to ship ({total} bytes)",
-            path.display()
-        ));
-    }
     let hash = blake3::hash(&bytes).to_hex().to_string();
     let mut offset = 0usize;
     loop {
@@ -415,49 +709,89 @@ async fn ship_one(cluster: &Cluster, to: &str, id: SegmentId, path: &Path) -> Re
         };
         let reply = cluster
             .call(to, KIND, encode(&c, &bytes[offset..end]), CHUNK_DEADLINE)
-            .await?;
+            .await
+            .map_err(Fail::Retry)?;
         if reply == b"done" {
             return Ok(total);
         }
         if end >= bytes.len() {
-            return Err("the receiver didn't confirm the whole file".into());
+            return Err(Fail::Retry(
+                "the receiver didn't confirm the whole file".into(),
+            ));
         }
         offset = end;
     }
 }
 
-/// Deletes a delivered part and the date directories it leaves empty.
-fn remove(qlog: &Path, path: &Path) {
+/// REQ: CLU-007 (ADR-299) — reads a part for sending. Its size is checked before it is read: a
+/// file over `MAX_SEGMENT` is refused unread (the receiver would refuse it too). Blocking.
+fn read_part(path: &Path) -> Result<Vec<u8>, Fail> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| Fail::Retry(e.to_string()))?
+        .len();
+    if len > MAX_SEGMENT {
+        return Err(Fail::Refused(format!(
+            "{} is too large to ship ({len} bytes)",
+            path.display()
+        )));
+    }
+    std::fs::read(path).map_err(|e| Fail::Retry(e.to_string()))
+}
+
+/// The first day the writer may still create a directory in: the day of an hour ago. Empty
+/// directories before it are the shipper's to remove; none the writer is about to use is.
+fn recent_day(now_s: u64) -> u64 {
+    now_s.saturating_sub(3600) / 86_400
+}
+
+/// Deletes a delivered part, and its day directory when that day is over (a day directory is
+/// never removed while the writer may create in it, and month and year directories are left to
+/// the hourly [`retention::prune_empty`]). Blocking.
+fn remove(path: &Path, id: SegmentId, now_s: u64) {
     if let Err(e) = std::fs::remove_file(path) {
         warn!("couldn't remove shipped segment {}: {e}", path.display());
         return;
     }
-    let mut d = path.parent();
-    for _ in 0..3 {
-        let Some(p) = d else { break };
-        if p == qlog || std::fs::remove_dir(p).is_err() {
-            break;
-        }
-        d = p.parent();
+    if id.hour / 24 < recent_day(now_s)
+        && let Some(day) = path.parent()
+    {
+        let _ = std::fs::remove_dir(day);
     }
 }
 
-/// The shipper: until `stop`, delivers closed parts of `qlog` to the target.
+/// A refused part is passed over for the next one; a part to retry holds the rest back.
+fn skips_part(f: &Fail) -> bool {
+    matches!(f, Fail::Refused(_))
+}
+
+/// The shipper: until `stop`, delivers closed parts of `qlog` to the target. `writer` says which
+/// part is open (asked after the directory is listed, see [`closed`]).
 pub(crate) async fn run(
     cluster: Arc<Cluster>,
     qlog: PathBuf,
     to: Option<String>,
     stats: Arc<Stats>,
+    writer: impl Fn() -> Writer + Send + Sync + 'static,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     info!(
         to = to.as_deref().unwrap_or("the primary"),
         "query log ship mode: delivering closed parts"
     );
+    let writer = Arc::new(writer);
     let mut said_self = false;
+    let mut refused: HashSet<SegmentId> = HashSet::new();
+    let mut last_prune = Instant::now();
     loop {
-        let parts = closed(&qlog);
+        let (here, open_part) = (qlog.clone(), Arc::clone(&writer));
+        let parts = tokio::task::spawn_blocking(move || closed(&here, &*open_part))
+            .await
+            .unwrap_or_default();
         stats.pending.store(parts.len() as u64, Ordering::Relaxed);
+        stats.oldest_pending_hour.store(
+            parts.first().map_or(0, |(id, _)| id.hour),
+            Ordering::Relaxed,
+        );
         let me = cluster.identity.meta.node_id.clone();
         match target(&cluster, to.as_deref()) {
             _ if parts.is_empty() => {}
@@ -478,23 +812,49 @@ pub(crate) async fn run(
                 for (id, path) in parts {
                     match ship_one(&cluster, &t, id, &path).await {
                         Ok(n) => {
-                            remove(&qlog, &path);
+                            let done = path.clone();
+                            let _ = tokio::task::spawn_blocking(move || remove(&done, id, now_s()))
+                                .await;
                             stats.segments_shipped.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_shipped.fetch_add(n, Ordering::Relaxed);
                             stats.pending.fetch_sub(1, Ordering::Relaxed);
                         }
-                        Err(e) => {
-                            stats.errors.fetch_add(1, Ordering::Relaxed);
-                            debug!("query log shipping paused: {e}");
-                            *stats
-                                .last_error
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = Some(e);
-                            break;
+                        Err(f) => {
+                            let (Fail::Retry(why) | Fail::Refused(why)) = &f;
+                            // A refused part is told once; it stays for the buffer's limit.
+                            if !skips_part(&f) || refused.insert(id) {
+                                stats.errors.fetch_add(1, Ordering::Relaxed);
+                                if skips_part(&f) {
+                                    warn!(
+                                        "query log part not shipped, kept for the buffer limit: {why}"
+                                    );
+                                } else {
+                                    debug!("query log shipping paused: {why}");
+                                }
+                                *stats
+                                    .last_error
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+                            }
+                            if !skips_part(&f) {
+                                break;
+                            }
                         }
                     }
                 }
+                if refused.len() > 256 {
+                    refused.clear();
+                }
             }
+        }
+        // REQ: CLU-007 (ADR-299) — once an hour, empty directories of days that are over.
+        if last_prune.elapsed() >= PASS_EVERY {
+            last_prune = Instant::now();
+            let q = qlog.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                retention::prune_empty(&q, recent_day(now_s()))
+            })
+            .await;
         }
         tokio::select! {
             () = tokio::time::sleep(EVERY) => {}
@@ -630,7 +990,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, b"x").unwrap();
         }
-        let c = closed(tmp.path());
+        let c = closed(tmp.path(), &|| Writer::Unknown);
         assert_eq!(
             c.iter().map(|(id, _)| id.part).collect::<Vec<_>>(),
             [0, 1],
@@ -728,5 +1088,606 @@ mod tests {
                 "shipping must not use `{name}`: it sends minutes written by `encode`"
             );
         }
+    }
+
+    /// A whole part of `file` as one chunk from the sender, for `hour` and `part`.
+    fn whole(hour: u64, part: u32, file: &[u8]) -> Vec<u8> {
+        encode(
+            &Chunk {
+                hour,
+                node: 0,
+                part,
+                offset: 0,
+                total: file.len() as u64,
+                hash: blake3::hash(file).to_hex().to_string(),
+            },
+            file,
+        )
+    }
+
+    fn deliver(dd: &str, stats: &Stats, part: u32, file: &[u8]) -> Result<Vec<u8>, String> {
+        receive(
+            dd,
+            "abc123",
+            &whole(now_s() / 3600, part, file),
+            30,
+            u64::MAX,
+            stats,
+        )
+    }
+
+    fn sender_dir(dd: &str) -> PathBuf {
+        shipped_root(dd).join("abc123")
+    }
+
+    // REQ: CLU-007 (ADR-299) — acknowledging a part does no retention work: an expired file
+    // stays until the sweeper runs; the bytes held are counted, and the sweeper is asked to run
+    // early only when they pass the limit (never for a limit of 0).
+    #[test]
+    fn clu_007_receive_leaves_retention_to_the_sweeper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let hour = now_s() / 3600;
+        let old = segment_path(&sender_dir(dd), hour - 40 * 24, 0, 0);
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        let stats = Stats::default();
+        let put = |part: u32, budget: u64| {
+            let b = whole(hour, part, &[7u8; 100]);
+            receive(dd, "abc123", &b, 30, budget, &stats).unwrap()
+        };
+        assert_eq!(put(0, u64::MAX), b"done");
+        assert!(old.exists(), "no retention while acknowledging");
+        assert_eq!(stats.held_bytes.load(Ordering::Relaxed), 100);
+        assert!(!stats.sweep_wanted.load(Ordering::Relaxed));
+        put(1, 0);
+        assert!(!stats.sweep_wanted.load(Ordering::Relaxed), "0 is no limit");
+        put(2, 250);
+        assert!(
+            stats.sweep_wanted.load(Ordering::Relaxed),
+            "300 bytes held, limit 250"
+        );
+    }
+
+    // REQ: CLU-007 (ADR-299) — the receiver hashes a finished part from the file in pieces:
+    // nothing reads the whole file into memory.
+    #[test]
+    fn clu_007_receiver_hash_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let file: Vec<u8> = (0..(3u32 << 20) + 17)
+            .map(|i| u8::try_from(i % 253).unwrap())
+            .collect();
+        let f = tmp.path().join("big");
+        std::fs::write(&f, &file).unwrap();
+        assert_eq!(
+            hash_file(&f).unwrap(),
+            blake3::hash(&file).to_hex().as_str()
+        );
+        let stats = Stats::default();
+        let hour = now_s() / 3600;
+        let hash = blake3::hash(&file).to_hex().to_string();
+        let mut offset = 0;
+        let mut last = Vec::new();
+        while offset < file.len() {
+            let end = (offset + CHUNK).min(file.len());
+            let c = Chunk {
+                hour,
+                node: 0,
+                part: 1,
+                offset: offset as u64,
+                total: file.len() as u64,
+                hash: hash.clone(),
+            };
+            last = receive(
+                dd,
+                "abc123",
+                &encode(&c, &file[offset..end]),
+                30,
+                u64::MAX,
+                &stats,
+            )
+            .unwrap();
+            offset = end;
+        }
+        assert_eq!(last, b"done");
+        assert_eq!(
+            std::fs::read(segment_path(&sender_dir(dd), hour, 0, 1)).unwrap(),
+            file
+        );
+        let src = include_str!("ship.rs");
+        let code = &src[..src.find("mod tests").unwrap_or(src.len())];
+        assert!(
+            !code.contains("read_to_end"),
+            "the receiver reads a part whole"
+        );
+    }
+
+    // REQ: CLU-007 (ADR-299) — a part sent again (the acknowledgement was lost) is the same
+    // bytes: acknowledged, and counted once.
+    #[test]
+    fn clu_007_resend_of_a_delivered_part_is_acknowledged_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        assert_eq!(deliver(dd, &stats, 0, &[1u8; 500]).unwrap(), b"done");
+        assert_eq!(deliver(dd, &stats, 0, &[1u8; 500]).unwrap(), b"done");
+        assert_eq!(stats.segments_received.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.held_bytes.load(Ordering::Relaxed), 500);
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 1);
+        let left = std::fs::read_dir(sender_dir(dd).join(".incoming"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0, "the second copy is not kept");
+    }
+
+    // REQ: CLU-007 (ADR-299) — a different file under a name that is taken (the sender restarted
+    // within the hour and numbered its parts again) is kept next to the first, at the part number
+    // plus k << 20; its own resend adds nothing; after 64 of them the last replaces the first.
+    #[test]
+    fn clu_007_a_different_part_with_the_same_name_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        let hour = now_s() / 3600;
+        let at = |part: u32| std::fs::read(segment_path(&sender_dir(dd), hour, 0, part));
+        // A different size: told apart without reading the first.
+        deliver(dd, &stats, 0, &[1u8; 1000]).unwrap();
+        deliver(dd, &stats, 0, &[1u8; 999]).unwrap();
+        assert_eq!(at(0).unwrap(), [1u8; 1000]);
+        assert_eq!(at(1 << 20).unwrap(), [1u8; 999]);
+        // The same size, different bytes.
+        for i in 2..=64u32 {
+            let fill = u8::try_from(i).unwrap();
+            deliver(dd, &stats, 0, &[fill; 1000]).unwrap();
+            assert_eq!(at(i << 20).unwrap(), [fill; 1000]);
+        }
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 65);
+        let n = stats.segments_received.load(Ordering::Relaxed);
+        deliver(dd, &stats, 0, &[9u8; 1000]).unwrap();
+        assert_eq!(
+            stats.segments_received.load(Ordering::Relaxed),
+            n,
+            "a resend"
+        );
+        // Every numbering taken: the first is replaced, as it was before.
+        deliver(dd, &stats, 0, &[200u8; 1000]).unwrap();
+        assert_eq!(at(0).unwrap(), [200u8; 1000]);
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 65);
+        // A part number from the second range up is never renumbered.
+        let high = (1 << 20) + 5;
+        deliver(dd, &stats, high, &[1u8; 10]).unwrap();
+        deliver(dd, &stats, high, &[2u8; 10]).unwrap();
+        assert_eq!(at(high).unwrap(), [2u8; 10]);
+        // The search follows the file names: a renumbered part sorts after the first.
+        let mut ids: Vec<_> = list_segments(&sender_dir(dd)).unwrap();
+        ids.sort();
+        assert_eq!(ids[0].0.part, 0);
+        assert_eq!(ids[1].0.part, 1 << 20);
+    }
+
+    // REQ: CLU-007 (ADR-299) — a part is filed even while the sweeper removes the empty date
+    // directories around it.
+    #[test]
+    fn clu_007_place_survives_a_pruned_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sender");
+        let day = root.join("2026/12/18");
+        let stop = Arc::new(AtomicBool::new(false));
+        let pruner = {
+            let (stop, root) = (Arc::clone(&stop), root.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    retention::prune_empty(&root, u64::MAX);
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+            })
+        };
+        let from = tmp.path().join("incoming");
+        std::fs::create_dir_all(&from).unwrap();
+        for i in 0..200 {
+            let tmp_file = from.join(format!("{i}.part"));
+            std::fs::write(&tmp_file, b"x").unwrap();
+            let dest = day.join(format!("{i}.seg"));
+            place(&tmp_file, &dest).unwrap();
+            assert!(dest.exists());
+            std::fs::remove_file(&dest).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        pruner.join().unwrap();
+    }
+
+    // REQ: CLU-007 (ADR-299) — a part over `MAX_SEGMENT` is refused by its size, before it is
+    // read; the shipper then goes on to the next part, while a part to retry holds the rest back.
+    #[test]
+    fn clu_007_oversized_part_is_refused_unread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.seg");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_SEGMENT + 1)
+            .unwrap();
+        let Err(f) = read_part(&big) else {
+            panic!("an oversized part was read")
+        };
+        assert!(matches!(f, Fail::Refused(_)) && skips_part(&f));
+        let small = tmp.path().join("small.seg");
+        std::fs::write(&small, b"rows").unwrap();
+        assert_eq!(read_part(&small).ok().unwrap(), b"rows");
+        let Err(f) = read_part(&tmp.path().join("gone.seg")) else {
+            panic!("a missing part was read")
+        };
+        assert!(matches!(f, Fail::Retry(_)) && !skips_part(&f));
+    }
+
+    fn parts_in(dir: &Path, parts: &[(u64, u32)]) {
+        for (hour, part) in parts {
+            let p = segment_path(dir, *hour, 0, *part);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+    }
+
+    fn ids(v: &[(SegmentId, PathBuf)]) -> Vec<(u64, u32)> {
+        v.iter().map(|(id, _)| (id.hour, id.part)).collect()
+    }
+
+    // REQ: CLU-007 (ADR-299) — which parts are closed follows what the writer says; a part left
+    // by an earlier run is closed whatever the writer has open now.
+    #[test]
+    fn clu_007_closed_parts_follow_the_writers_open_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        // An earlier run's part (hour 490_000), then this run's two.
+        parts_in(tmp.path(), &[(490_000, 0), (490_005, 0), (490_005, 1)]);
+        let id = |hour, part| SegmentId {
+            hour,
+            node: 0,
+            part,
+        };
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| Writer::Unknown)),
+            [(490_000, 0), (490_005, 0)],
+            "unknown: the newest is taken to be open"
+        );
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| Writer::Open(id(490_005, 1)))),
+            [(490_000, 0), (490_005, 0)]
+        );
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| Writer::Open(id(490_005, 0)))),
+            [(490_000, 0), (490_005, 1)],
+            "only the part named is held back"
+        );
+        assert_eq!(
+            ids(&closed(tmp.path(), &|| Writer::Idle)),
+            [(490_000, 0), (490_005, 0), (490_005, 1)]
+        );
+        assert_eq!(closed(&tmp.path().join("none"), &|| Writer::Idle).len(), 0);
+    }
+
+    // REQ: CLU-007 (ADR-299) — the directory is listed BEFORE the writer is asked. A writer that
+    // opens a part at the moment it is asked, and says it is idle (the order that would ship an
+    // open part half-written and delete it), must not make that part appear: it isn't in the list.
+    // Asked first, the listing would contain it.
+    #[test]
+    fn clu_007_closed_lists_first_and_asks_the_writer_second() {
+        let tmp = tempfile::tempdir().unwrap();
+        parts_in(tmp.path(), &[(490_005, 0), (490_005, 1)]);
+        let dir = tmp.path().to_owned();
+        let opens_one = move || {
+            parts_in(&dir, &[(490_005, 2)]);
+            Writer::Idle
+        };
+        assert_eq!(
+            ids(&closed(tmp.path(), &opens_one)),
+            [(490_005, 0), (490_005, 1)],
+            "a part created after the listing is not shipped"
+        );
+        assert_eq!(list_segments(tmp.path()).unwrap().len(), 3, "it exists now");
+    }
+
+    // REQ: CLU-007 (ADR-299) — a delivered part's day directory is removed only once that day is
+    // over for the writer (the day of an hour ago); a part shipped late for today's early hours
+    // leaves today's directory, and month and year directories are never removed by a delivery.
+    #[test]
+    fn clu_007_remove_keeps_recent_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day = 20_000u64;
+        let at = |hour: u64, part: u32| {
+            let id = SegmentId {
+                hour,
+                node: 0,
+                part,
+            };
+            let p = segment_path(tmp.path(), hour, 0, part);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            (id, p)
+        };
+        // 10:00 today, a part of 03:00 shipped late (the target was away): today's directory stays.
+        let now = day * 86_400 + 10 * 3600;
+        let (id, p) = at(day * 24 + 3, 0);
+        remove(&p, id, now);
+        assert!(!p.exists() && p.parent().unwrap().exists());
+        // Yesterday's: gone with its file; the month and year remain.
+        let (id, p) = at((day - 1) * 24 + 23, 0);
+        remove(&p, id, now);
+        assert!(!p.parent().unwrap().exists());
+        assert!(p.parent().unwrap().parent().unwrap().exists());
+        // 00:30: the writer may still be finishing the last hour of yesterday.
+        let now = day * 86_400 + 1800;
+        let (id, p) = at((day - 1) * 24 + 23, 1);
+        remove(&p, id, now);
+        assert!(p.parent().unwrap().exists());
+        // The hourly prune takes empty days that are over, and nothing else.
+        let (_, keep) = at(day * 24, 0);
+        let old = segment_path(tmp.path(), (day - 3) * 24, 0, 0)
+            .parent()
+            .unwrap()
+            .to_owned();
+        std::fs::create_dir_all(&old).unwrap();
+        retention::prune_empty(tmp.path(), recent_day(now));
+        assert!(!old.exists(), "an empty day that is over goes");
+        assert!(
+            p.parent().unwrap().exists(),
+            "yesterday is not over at 00:30"
+        );
+        assert!(keep.exists());
+    }
+
+    // REQ: OBS-003, CLU-007 (ADR-299) — when a sweep is due: 120 s after start, then hourly, and
+    // early (once a minute at most) while the byte limit is passed.
+    #[test]
+    fn clu_007_sweeper_schedule() {
+        let s = Duration::from_secs;
+        assert!(!sweep_due(s(119), None, false));
+        assert!(sweep_due(s(120), None, false));
+        assert!(!sweep_due(s(500), Some(s(59)), true));
+        assert!(sweep_due(s(500), Some(s(60)), true));
+        assert!(!sweep_due(s(500), Some(s(1800)), false));
+        assert!(sweep_due(s(5000), Some(s(3600)), false));
+        assert!(!sweep_due(s(5000), Some(s(3599)), false));
+        // A first pass waits for its time even when poked.
+        assert!(!sweep_due(s(10), None, true));
+        let slot = AtomicU64::new(0);
+        assert!(hourly(&slot, 10_000));
+        assert!(!hourly(&slot, 10_000 + 3599));
+        assert!(hourly(&slot, 10_000 + 3600));
+    }
+
+    // REQ: OBS-003, CLU-007 (ADR-299) — a pass records what it removed and what is held, keeps the
+    // bytes of a part that arrived while it ran, and removes nothing but what age or the limit
+    // plans; with `retention_bytes` at 0 only age counts.
+    #[test]
+    fn clu_007_sweeper_pass_records_what_it_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        let wall = now_s();
+        let hour = wall / 3600;
+        let a = shipped_root(dd).join("aa");
+        let b = shipped_root(dd).join("bb");
+        parts_in(&a, &[(hour - 1, 0), (hour - 2, 0)]);
+        parts_in(&b, &[(hour - 40 * 24, 0), (hour - 3, 0)]);
+        let arriving = std::cell::Cell::new(true);
+        let r = sweep_pass(dd, (30, 0), (wall, false, true), &stats, &|| false, &|p| {
+            // A part is delivered while the pass deletes.
+            if arriving.replace(false) {
+                deliver(dd, &stats, 5, &[3u8; 100]).unwrap();
+            }
+            std::fs::remove_file(p)
+        });
+        assert_eq!(
+            (r.expired.files, r.over_budget.files, r.kept.files),
+            (1, 0, 3)
+        );
+        assert_eq!(stats.expired_segments.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.expired_bytes.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.last_sweep_s.load(Ordering::Relaxed), wall);
+        assert_eq!(
+            stats.held_bytes.load(Ordering::Relaxed),
+            3 + 100,
+            "what was kept, and what arrived during the pass"
+        );
+        assert_eq!(
+            list_segments(&sender_dir(dd)).unwrap().len(),
+            1,
+            "it is filed"
+        );
+        // Over the limit: the oldest go, counted by reason.
+        // 103 bytes against a limit of 50: the three small parts are the oldest, and the big one
+        // is the newest, so all four go (down to 90% of 50 takes it).
+        let r = sweep_pass(
+            dd,
+            (30, 50),
+            (wall, false, false),
+            &stats,
+            &|| false,
+            &|p| std::fs::remove_file(p),
+        );
+        assert_eq!(r.over_budget.files, 4);
+        assert_eq!(stats.budget_segments.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.budget_bytes.load(Ordering::Relaxed), 103);
+        assert_eq!(stats.held_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    // REQ: CLU-007 (ADR-299) — a part sent again after the sweeper removed it is stored again.
+    #[test]
+    fn clu_007_resend_after_the_sweep_removed_the_part_is_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        deliver(dd, &stats, 0, &[4u8; 300]).unwrap();
+        sweep_pass(
+            dd,
+            (30, 1),
+            (now_s(), false, true),
+            &stats,
+            &|| false,
+            &|p| std::fs::remove_file(p),
+        );
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap_or_default().len(), 0);
+        deliver(dd, &stats, 0, &[4u8; 300]).unwrap();
+        assert_eq!(stats.segments_received.load(Ordering::Relaxed), 2);
+        assert_eq!(list_segments(&sender_dir(dd)).unwrap().len(), 1);
+    }
+
+    // REQ: CLU-007 (ADR-299) — parts a sender delivers while the sweeper runs on the same
+    // directories (it removes empty sender, `.incoming` and date directories) are all filed.
+    #[test]
+    fn clu_007_receive_racing_the_sweeper_loses_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap().to_owned();
+        let stats = Arc::new(Stats::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let (dd, stats, stop) = (dd.clone(), Arc::clone(&stats), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    sweep_pass(
+                        &dd,
+                        (30, 0),
+                        (now_s(), false, false),
+                        &stats,
+                        &|| false,
+                        &|p| std::fs::remove_file(p),
+                    );
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            })
+        };
+        for part in 0..60 {
+            assert_eq!(
+                deliver(&dd, &stats, part, &[u8::try_from(part).unwrap(); 10]).unwrap(),
+                b"done"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        sweeper.join().unwrap();
+        assert_eq!(list_segments(&sender_dir(&dd)).unwrap().len(), 60);
+    }
+
+    // REQ: CLU-007 (ADR-299) — parts outside the hours this node keeps are acknowledged and
+    // counted; one dated ahead of the clock says so in the log at most once an hour.
+    #[test]
+    fn clu_007_dropped_parts_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let stats = Stats::default();
+        let hour = now_s() / 3600;
+        let put = |h: u64| receive(dd, "abc123", &whole(h, 0, b"x"), 7, u64::MAX, &stats).unwrap();
+        assert_eq!(put(hour - 8 * 24), b"done");
+        assert_eq!(put(hour + 48), b"done");
+        assert_eq!(put(hour + 49), b"done");
+        assert_eq!(stats.dropped_old.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped_ahead.load(Ordering::Relaxed), 2);
+        assert_ne!(stats.warned_ahead_s.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.segments_received.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.held_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    // REQ: OBS-003, CLU-007 (ADR-299) — the families the sweep and the receiver add, with their
+    // reasons, and the age of the oldest part waiting on the sender; no node IDs in any label.
+    #[test]
+    fn obs_003_received_metrics_render() {
+        let stats = Stats::default();
+        stats.held_bytes.store(1234, Ordering::Relaxed);
+        stats.expired_segments.store(3, Ordering::Relaxed);
+        stats.expired_bytes.store(300, Ordering::Relaxed);
+        stats.budget_segments.store(2, Ordering::Relaxed);
+        stats.budget_bytes.store(200, Ordering::Relaxed);
+        stats.dropped_ahead.store(4, Ordering::Relaxed);
+        stats.last_sweep_s.store(1_800_000_000, Ordering::Relaxed);
+        stats
+            .oldest_pending_hour
+            .store(now_s() / 3600 - 2, Ordering::Relaxed);
+        let mut w = telltale_telemetry::prom::PromWriter::new();
+        crate::http::render_ship(&mut w, &stats);
+        let text = w.finish();
+        for line in [
+            "telltale_qlog_received_bytes 1234",
+            "telltale_qlog_received_removed_segments_total{reason=\"expired\"} 3",
+            "telltale_qlog_received_removed_segments_total{reason=\"budget\"} 2",
+            "telltale_qlog_received_removed_bytes_total{reason=\"expired\"} 300",
+            "telltale_qlog_received_removed_bytes_total{reason=\"budget\"} 200",
+            "telltale_qlog_received_dropped_total{reason=\"ahead\"} 4",
+            "telltale_qlog_received_dropped_total{reason=\"old\"} 0",
+            "telltale_qlog_received_last_sweep_timestamp_seconds 1800000000",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing `{line}` in\n{text}"
+            );
+        }
+        let age = text
+            .lines()
+            .find_map(|l| l.strip_prefix("telltale_qlog_ship_oldest_pending_age_seconds "))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((7200..7200 + 3700).contains(&age), "{age}");
+        let none = Stats::default();
+        let mut w = telltale_telemetry::prom::PromWriter::new();
+        crate::http::render_ship(&mut w, &none);
+        assert!(
+            w.finish()
+                .lines()
+                .any(|l| l == "telltale_qlog_ship_oldest_pending_age_seconds 0")
+        );
+    }
+
+    /// REQ: CLU-007 (ADR-299) — the count-based check behind the 60 s ship interval: with a tree of
+    /// `TT_SWEEP_FILES` shipped parts (default 86,400: two senders at 60 s for 30 days) a pass makes
+    /// one `symlink_metadata` per part and the receive path none; receiving does not remove or list
+    /// them, so its cost does not grow with the files held. Run with `--ignored --nocapture`; the
+    /// times are printed, the counts are asserted.
+    #[test]
+    #[ignore = "plants a large tree; run on purpose (see the doc comment)"]
+    fn clu_007_sweep_scale_check() {
+        let n: u64 = std::env::var("TT_SWEEP_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(86_400);
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path().to_str().unwrap();
+        let hour = now_s() / 3600;
+        let t = Instant::now();
+        for s in 0..2u64 {
+            let dir = shipped_root(dd).join(format!("{:02x}", 0xa0 + s));
+            for i in 0..n / 2 {
+                // One part a minute for the last 30 days: 60 parts an hour.
+                let h = hour - i / 60 % (30 * 24);
+                let part = u32::try_from(i % 60 + 60 * (i / (60 * 30 * 24))).unwrap_or(0);
+                let p = segment_path(&dir, h, 0, part);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"x").unwrap();
+            }
+        }
+        println!("planted {n} files in {:?}", t.elapsed());
+        let stats = Stats::default();
+        let t = Instant::now();
+        for part in 0..20 {
+            deliver(dd, &stats, part, &[1u8; 1000]).unwrap();
+        }
+        println!("20 receives with {n} files held: {:?}", t.elapsed());
+        assert_eq!(stats.segments_received.load(Ordering::Relaxed), 20);
+        let t = Instant::now();
+        let r = sweep_pass(
+            dd,
+            (30, u64::MAX),
+            (now_s(), false, true),
+            &stats,
+            &|| false,
+            &|p| std::fs::remove_file(p),
+        );
+        println!(
+            "pass: {} stats for {} files held, {} removed, in {:?}",
+            r.stats,
+            n + 20,
+            r.expired.files,
+            t.elapsed()
+        );
+        assert_eq!(r.stats, n + 20, "one stat per file");
+        assert_eq!(r.kept.files, n + 20);
     }
 }
