@@ -29,7 +29,7 @@ use super::failing::{self, Cause, FailState, Failing, LogLimit};
 use super::format::{
     self, BLOCK_HEADER, BlockHeader, COLUMNS, Col, HEADER_LEN, MAX_ROWS, SegmentHeader,
 };
-use super::{retention, segment_path};
+use super::{SegmentId, retention, segment_path};
 
 /// Dictionary entries per segment part (names and clients each); beyond that a new part
 /// starts. Bounds the builder's memory under floods of unique names.
@@ -76,6 +76,11 @@ pub struct Stats {
     pub segments: AtomicU64,
     /// The last write error, for logs and status.
     pub last_error: Mutex<Option<String>>,
+    /// REQ: CLU-007 (ADR-297) - the part the writer has open (set before its file exists, cleared
+    /// after its footer is written): the shipper sends every other part. Read it AFTER listing the
+    /// segments: a part is never in a listing without being marked, and a part is complete before
+    /// it is unmarked.
+    open: Mutex<Option<SegmentId>>,
     /// REQ: OBS-003 (ADR-297) - failed blocks, counted: the builder starts a fresh part when this
     /// changes (the failed block's part can't take later blocks).
     pub(crate) restart: AtomicU64,
@@ -88,6 +93,16 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// REQ: CLU-007 (ADR-297) — the part the writer has open now. Ship mode sends every other
+    /// part; list the segments first and call this second (see the field).
+    pub fn open_part(&self) -> Option<SegmentId> {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_open(&self, id: Option<SegmentId>) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = id;
+    }
+
     /// REQ: OBS-015 (ADR-297) — the query log is failing at `now_ms` (Unix ms): the cause of the
     /// last failed block and the blocks that failed. `None` while it works.
     pub fn failing(&self, now_ms: u64) -> Option<Failing> {
@@ -173,6 +188,10 @@ struct RawBlock {
 
 enum Msg {
     Block(RawBlock),
+    /// REQ: OBS-003, CLU-007 (ADR-297) — finish the open part (write its footer): sent when a
+    /// ship-mode part has been open for `rotate_after`, so a node with no queries still delivers
+    /// what it has.
+    Finish,
     /// Finish the current part (write its footer); sent on shutdown.
     Close,
 }
@@ -301,9 +320,10 @@ impl Builder {
         }
     }
 
-    /// Flushes a block that has been open longer than the flush interval, and starts over after
-    /// a block the writer couldn't write. Call regularly (the aggregator does, every 25 ms: one
-    /// comparison and one load; nothing here runs per query).
+    /// Flushes a block that has been open longer than the flush interval, starts over after a
+    /// block the writer couldn't write, and closes a ship-mode part that has been open for
+    /// `rotate_after`. Call regularly (the aggregator does, every 25 ms: two comparisons and one
+    /// load; nothing here runs per query).
     pub fn tick(&mut self, now: Instant) {
         // REQ: OBS-003 (ADR-297) — the writer abandoned a part: its failed block's names are gone,
         // so no later block of that part may refer to them. Rows already queued for it are dropped
@@ -316,6 +336,24 @@ impl Builder {
         if !self.rows.is_empty() && now.duration_since(self.opened) >= self.settings.flush_interval
         {
             self.seal();
+        }
+        // REQ: OBS-003, CLU-007 (ADR-297) — an idle ship-mode node still closes its part, so the
+        // shipper delivers it. The next query opens a new part (and starts the clock again).
+        if self.key.is_some()
+            && self
+                .settings
+                .rotate_after
+                .is_some_and(|d| now.saturating_duration_since(self.part_opened) >= d)
+        {
+            self.seal();
+            // A full queue keeps the part open: the next tick tries again.
+            if self
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(Msg::Finish).is_ok())
+            {
+                self.start_over();
+            }
         }
     }
 
@@ -431,6 +469,7 @@ fn writer_loop(s: &Settings, stats: &Stats, rx: &Receiver<Msg>) {
     loop {
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Msg::Block(b)) => w.block(s, stats, &b),
+            Ok(Msg::Finish) => note(stats, w.finish(s, stats)),
             Ok(Msg::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 note(stats, w.finish(s, stats));
                 return;
@@ -596,7 +635,10 @@ impl Writer {
             return Ok(());
         };
         self.last = Some((o.key.hour, o.part));
-        inject(stats, Step::Footer).and_then(|()| footer(&mut o, s.fsync))
+        let r = inject(stats, Step::Footer).and_then(|()| footer(&mut o, s.fsync));
+        // After the footer, so the shipper never sees a part it may send while it is unfinished.
+        stats.set_open(None);
+        r
     }
 
     /// Ends the open part after a failed block: cuts the file back to its last good block (a
@@ -618,6 +660,7 @@ impl Writer {
         } else if cut {
             let _ = footer(&mut o, s.fsync);
         }
+        stats.set_open(None);
     }
 }
 
@@ -644,25 +687,32 @@ fn create(s: &Settings, stats: &Stats, key: PartKey, from: u32) -> io::Result<Op
         }
         part += 1;
     };
-    create_file(s, stats, key, part, path)
+    // REQ: CLU-007 (ADR-297) — marked open BEFORE the file exists: the shipper lists the
+    // segments and then reads the mark, so a part it finds is never one it may send.
+    stats.set_open(Some(SegmentId {
+        hour: key.hour,
+        node: s.node,
+        part,
+    }));
+    let made = create_file(s, stats, key, part, path, &mut |_| {});
+    if made.is_err() {
+        stats.set_open(None);
+    }
+    made
 }
 
-/// Creates the file and writes the part's header.
+/// Creates the file and writes the part's header. `gap` runs between making the directories and
+/// creating the file (and gets the attempt number): a test removes the directory there.
 fn create_file(
     s: &Settings,
     stats: &Stats,
     key: PartKey,
     part: u32,
     path: PathBuf,
+    gap: &mut dyn FnMut(u32),
 ) -> io::Result<Open> {
     inject(stats, Step::Create)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .open(&path)?;
+    let mut file = create_new(&path, gap)?;
     let mut head = Vec::with_capacity(HEADER_LEN);
     SegmentHeader {
         node: s.node,
@@ -684,6 +734,24 @@ fn create_file(
         index: Vec::new(),
         name_keys: Vec::new(),
     })
+}
+
+/// REQ: CLU-007 (ADR-297) — makes the date directories and creates the file. In ship mode the
+/// shipper deletes a delivered part and then the date directories it leaves empty, which can
+/// land between the two steps here: when the file can't be created because its directory is
+/// gone, make the directories again and try once more.
+pub(super) fn create_new(path: &Path, gap: &mut dyn FnMut(u32)) -> io::Result<File> {
+    let mut attempt = 0;
+    loop {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        gap(attempt);
+        match OpenOptions::new().create_new(true).append(true).open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && attempt == 0 => attempt += 1,
+            r => return r,
+        }
+    }
 }
 
 /// A complete segment (header, blocks, footer) in memory, with the same encoding as the

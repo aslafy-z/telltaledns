@@ -1284,3 +1284,132 @@ fn obs_003_failure_log_is_rate_limited() {
     assert_eq!(l.due(t + Duration::from_secs(61)), None);
     assert_eq!(l.due(t + Duration::from_secs(120)), Some(1));
 }
+
+// ---- Idle rotation (CLU-007)
+
+/// A ship-mode builder: blocks are flushed after a second, parts rotate after ten.
+fn ship_settings(dir: &Path) -> Settings {
+    let mut s = settings(dir, 0);
+    s.flush_interval = Duration::from_secs(1);
+    s.rotate_after = Some(Duration::from_secs(10));
+    s
+}
+
+/// A moment `secs` seconds from now (the builder's own clock is `Instant::now()`).
+fn after(secs: u64) -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(secs)
+}
+
+/// REQ: OBS-003, CLU-007 (ADR-297) — a ship-mode part is closed when `rotate_after` has passed
+/// since it opened, whether or not a query came: its footer is written, the writer marks no part
+/// open, and the next query starts the next number of the same hour (not number 0 again).
+#[test]
+fn obs_003_idle_part_is_finished_on_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(ship_settings(tmp.path())).unwrap();
+    let stats = b.stats();
+    let h = base_hour();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, h, 1, "a.example", 1);
+    // The block is flushed after a second; the part stays open (younger than `rotate_after`).
+    b.tick(after(2));
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    assert_eq!(
+        stats.open_part(),
+        Some(SegmentId {
+            hour: h,
+            node: 7,
+            part: 0
+        })
+    );
+    // Past `rotate_after` with no query: the part is finished.
+    b.tick(after(11));
+    wait_until("the part is finished", || stats.open_part().is_none());
+    let segs = list_segments(tmp.path()).unwrap();
+    assert_eq!(segs.len(), 1);
+    assert!(
+        reader::Segment::open(&segs[0].1).unwrap().names.is_some(),
+        "the footer is there"
+    );
+    // The next query opens the next part of the hour, with a dictionary of its own.
+    put(&mut b, &mut want, h, 2, "b.example", 2);
+    b.tick(after(2));
+    wait_until("block 2", || count(&stats.blocks_written) == 2);
+    assert_eq!(
+        stats.open_part(),
+        Some(SegmentId {
+            hour: h,
+            node: 7,
+            part: 1
+        }),
+        "it's marked open while it is being written"
+    );
+    drop(b);
+    assert!(stats.open_part().is_none());
+    let mut parts: Vec<u32> = list_segments(tmp.path())
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.part)
+        .collect();
+    parts.sort_unstable();
+    assert_eq!(parts, [0, 1]);
+    assert_eq!(on_disk(tmp.path()), want);
+}
+
+/// REQ: OBS-003, CLU-007 (ADR-297) — a node that isn't in ship mode keeps its part open between
+/// queries (readers walk it), and one with no rows has nothing to close.
+#[test]
+fn obs_003_no_idle_finish_without_ship_mode_or_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(settings(tmp.path(), 0)).unwrap();
+    let stats = b.stats();
+    let mut want = Vec::new();
+    put(&mut b, &mut want, base_hour(), 1, "a.example", 1);
+    b.tick(far());
+    wait_until("block 1", || count(&stats.blocks_written) == 1);
+    b.tick(far() + Duration::from_hours(24));
+    assert!(stats.open_part().is_some(), "still open: no `rotate_after`");
+    drop(b);
+
+    let idle = tempfile::tempdir().unwrap();
+    let mut b = Builder::spawn(ship_settings(idle.path())).unwrap();
+    let stats = b.stats();
+    b.tick(far());
+    drop(b);
+    assert!(
+        list_segments(idle.path()).unwrap().is_empty(),
+        "no empty part"
+    );
+    assert_eq!(stats.open_part(), None);
+}
+
+/// REQ: CLU-007 (ADR-297) — in ship mode the shipper deletes a delivered part and then the empty
+/// date directories above it; when that lands between the writer making the directories and
+/// creating the file, the writer makes them again and goes on. A directory that keeps vanishing
+/// is an error, once retried.
+#[test]
+fn clu_007_a_part_is_created_even_if_its_directory_is_pruned_in_between() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = segment_path(tmp.path(), base_hour(), 7, 0);
+    let mut pruned = 0;
+    let file = super::writer::create_new(&path, &mut |attempt| {
+        if attempt == 0 {
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+            pruned += 1;
+        }
+    });
+    assert!(file.is_ok(), "{file:?}");
+    assert!(path.exists());
+    assert_eq!(pruned, 1);
+
+    let other = segment_path(tmp.path(), base_hour() + 24, 7, 0);
+    let e = super::writer::create_new(&other, &mut |_| {
+        std::fs::remove_dir(other.parent().unwrap()).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        e.kind(),
+        io::ErrorKind::NotFound,
+        "retried once, then reported"
+    );
+}
