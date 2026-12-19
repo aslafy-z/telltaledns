@@ -379,8 +379,13 @@ fn place_with(tmp: &Path, dest: &Path, between: &dyn Fn()) -> io::Result<()> {
             std::fs::create_dir_all(p)?;
         }
         between();
-        std::fs::rename(tmp, dest)
+        match std::fs::rename(tmp, dest) {
+            // The part itself is gone (not a folder): that is the real error, at once.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() => Ok(Err(e)),
+            r => r.map(Ok),
+        }
     })
+    .and_then(|r| r)
 }
 
 /// REQ: CLU-007 (ADR-299) — runs a step that makes a folder and then uses it, again from the start
@@ -1817,6 +1822,25 @@ mod tests {
                 assert!(dest.exists());
             }
         }
+    }
+
+    // REQ: CLU-007 (ADR-299) — the bound the tests above cross is the one that was decided on
+    // (lowering it to the old three would otherwise pass them: they follow the constant).
+    const _: () = assert!(PLACE_TRIES >= 8);
+
+    // REQ: CLU-007 (ADR-299) — a part that is itself missing (not a folder) is the real error at
+    // once: one try, and the text does not blame a removed folder.
+    #[test]
+    fn clu_007_place_of_a_missing_part_fails_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("gone.part");
+        let dest = tmp.path().join("s/2026/12/18/00-0-0.seg");
+        let calls = std::cell::Cell::new(0);
+        let e = place_with(&from, &dest, &|| calls.set(calls.get() + 1)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls.get(), 1, "not retried");
+        assert!(!e.to_string().contains("removed"), "{e}");
+        assert!(!dest.exists());
     }
 
     // REQ: CLU-007 (ADR-299) — the same for the half-received file and its `.incoming` folder.
