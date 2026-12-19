@@ -75,6 +75,13 @@ data:
 
     [telemetry.metrics]
     listen = "0.0.0.0:{{ .Values.service.metrics.port }}"
+    {{- /* REQ: OBS-003, OPS-002 (ADR-295) — only when there is a cap to write: a big volume renders what it always did. */}}
+    {{- with include "telltale.qlogRetentionBytes" . }}
+
+    # The query log shares the volume with lists, snapshots and state.db (values: qlog, persistence).
+    [telemetry.qlog]
+    retention_bytes = {{ . }}
+    {{- end }}
 
     [api]
     listen = "0.0.0.0:{{ .Values.service.api.port }}"
@@ -184,4 +191,10 @@ data:
     # The query log goes to the controller's volume (CLU-007).
     [telemetry]
     mode = "ship"
+    {{- /* REQ: CLU-007, OPS-002 (ADR-295) — only when set: the default writes nothing (the node's 300 s). */}}
+    {{- with .Values.resolvers.shipIntervalSeconds }}
+
+    [telemetry.ship]
+    interval_secs = {{ int . }}
+    {{- end }}
   {{- end }}

@@ -282,4 +282,85 @@ text absent  "notes: an empty autoscaling map prints nothing"           "not use
 text absent  "notes: podDisruptionBudget null does not fail the render" "PodDisruptionBudget of the controller" --set podDisruptionBudget=null
 text absent  "notes: defaultUpstreams null does not fail the render"    "Forwarding: names this release" --set defaultUpstreams=null
 
+# 9. REQ: OBS-003, OPS-002 (ADR-295) — the query log is capped at half of a small volume (never more than the
+#    node's 2 GiB default, never under 64 MiB), written in 00-chart.toml, where a user's config overrides it.
+#    A volume of 4Gi or more renders what it always did.
+qlog_line() { # the retention_bytes line of 00-chart.toml for these arguments ('' for none)
+  configmap "$@" | cm_file 00-chart.toml | grep '^retention_bytes = ' || true
+}
+qlog() { # label want <helm arguments...>
+  local label=$1 want=$2 got
+  shift 2
+  got=$(qlog_line "$@")
+  if [ "$got" = "$want" ]; then ok "qlog: $label"; else bad "qlog: $label: wanted '$want', got '$got'"; fi
+}
+qlog "the default 2Gi volume: half, 1 GiB"           'retention_bytes = 1073741824'
+qlog "3Gi: 1.5 GiB"                                 'retention_bytes = 1610612736' --set persistence.size=3Gi
+qlog "500Mi: 250 MiB"                               'retention_bytes = 262144000' --set persistence.size=500Mi
+qlog "3G (decimal): 1.5 GB"                         'retention_bytes = 1500000000' --set persistence.size=3G
+qlog "100Mi: the 64 MiB floor"                      'retention_bytes = 67108864' --set persistence.size=100Mi
+qlog "4Gi: half is 2 GiB, the node's default: no line" ''   --set persistence.size=4Gi
+qlog "10Gi: no line (renders as before)"            ''   --set persistence.size=10Gi
+qlog "5G: no line"                                  ''   --set persistence.size=5G
+qlog "1Ti and 1T: no line"                          ''   --set persistence.size=1Ti
+qlog "1.5Gi (not a plain quantity): no line"        ''   --set persistence.size=1.5Gi
+qlog "a leading zero (010Mi): no line"              ''   --set persistence.size=010Mi
+qlog "0Gi: no line"                                 ''   --set persistence.size=0Gi
+qlog "an existing claim (its size is unknown): no line" ''   --set persistence.existingClaim=mine
+qlog "no persistence (an emptyDir): no line"        ''   --set persistence.enabled=false
+qlog "qlog.retentionBytes=512MiB is written as given" 'retention_bytes = "512MiB"' --set qlog.retentionBytes=512MiB
+qlog "qlog.retentionBytes beats the automatic cap on a small volume" 'retention_bytes = "3GiB"' --set qlog.retentionBytes=3GiB
+qlog "qlog.retentionBytes as an integer"            'retention_bytes = 1073741824' --set-json qlog.retentionBytes=1073741824
+qlog "qlog.retentionBytes with an existing claim"   'retention_bytes = "512MiB"' --set persistence.existingClaim=mine --set qlog.retentionBytes=512MiB
+qlog "scaled: the same line (the pods read the same file)" 'retention_bytes = 1073741824' "${scaled[@]}"
+cm_default=$(configmap)
+if grep -qx '\[telemetry.qlog\]' <<<"$(cm_file 00-chart.toml <<<"$cm_default")" && ! grep -q 'retention_bytes' <<<"$(cm_file 10-values.toml <<<"$cm_default")"; then
+  ok "qlog: the table is in 00-chart.toml, and not in 10-values.toml"
+else
+  bad "qlog: the table is not where the user's config can override it"
+fi
+if python3 -I -c 'import sys, tomllib; t = tomllib.loads(sys.stdin.read()); assert t["telemetry"]["qlog"]["retention_bytes"] == 1073741824 and "listen" in t["telemetry"]["metrics"] and t["api"]["listen"]' <<<"$(cm_file 00-chart.toml <<<"$cm_default")"; then
+  ok "qlog: 00-chart.toml parses, and keeps [telemetry.metrics] and [api]"
+else
+  bad "qlog: 00-chart.toml does not parse as it should"
+fi
+# A volume of 4Gi or more: the ConfigMap is what the chart rendered before, byte for byte (the same with the
+# automatic cap switched off by an explicit size is the way to compare: no qlog line at all).
+configmap --set persistence.size=10Gi > "$tmp/cm-10gi.yaml"
+if grep -q 'qlog' "$tmp/cm-10gi.yaml"; then bad "qlog: a 10Gi volume renders a qlog table"; else ok "qlog: a 10Gi volume renders no qlog table (as before)"; fi
+for v in lots "-1" "5 XB" 12.5MiB; do
+  if out=$(render --set "qlog.retentionBytes=$v" 2>&1); then
+    bad "qlog.retentionBytes=$v rendered"
+  elif grep -q 'qlog' <<<"$out"; then
+    ok "qlog.retentionBytes=$v is refused, naming the key"
+  else
+    bad "qlog.retentionBytes=$v was refused without naming the key: $out"
+  fi
+done
+
+# 10. REQ: CLU-007, OPS-002 (ADR-295) — resolvers.shipIntervalSeconds is a key only: unset (the default) writes
+#     nothing, so the pods ship every 300 s as before; set, it is `[telemetry.ship] interval_secs` in the
+#     resolver pods' own file (never the controller's, never in allInOne), and the node's minimum is 10.
+configmap "${scaled[@]}" > "$tmp/cm-ship-default.yaml"
+if grep -q 'interval_secs' "$tmp/cm-ship-default.yaml"; then bad "ship: the default renders interval_secs"; else ok "ship: the default writes no interval (the pods keep their 300 s)"; fi
+configmap "${scaled[@]}" --set resolvers.shipIntervalSeconds=60 > "$tmp/cm-ship-60.yaml"
+cm_file 20-resolver.toml < "$tmp/cm-ship-60.yaml" > "$tmp/ship-resolver.toml"
+if python3 -I -c 'import sys, tomllib; t = tomllib.loads(sys.stdin.read()); assert t["telemetry"]["mode"] == "ship" and t["telemetry"]["ship"]["interval_secs"] == 60 and t["cluster"]["ephemeral"] is True' < "$tmp/ship-resolver.toml"; then
+  ok "ship: shipIntervalSeconds=60 is [telemetry.ship] interval_secs = 60 in 20-resolver.toml, next to mode = ship"
+else
+  bad "ship: 20-resolver.toml: $(cat "$tmp/ship-resolver.toml")"
+fi
+[ "$(grep -c 'interval_secs' "$tmp/cm-ship-60.yaml")" = 1 ] && ok "ship: only 20-resolver.toml says it (not the controller's file, not 00-chart.toml)" || bad "ship: interval_secs appears $(grep -c 'interval_secs' "$tmp/cm-ship-60.yaml") times"
+configmap --set resolvers.shipIntervalSeconds=60 | grep -q interval_secs && bad "ship: allInOne renders an interval" || ok "ship: allInOne renders no interval (it has no resolver pods)"
+configmap "${scaled[@]}" --set resolvers.shipIntervalSeconds=10 | grep -q 'interval_secs = 10$' && ok "ship: 10 is accepted (the node's minimum)" || bad "ship: 10 was not rendered"
+for v in 9 0 -5 lots 60.5; do
+  if out=$(render "${scaled[@]}" --set "resolvers.shipIntervalSeconds=$v" 2>&1); then
+    bad "resolvers.shipIntervalSeconds=$v rendered"
+  elif grep -q 'shipIntervalSeconds' <<<"$out"; then
+    ok "resolvers.shipIntervalSeconds=$v is refused, naming the key"
+  else
+    bad "resolvers.shipIntervalSeconds=$v was refused without naming the key: $out"
+  fi
+done
+
 exit "$fail"

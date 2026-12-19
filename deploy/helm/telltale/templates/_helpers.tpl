@@ -126,6 +126,24 @@ Deployment of 2 or more pods, and not switched off. Decided from the values alon
 {{- define "telltale.pdbNumber" -}}
 {{- if kindIs "string" . }}{{ if hasSuffix "%" . }}{{ . | quote }}{{ else if . }}{{ int . }}{{ end }}{{ else if not (kindIs "invalid" .) }}{{ int . }}{{ end }}
 {{- end }}
+{{/* REQ: OBS-003, OPS-002 (ADR-295) — the value of `[telemetry.qlog] retention_bytes` the chart writes (empty:
+no line). qlog.retentionBytes as given; else, with a volume the chart creates and a plain quantity
+(a whole number, with Ki, Mi, Gi, k, M or G), half of it when that is under the node's 2 GiB default,
+and never under 64 MiB. A quantity with a fraction, an exponent, a leading zero or in terabytes is not
+read: no line, so the node's default stays. int64 sums only (no 32-bit overflow). */}}
+{{- define "telltale.qlogRetentionBytes" -}}
+{{- $q := .Values.qlog | default dict }}
+{{- if $q.retentionBytes }}
+{{- if kindIs "string" $q.retentionBytes }}{{ $q.retentionBytes | quote }}{{ else }}{{ int64 $q.retentionBytes }}{{ end }}
+{{- else if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+{{- $size := .Values.persistence.size | toString }}
+{{- if regexMatch `^[1-9][0-9]{0,8}(Ki|Mi|Gi|k|M|G)?$` $size }}
+{{- $units := dict "" 1 "Ki" 1024 "k" 1000 "Mi" 1048576 "M" 1000000 "Gi" 1073741824 "G" 1000000000 }}
+{{- $half := div (mul (int64 (regexFind `^[0-9]+` $size)) (int64 (get $units (regexReplaceAll `^[0-9]+` $size "")))) 2 }}
+{{- if lt $half (int64 2147483648) }}{{ max $half (int64 67108864) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{/* The controller's in-cluster cluster URL (what resolver pods join). */}}
 {{- define "telltale.clusterURL" -}}
 https://{{ include "telltale.fullname" . }}-cluster.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}

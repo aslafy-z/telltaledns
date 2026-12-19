@@ -61,6 +61,11 @@ resolvers:
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
+  # REQ: CLU-007, OPS-002 (ADR-295) — how often a resolver pod closes its query-log part and ships it
+  # to the controller (`[telemetry.ship] interval_secs`, at least 10). Empty (the default): nothing is
+  # written and the pods use the node default, 300 seconds. A shorter interval loses less when a
+  # pod is replaced, and makes more, smaller parts for the controller to store and sweep.
+  shipIntervalSeconds: ""
   # REQ: FLT-005, CLU-009 (ADR-234) — the resolver pods' site, for groups with
   # `nodes = ["site:<name>"]`; the controller keeps `cluster.site`. Both empty: `cluster.site`.
   # See docs/running/kubernetes.md.
@@ -290,6 +295,18 @@ ingress:
   annotations: {}
   tls:
     secretName: ""
+
+# REQ: OBS-003, OPS-002 (ADR-295) — the query log shares the volume with lists, snapshots, rollups
+# and state.db. Empty (the default): the chart caps `[telemetry.qlog] retention_bytes` at half of
+# `persistence.size` when that is under the node's default of 2 GiB (never under 64 MiB), so a
+# 2Gi volume gets 1 GiB; a volume of 4Gi or more, an `existingClaim` (its size is unknown to the
+# chart) and `persistence.enabled: false` get no line. Or set a size ("512MiB", or bytes) to
+# write that. A `[telemetry.qlog]` in `config` wins. The cap bounds each directory of the
+# query log (the node's own, and one per resolver pod that ships its log), not their sum: with
+# resolver pods, size the volume for the controller's own log plus a share per pod. The upgrade
+# note: a 2Gi to under 4Gi volume holding more than the new cap loses its oldest segments once.
+qlog:
+  retentionBytes: ""
 
 persistence:
   # Filter snapshots, downloaded lists, the query log, rollups, users (state.db).
