@@ -473,7 +473,8 @@ msg_zh_hans() {
     err_not_ready) printf '%s' '服务未能就绪（journalctl -u telltale）' ;;
     footer_web) printf '  Web 界面：    http://%s:8053/' "$2" ;;
     footer_first) printf '  第一个管理员：%s' "$2" ;;
-    footer_http) printf '  注意：        Web 界面和 API 默认使用明文 HTTP。在可信网络之外使用之前，请先启用 HTTPS：' ;;
+    # footer_http, footer_http_how: a draft, not yet read by a reader of Chinese.
+    footer_http)printf '  注意：        Web 界面和 API 默认使用明文 HTTP。在可信网络之外使用之前，请先启用 HTTPS：' ;;
     footer_http_how) printf '                在 /etc/telltale/telltale.toml 的 [api] 下加入  tls = { self_signed = true }  然后执行：sudo systemctl restart telltale' ;;
     footer_test) printf '  测试：        dig @%s example.com' "$2" ;;
     footer_updates) printf '  更新：        %s' "$2" ;;

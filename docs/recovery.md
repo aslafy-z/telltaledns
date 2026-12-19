@@ -24,6 +24,6 @@ Not yet written up, because it has not been tried: the order in which to roll ba
 - **The admin password is lost:** "Lost the admin password" in [Users, roles and sign-in](running/users-and-sign-in.md).
 - **The first admin was never created:** the first-admin step is at the top of [Users, roles and sign-in](running/users-and-sign-in.md).
 - **A node refuses its configuration at start:** `telltale config check <file>` checks a file without starting anything.
-- **You want the machine to resolve names without TelltaleDNS:** uninstalling restores the system resolver ([Raspberry Pi and Linux](running.md#raspberry-pi-and-linux)).
+- **You want the machine to resolve names without TelltaleDNS:** uninstalling asks to give back the system resolver's stub listener if the install turned it off ([Raspberry Pi and Linux](running.md#raspberry-pi-and-linux)).
 - **A new machine:** [restore from a backup](running.md#backups-and-moving-to-a-new-machine).
-- **You need help:** [the support package](running.md#support-package) holds what a maintainer needs and nothing that identifies you.
+- **You need help:** [the support package](running.md#support-package) holds what a maintainer needs; use **Preview what it holds** to see every file before you share it.
