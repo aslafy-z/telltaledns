@@ -231,7 +231,7 @@ upstream_group = "lan"</code></pre>
 
     <dt id="q-primarydown">What happens if the primary, or my Kubernetes cluster, goes down?</dt>
     <dd>
-      <p>DNS keeps working. Every other node keeps answering from the last configuration it received, even after a restart. What pauses is changing the configuration. Promote another eligible node from the Cluster page or with <code>telltale cluster promote</code>, or use automatic failover with a third voter such as a small witness node.</p>
+      <p>DNS keeps working. Every other persistent node (a Raspberry Pi, a replica with its own volume) keeps answering from the last configuration it received, even after a restart. A resolver pod in Kubernetes has no volume: it keeps answering while it runs, and a new or restarted pod needs the controller to become ready. What pauses is changing the configuration. Promote another eligible node from the Cluster page or with <code>telltale cluster promote</code>, or use automatic failover with a third voter such as a small witness node.</p>
       <p>If the configuration comes from Git, a node that isn't Git-managed can only be promoted as an <em>emergency</em> primary, which keeps the cluster on its last version until a Git-managed node is back. Manual promotion is the predictable choice there.</p>
     </dd>
 
