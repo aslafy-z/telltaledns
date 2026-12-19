@@ -17531,7 +17531,8 @@
           "update_in_progress",
           "update_failed_recently",
           "client_id_given",
-          "client_id_device_unsupported"
+          "client_id_device_unsupported",
+          "storage_unwritable"
         ]
       },
       "Coded": {
