@@ -2661,18 +2661,13 @@ mode = "ship"
   link. Once the target has checked and stored the whole file, the node deletes its copy.
 - The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`. Its query-log search
   includes them, and each row shows the node it came from.
-- Shipped logs expire. About two minutes after it starts, and then every hour, the target
-  removes shipped parts older than `retention_days`, including those of a node that is gone for
-  good (a resolver pod that was replaced), and the folders they leave empty. `retention_bytes`
-  bounds all shipped logs together (oldest first, across senders, down to 90% of it), separately
-  from the target's own query log, which keeps its own limit; a target that passes the limit
-  sweeps again early, at most once a minute. A `retention_bytes` of `0` means no byte limit for
-  shipped logs (only `retention_days` applies; the log says so at every sweep). The first sweep
-  after an upgrade can remove a lot, and says how much in the log (`shipped query logs: swept`);
-  raise `retention_days` first, or take a `telltale backup --include-qlog`, if you want to keep
-  more. A part that arrives is never replaced by a different file of the same name: it is kept
-  next to the first. Keep `interval_secs` at 60 or more (not below 60 on a Pi or an SD card):
-  every part is a file the target keeps for the whole retention.
+- Shipped logs expire: about two minutes after start and then hourly, the target removes parts
+  older than `retention_days` (also those of a node that is gone for good) and, oldest first
+  across all senders, whatever is over `retention_bytes`, which counts them apart from its own
+  log (`0`: no byte limit for them). The first sweep after an upgrade can remove a lot and logs
+  how much; to keep more, raise `retention_days` or run `telltale backup --include-qlog` first. A
+  different part that arrives under a delivered part's name is kept beside it, up to 64 times.
+  Keep `interval_secs` at 60 or more.
 - A query-log search scoped to one node (`scope=node:<name or ID>`, or `node:local`) reads that
   node's rows wherever they are: its buffer on the node, and what it delivered on the node that
   keeps it (every other node is asked for what the node delivered to it; a node too old to know
@@ -2684,17 +2679,10 @@ mode = "ship"
   target. So cluster-wide searches never count a row twice, and recent rows are searchable
   from the sender through the cluster until they're delivered.
 - If the target is down, files wait in the buffer and go out when it's back; beyond
-  `buffer_bytes` the oldest are dropped. A part larger than 256 MiB is never sent (it is kept
-  for the buffer's limit, and the log says so once); the parts behind it still go. Metrics:
-  `telltale_qlog_ship_pending_segments`, `telltale_qlog_ship_errors_total`,
-  `telltale_qlog_ship_oldest_pending_age_seconds` (how long the oldest part has waited), and on
-  the target `telltale_qlog_received_segments_total`, `telltale_qlog_received_bytes` (held, as of
-  the last sweep), `telltale_qlog_received_removed_segments_total{reason}` and
-  `telltale_qlog_received_removed_bytes_total{reason}` (`expired` or `budget`),
-  `telltale_qlog_received_last_sweep_timestamp_seconds`, and
-  `telltale_qlog_received_dropped_total{reason}` (parts acknowledged and dropped because their
-  hour is past retention, or more than a day ahead of this node's clock: if `ahead` grows, check
-  the clocks).
+  `buffer_bytes` the oldest are dropped. A part over 256 MiB is never sent (logged once); the
+  parts behind it still go. Metrics: `telltale_qlog_ship_pending_segments`,
+  `telltale_qlog_ship_errors_total`, and on the target `telltale_qlog_received_segments_total`;
+  the others of the shipping and sweep are in [monitoring](running/monitoring.md).
 - Dashboard counts go too: every `interval_secs` (at most a minute) the node sends its last
   30 minutes of per-minute counts to the target, which keeps them for 7 days. While the node
   answers, the dashboard uses its own numbers; once it's gone (a Kubernetes resolver pod
