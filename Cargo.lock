@@ -3788,6 +3788,7 @@ dependencies = [
  "telltale-telemetry",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "xxhash-rust",
  "zstd",
 ]
