@@ -250,6 +250,9 @@ jobs:
       # REQ: OPS-005, OPS-002 (ADR-280) — `configSource` writes [cluster] config_source only when set.
       - name: Configuration source
         run: bash deploy/helm/config-source-test.sh
+      # REQ: OPS-002, UPS-004, UPS-007 (ADR-295) — default upstreams, install notes, query-log cap.
+      - name: Chart first hour (default upstreams, notes)
+        run: bash deploy/helm/first-hour-test.sh
       # REQ: OBS-016 — the standalone SLO rules file is rendered from the chart.
       - name: Standalone SLO rules are current
         # Its own virtualenv: chart-testing-action 2.9 leaves one active that has no pip.

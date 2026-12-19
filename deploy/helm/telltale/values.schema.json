@@ -21,6 +21,20 @@
     "config": {
       "type": "string"
     },
+    "defaultUpstreams": {
+      "type": "object",
+      "description": "REQ: UPS-004, OPS-002 (ADR-295) — the installer's default upstream set, added when config names no upstream or upstream group.",
+      "properties": {
+        "set": {
+          "description": "cloudflare-quad9-tls (DNS over TLS), cloudflare-quad9-plain (plain DNS, for networks that block port 853), or empty for none.",
+          "enum": [
+            "",
+            "cloudflare-quad9-tls",
+            "cloudflare-quad9-plain"
+          ]
+        }
+      }
+    },
     "configSource": {
       "type": "string",
       "description": "REQ: OPS-005, OPS-002 (ADR-280) — [cluster] config_source for every pod: file or gitops. Empty (the default) writes nothing.",

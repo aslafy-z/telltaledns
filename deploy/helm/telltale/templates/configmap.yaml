@@ -87,6 +87,13 @@ data:
   # From values.config (later files override earlier ones).
   10-values.toml: |
     {{- .Values.config | nindent 4 }}
+    {{- with include "telltale.defaultUpstreams" . }}
+
+    # REQ: UPS-004, OPS-002 (ADR-295) — set by the chart (defaultUpstreams.set): `config` names no
+    # upstream, so names this release does not answer itself go to the installer's default set. In
+    # this file, so the Kubernetes entries below add to it. Opt out with defaultUpstreams.set: "".
+    {{- . | nindent 4 }}
+    {{- end }}
     {{- with .Values.kubernetes }}
     {{- if .enabled }}
     {{- $zones := list .clusterDomain }}

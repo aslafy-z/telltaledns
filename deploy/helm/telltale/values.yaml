@@ -105,6 +105,22 @@ config: |
   [node]
   # workers = 0  # auto: CPU limit or cores
 
+# REQ: UPS-004, OPS-002 (ADR-295) — answers for names on the internet from the first start, as a native
+# install has them. When `config` has no `[[upstream]]` and no `[[upstream_group]]` of its own, the chart
+# adds the installer's default set to the same file, after `config`: the entries that
+# presets/upstreams.toml calls `cloudflare-quad9-tls` (`cloudflare` and `quad9`, group `default`,
+# whichever answers faster). A `config` that names an upstream or a group renders as it always did.
+# Names this release does not answer itself, block or find in its cache then go from its address to
+# Cloudflare and Quad9, which see them under their own privacy terms; the transport is encrypted, so the
+# network between cannot read them. An upstream or group of the same name made in the web UI overrides
+# the file's, and upstreams made there under other names work as before (these two then show as extra
+# "config file" upstreams). Needs outbound TCP 853.
+#   cloudflare-quad9-tls    DNS over TLS on port 853 (the installer's choice 1)
+#   cloudflare-quad9-plain  plain DNS on port 53, for networks that block port 853 (its choice 7)
+#   ""                      none: with no upstream, a name that is not local, blocked or cached is refused
+defaultUpstreams:
+  set: cloudflare-quad9-tls
+
 # REQ: OPS-005, OPS-002 (ADR-280) — how the pods say their configuration is managed: `file` or
 # `gitops`, written as `[cluster] config_source` in the chart's own settings file, so every pod says
 # it. With `gitops` (Argo CD or Flux), a change made in the web UI or the API shows the TOML to add

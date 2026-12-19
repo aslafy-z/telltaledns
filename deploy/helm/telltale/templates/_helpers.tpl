@@ -98,6 +98,24 @@ dnsConfig:
 dnsPolicy: ClusterFirstWithHostNet
 {{- end }}
 {{- end }}
+{{/* REQ: UPS-004, OPS-002 (ADR-295) — the default upstream set the chart adds (empty: none). */}}
+{{- define "telltale.defaultUpstreamSet" -}}
+{{- $d := .Values.defaultUpstreams | default dict }}
+{{- $d.set | default "" }}
+{{- end }}
+{{/* `config` has an upstream or an upstream group of its own: an array table (`[[upstream]]`, also
+spaced or indented) or an inline array (`upstream = [`). Not a route's `upstream_group = "x"`
+(a string), and not a comment. */}}
+{{- define "telltale.configNamesUpstream" -}}
+{{- if regexMatch `(?m)^[ \t]*(\[\[[ \t]*upstream(_group)?[ \t]*\]\]|upstream(_group)?[ \t]*=[ \t]*\[)` (.Values.config | toString) }}true{{ end }}
+{{- end }}
+{{/* The default set's TOML text, when it applies (no trailing newline); empty otherwise. */}}
+{{- define "telltale.defaultUpstreams" -}}
+{{- $set := include "telltale.defaultUpstreamSet" . }}
+{{- if and $set (not (include "telltale.configNamesUpstream" .)) }}
+{{- .Files.Get (printf "files/upstreams/%s.toml" $set) | trimSuffix "\n" }}
+{{- end }}
+{{- end }}
 {{/* The controller's in-cluster cluster URL (what resolver pods join). */}}
 {{- define "telltale.clusterURL" -}}
 https://{{ include "telltale.fullname" . }}-cluster.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}

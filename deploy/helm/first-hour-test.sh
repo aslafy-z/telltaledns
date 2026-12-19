@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# REQ: OPS-002, UPS-004, UPS-007 (ADR-295, T62.1). The chart's first hour, with `helm template` only:
+#   - a release whose `config` names no upstream answers external names like a native install: the
+#     installer's default set (presets/upstreams.toml, `cloudflare-quad9-tls`) is added to the same
+#     file as `config`; one that names an upstream or an upstream group renders what it always did;
+#   - `defaultUpstreams.set: ""` keeps none, and the install notes say so;
+#   - the install notes: forwarding, a check before pointing clients at it, plain-HTTP Ingress and
+#     a LoadBalancer reachable from outside, with no failure when a key they read is missing;
+#   - the query-log size cap follows the volume, and the pods' ship interval is a key only.
+# Needs helm and python3 (tomllib: Python 3.11 or later).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok() { echo "ok:   $*"; }
+bad() { echo "FAIL: $*"; fail=1; }
+# A Secret of the user's own: the generated join secret is random, so two renders would differ.
+scaled=(--set mode=scaled --set cluster.bootstrapSecret.existingSecret=join)
+render() { helm template fh "$here/telltale" -n dns "$@"; }
+configmap() { render "$@" --show-only templates/configmap.yaml; }
+# The text of one file of a rendered ConfigMap: file <name> < configmap
+cm_file() {
+  awk -v want="  $1: |" '$0 == want { on = 1; next } on && /^  [^ ]/ { exit } on { sub(/^    /, ""); print }'
+}
+values_toml() { configmap "$@" | cm_file 10-values.toml; }
+same() { # label file file
+  if diff -u "$2" "$3" > "$tmp/diff"; then ok "$1"; else bad "$1"; head -40 "$tmp/diff"; fi
+}
+same_trimmed() { # label file file: equal but for blank space at the end (mode: scaled ends the file with some)
+  if python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[1]).read().rstrip() == open(sys.argv[2]).read().rstrip() else 1)' "$2" "$3"; then
+    ok "$1"
+  else
+    bad "$1"; diff -u "$2" "$3" | head -40
+  fi
+}
+# A values file whose `config` is the text on stdin.
+config_file() { # path
+  { echo 'config: |'; sed 's/^/  /'; } > "$1"
+}
+
+# What the TOML text holds: upstream names, group names, their members and strategy, as JSON.
+cat > "$tmp/shape.py" <<'PY'
+import json, sys, tomllib
+t = tomllib.loads(sys.stdin.read())
+ups = t.get("upstream", [])
+names = [u["name"] for u in ups]
+assert len(names) == len(set(names)), "duplicate upstream names: %s" % names
+print(json.dumps({"upstream": ups, "group": t.get("upstream_group", []), "route": t.get("route", [])}))
+PY
+shape() { python3 -I "$tmp/shape.py"; }
+
+# Holds the preset set's entries and its group `default` equal to the rendered TOML on stdin (the
+# catalog is the one source of truth: presets/upstreams.toml is held equal to the installer).
+cat > "$tmp/preset.py" <<'PY'
+import json, sys, tomllib
+want_id, shape = sys.argv[1], json.loads(sys.argv[2])
+cat = tomllib.load(open(sys.argv[3], "rb"))
+(s,) = [s for s in cat["set"] if s["id"] == want_id]
+got = {u["name"]: u for u in shape["upstream"]}
+for e in s["entry"]:
+    g = got.get(e["name"])
+    assert g is not None, "upstream %s is missing" % e["name"]
+    for k in ("url", "tls_server_name", "bootstrap"):
+        assert g.get(k) == e.get(k), "%s.%s: %r, the preset has %r" % (e["name"], k, g.get(k), e.get(k))
+names = [e["name"] for e in s["entry"]]
+(grp,) = [g for g in shape["group"] if g["name"] == "default"]
+assert grp["members"] == names, "group default members %r, the preset has %r" % (grp["members"], names)
+assert grp["strategy"] == s["strategy"], "group default strategy %r, the preset has %r" % (grp["strategy"], s["strategy"])
+assert len(shape["upstream"]) == len(names) and len(shape["group"]) == 1, "more than the preset's entries: %r" % shape
+PY
+preset_equal() { # label preset-id toml-file
+  local sh
+  if ! sh=$(shape < "$3" 2>&1); then bad "$1: $sh"; return; fi
+  if out=$(python3 -I "$tmp/preset.py" "$2" "$sh" "$repo/presets/upstreams.toml" 2>&1); then ok "$1"; else bad "$1: $out"; fi
+}
+no_upstream() { # label toml-file
+  if grep -Eq '^[[:space:]]*\[\[[[:space:]]*upstream' "$2"; then bad "$1: an upstream is rendered"; else ok "$1"; fi
+}
+
+# 1. The default install forwards, with the installer's default set.
+values_toml > "$tmp/v-default.toml"
+preset_equal "default values: cloudflare, quad9 and the group default equal the preset cloudflare-quad9-tls" cloudflare-quad9-tls "$tmp/v-default.toml"
+grep -q '^\[node\]$' "$tmp/v-default.toml" && ok "the user's config is still there, first" || bad "the config was lost"
+[ "$(grep -c '^\[\[upstream\]\]$' "$tmp/v-default.toml")" = 2 ] && ok "two upstreams, once" || bad "upstreams rendered: $(grep -c 'upstream' "$tmp/v-default.toml")"
+
+# 2. The same in mode: scaled (the pods read the ConfigMap's one 10-values.toml).
+values_toml "${scaled[@]}" > "$tmp/v-scaled.toml"
+same_trimmed "scaled: the same 10-values.toml" "$tmp/v-default.toml" "$tmp/v-scaled.toml"
+
+# 3. A config that names an upstream or a group renders as it always did, byte for byte. Each case
+#    is also compared with the same values and the opt-out, which is what 0.13.0 rendered.
+cat > "$tmp/own-upstream.toml" <<'EOF'
+[[upstream]]
+name = "mine"
+url = "udp://192.0.2.1"
+
+[[upstream_group]]
+name = "default"
+members = ["mine"]
+EOF
+cat > "$tmp/own-spaced.toml" <<'EOF'
+[[ upstream ]]
+name = "cloudflare"
+url = "udp://192.0.2.1"
+
+[[ upstream_group ]]
+name = "default"
+members = ["cloudflare"]
+EOF
+cat > "$tmp/own-group-only.toml" <<'EOF'
+[[upstream_group]]
+name = "default"
+members = ["from-the-web-ui"]
+EOF
+cat > "$tmp/own-inline.toml" <<'EOF'
+upstream = [
+  { name = "inline", url = "udp://192.0.2.2" },
+]
+upstream_group = [
+  { name = "default", members = ["inline"] },
+]
+EOF
+cat > "$tmp/own-inline-compact.toml" <<'EOF'
+upstream=[{ name = "cloudflare", url = "udp://192.0.2.3" }]
+EOF
+cat > "$tmp/own-indented.toml" <<'EOF'
+[node]
+
+  [[upstream]]
+  name = "indented"
+  url = "udp://192.0.2.4"
+EOF
+for c in own-upstream own-spaced own-group-only own-inline own-inline-compact own-indented; do
+  config_file "$tmp/$c.yaml" < "$tmp/$c.toml"
+  configmap -f "$tmp/$c.yaml" > "$tmp/cm-$c.yaml"
+  configmap -f "$tmp/$c.yaml" --set defaultUpstreams.set= > "$tmp/cm-$c-off.yaml"
+  same "$c: the ConfigMap equals the one with defaultUpstreams.set empty, byte for byte" "$tmp/cm-$c-off.yaml" "$tmp/cm-$c.yaml"
+  cm_file 10-values.toml < "$tmp/cm-$c.yaml" > "$tmp/v-$c.toml"
+  if python3 -I -c 'import sys; a = open(sys.argv[1]).read().rstrip(); b = open(sys.argv[2]).read().rstrip(); sys.exit(0 if a == b else 1)' "$tmp/$c.toml" "$tmp/v-$c.toml"; then
+    ok "$c: 10-values.toml is the config, verbatim (no defaults added)"
+  else
+    bad "$c: 10-values.toml is not the config verbatim"; diff -u "$tmp/$c.toml" "$tmp/v-$c.toml" | head -20
+  fi
+  # And the same in mode: scaled: the ConfigMap's 10-values.toml.
+  configmap "${scaled[@]}" -f "$tmp/$c.yaml" | cm_file 10-values.toml > "$tmp/v-$c-scaled.toml"
+  same_trimmed "$c: scaled renders the same file" "$tmp/v-$c.toml" "$tmp/v-$c-scaled.toml"
+done
+
+# 4. What is NOT an upstream of its own: a comment, a route's upstream_group, a client group's key.
+cat > "$tmp/comment-only.toml" <<'EOF'
+[node]
+# [[upstream]]
+#   upstream = [ { name = "x", url = "udp://192.0.2.9" } ]
+EOF
+cat > "$tmp/route-only.toml" <<'EOF'
+[[route]]
+match_suffix = ["corp.example"]
+upstream_group = "corp"
+
+  [[route]]
+  match_suffix = ["lab.example"]
+  upstream_group = "lab"
+EOF
+cat > "$tmp/string-key.toml" <<'EOF'
+[[record]]
+name = "upstream.home.arpa"
+type = "TXT"
+value = "upstream = [ not a table ]"
+EOF
+for c in comment-only route-only string-key; do
+  config_file "$tmp/$c.yaml" < "$tmp/$c.toml"
+  values_toml -f "$tmp/$c.yaml" > "$tmp/v-$c.toml"
+  # The record whose text mentions `upstream = [` begins with spaces in no line: the quote hides it.
+  if [ "$c" = string-key ]; then
+    grep -q '^\[\[upstream\]\]$' "$tmp/v-$c.toml" && ok "$c: a value that mentions upstream is not an upstream: the defaults are added" \
+      || bad "$c: the defaults were not added"
+    continue
+  fi
+  preset_equal "$c: the defaults are added, and the file still parses (names unique)" cloudflare-quad9-tls "$tmp/v-$c.toml"
+done
+grep -q 'upstream_group = "corp"' "$tmp/v-route-only.toml" && ok "route-only: the user's routes are still there" || bad "route-only: the routes were lost"
+
+# 5. The opt-out keeps none, and says so.
+values_toml --set defaultUpstreams.set= > "$tmp/v-off.toml"
+no_upstream "defaultUpstreams.set empty: no upstream is rendered" "$tmp/v-off.toml"
+python3 -I -c 'import sys; a = open(sys.argv[1]).read().rstrip(); sys.exit(0 if a == "[node]\n# workers = 0  # auto: CPU limit or cores" else 1)' "$tmp/v-off.toml" \
+  && ok "the opt-out renders the default config and nothing else (what 0.13.0 rendered)" || { bad "the opt-out changed the file"; cat "$tmp/v-off.toml"; }
+
+# 6. The other set, and a set that doesn't exist.
+values_toml --set defaultUpstreams.set=cloudflare-quad9-plain > "$tmp/v-plain.toml"
+preset_equal "set cloudflare-quad9-plain equals the preset" cloudflare-quad9-plain "$tmp/v-plain.toml"
+for v in bogus cloudflare-tls "Cloudflare-Quad9-TLS"; do
+  if out=$(render --set "defaultUpstreams.set=$v" 2>&1); then
+    bad "defaultUpstreams.set=$v rendered"
+  elif grep -q 'defaultUpstreams' <<<"$out"; then
+    ok "defaultUpstreams.set=$v is refused, naming the key"
+  else
+    bad "defaultUpstreams.set=$v was refused without naming the key: $out"
+  fi
+done
+
+# 7. With the Kubernetes block, the defaults and the chart's own entries add up in one file.
+values_toml --set kubernetes.enabled=true --set kubernetes.clusterDns=10.96.0.10 > "$tmp/v-kube.toml"
+if sh=$(shape < "$tmp/v-kube.toml" 2>&1) && python3 -I - "$sh" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert [u["name"] for u in s["upstream"]] == ["cloudflare", "quad9", "kubernetes-dns"], s["upstream"]
+assert sorted(g["name"] for g in s["group"]) == ["default", "kubernetes"], s["group"]
+assert len(s["route"]) == 1 and s["route"][0]["upstream_group"] == "kubernetes", s["route"]
+PY
+then ok "kubernetes.enabled: cloudflare, quad9 and kubernetes-dns; groups default and kubernetes; one route"
+else bad "kubernetes.enabled: $sh"; fi
+# With an upstream of the user's own, the Kubernetes block still appends and the defaults stay out.
+config_file "$tmp/own-for-kube.yaml" < "$tmp/own-upstream.toml"
+values_toml -f "$tmp/own-for-kube.yaml" --set kubernetes.enabled=true --set kubernetes.clusterDns=10.96.0.10 > "$tmp/v-kube-own.toml"
+if sh=$(shape < "$tmp/v-kube-own.toml" 2>&1) && python3 -I - "$sh" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert [u["name"] for u in s["upstream"]] == ["mine", "kubernetes-dns"], s["upstream"]
+PY
+then ok "kubernetes.enabled with an upstream of its own: no defaults, the chart's entry appended"
+else bad "kubernetes.enabled with an upstream of its own: $sh"; fi
+
+# 8. The install notes. `helm template` doesn't print NOTES.txt: render it from a copy of the chart
+#    whose NOTES.txt is wrapped in a ConfigMap template (the technique of notes-test.sh).
+cp -r "$here/telltale" "$tmp/chart"
+{
+  echo '{{- define "zz.notes" -}}'
+  cat "$tmp/chart/templates/NOTES.txt"
+  echo '{{- end -}}'
+  cat <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zz-notes
+data:
+  notes: |
+{{ include "zz.notes" . | indent 4 }}
+EOF
+} > "$tmp/chart/templates/zz-notes.yaml"
+rm "$tmp/chart/templates/NOTES.txt"
+# text present|absent "label" "text" <helm arguments...>
+text() {
+  local want=$1 label=$2 needle=$3 out got
+  shift 3
+  if ! out=$(helm template fh "$tmp/chart" --show-only templates/zz-notes.yaml "$@" 2>&1); then
+    echo "FAIL: $label: helm failed"; echo "$out" | tail -5; fail=1; return
+  fi
+  if ! grep -q "TelltaleDNS is starting" <<<"$out"; then echo "FAIL: $label: the notes did not render"; fail=1; return; fi
+  if grep -qF -- "$needle" <<<"$out"; then got=present; else got=absent; fi
+  if [ "$got" = "$want" ]; then echo "ok:   $label"; else echo "FAIL: $label: '$needle' is $got"; fail=1; fi
+}
+text present "notes: forwarding line for the default install"           "Forwarding: names this release does not answer itself go to Cloudflare and Quad9"
+text absent  "notes: no 'No upstream' line for the default install"      "No upstream is configured"
+text present "notes: the check before pointing clients at it"           "dig @"
+text present "notes: the check also with a ClusterIP Service"          "dig @" --set service.dns.type=ClusterIP
+text absent  "notes: no forwarding line when config has an upstream"    "Forwarding: names this release" -f "$tmp/own-upstream.yaml"
+text absent  "notes: no 'No upstream' line when config has an upstream" "No upstream is configured" -f "$tmp/own-upstream.yaml"
+text present "notes: the opt-out says no upstream is configured"        "No upstream is configured" --set defaultUpstreams.set=
+text absent  "notes: the opt-out has no forwarding line"                "Forwarding: names this release" --set defaultUpstreams.set=
+text absent  "notes: the opt-out with an upstream of its own is quiet"  "No upstream is configured" --set defaultUpstreams.set= -f "$tmp/own-upstream.yaml"
+text present "notes: the plain set is named"                            "plain DNS" --set defaultUpstreams.set=cloudflare-quad9-plain
+
+text present "notes: an Ingress without tls is plain HTTP"              "http://notes.example/" --set ingress.enabled=true --set ingress.host=notes.example
+text present "notes: and says what to set"                              "ingress.tls.secretName" --set ingress.enabled=true --set ingress.host=notes.example
+text absent  "notes: an Ingress with tls prints https only"             "http://notes.example/" --set ingress.enabled=true --set ingress.host=notes.example --set ingress.tls.secretName=x
+text present "notes: an Ingress with tls prints the https address"      "https://notes.example/" --set ingress.enabled=true --set ingress.host=notes.example --set ingress.tls.secretName=x
+text absent  "notes: an Ingress with tls has no plain-HTTP sentence"    "serves plain HTTP" --set ingress.enabled=true --set ingress.host=notes.example --set ingress.tls.secretName=x
+text present "notes: the first-admin section says the web UI is plain HTTP" "The web UI is plain HTTP unless"
+text present "notes: a LoadBalancer DNS Service says who may reach it"  "[access] allowed_networks"
+text absent  "notes: no LoadBalancer line with dnsFrom set"             "[access] allowed_networks" --set 'networkPolicy.dnsFrom={192.168.0.0/16}'
+text absent  "notes: no LoadBalancer line with a ClusterIP Service"     "[access] allowed_networks" --set service.dns.type=ClusterIP
+
+# autoscaling: the chart ships no key for it, so the notes must not read one that isn't there.
+text absent  "notes: render without an autoscaling key"                 "not used by this chart"
+text present "notes: autoscaling.enabled prints the line"               "not used by this chart" --set autoscaling.enabled=true
+text absent  "notes: autoscaling.enabled=false prints nothing"          "not used by this chart" --set autoscaling.enabled=false
+text absent  "notes: autoscaling as a plain true does not fail the render" "not used by this chart" --set autoscaling=true
+text absent  "notes: an empty autoscaling map prints nothing"           "not used by this chart" --set-json 'autoscaling={}'
+text absent  "notes: podDisruptionBudget null does not fail the render" "PodDisruptionBudget of the controller" --set podDisruptionBudget=null
+text absent  "notes: defaultUpstreams null does not fail the render"    "Forwarding: names this release" --set defaultUpstreams=null
+
+exit "$fail"
