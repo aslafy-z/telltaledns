@@ -131,4 +131,6 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(SegmentId, PathBuf)>> {
 }
 
 #[cfg(test)]
+mod sweep_tests;
+#[cfg(test)]
 mod tests;
