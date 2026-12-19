@@ -85,6 +85,8 @@ less install.sh                     # read before running as root
 sudo sh install.sh                  # the latest release; --edge: builds from main
 sudo -u telltale /usr/local/bin/telltale auth setup-token -c /etc/telltale/telltale.toml
 ```
+The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS: `[api] tls = { self_signed = true }`.
+
 **Guided setup.** Run in a terminal on a new machine, the installer asks one question first: press Enter for the recommended settings (the starter config: encrypted upstreams, one balanced blocklist, a 7-day query log), or choose **Walk me through the options**. Each step shows its default in `[brackets]`; Enter or `skip` keeps it:
 1. **Builds:** releases or edge.
 2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS as plain DNS, which is how its provider documents the free service, and DNSPod encrypted; whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.

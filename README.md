@@ -67,6 +67,8 @@ curl -fsSLO https://raw.githubusercontent.com/paimonsoror/telltaledns/main/deplo
 docker compose up -d
 docker compose exec telltale telltale auth setup-token     # then open http://<host>:8053/
 ```
+The web UI and API use plain HTTP by default. Before using them beyond a network you trust, turn on HTTPS with `[api] tls = { self_signed = true }` (see [Users, roles and sign-in](docs/running/users-and-sign-in.md), "HTTPS without a proxy").
+
 Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. On Ubuntu, systemd-resolved holds the port, and the container then stops at start with "Address in use" and Docker restarts it in a loop. To run beside it, uncomment the `[[listen]]` example in `telltale.toml` and put in this machine's own address ("Port 53 already in use" in [`docs/running.md`](docs/running.md#raspberry-pi-and-linux)).
 
 Kubernetes (Helm) is covered in [`docs/running/kubernetes.md`](docs/running/kubernetes.md); clustering, and moving from Pi-hole or Technitium, in [`docs/running.md`](docs/running.md).
