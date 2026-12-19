@@ -183,7 +183,7 @@ test('obs_010 guided SIEM presets, dynamic fields, and save payload', async ({ p
   }));
 
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=audit');
   const card = page.getByTestId('editor-telemetry_sink');
   await expect(card).toBeVisible();
   await card.getByRole('button', { name: 'Add log sink', exact: true }).click();
@@ -288,7 +288,7 @@ test('obs_010 live delivery health, Send test, and host-path file-only guardrail
   });
 
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=audit');
   const card = page.getByTestId('editor-telemetry_sink');
   await expect(card.getByTestId('entry-row')).toHaveCount(3);
 
@@ -324,7 +324,7 @@ test('ops_005 cluster GitOps locks log sink mutations while keeping Send test', 
   await page.route('**/api/v1/system/sinks', (r) => r.fulfill({ json: { items: [], missingNodes: [] } }));
 
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=audit');
   const card = page.getByTestId('editor-telemetry_sink');
   await expect(card.getByTestId('gitops-notice')).toBeVisible();
   await expect(card.getByRole('button', { name: 'Add log sink', exact: true })).toHaveCount(0);
@@ -350,7 +350,7 @@ test('ops_005 node-level GitOps warns in drawer and shows KeepInGit after Apply'
     keepInGit: s.dry ? null : '[[telemetry.sink]]\nname = "stdout-jsonl"\ntype = "stdout"\n',
   }));
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=audit');
   const card = page.getByTestId('editor-telemetry_sink');
   await card.getByRole('button', { name: 'Add log sink', exact: true }).click();
   const drawer = page.getByRole('dialog');
@@ -386,6 +386,10 @@ test('api_002 operator does not see or fetch external log sinks', async ({ page 
     }),
   );
   await page.goto('/');
+  // The tab is an admin's: its address opens the first tab, and nothing is asked for the card.
+  await page.goto('/#/settings?tab=audit');
+  await expect(page.getByRole('tab', { name: 'Account' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('editor-telemetry_sink')).toHaveCount(0);
   await page.goto('/#/settings?tab=system');
   await expect(page.getByTestId('editor-listen_interfaces')).toBeVisible();
   await expect(page.getByTestId('editor-telemetry_sink')).toHaveCount(0);
@@ -410,7 +414,7 @@ test('obs_010 mTLS client cert, key, and SNI fields appear in Advanced mode and 
   }));
 
   await signIn(page);
-  await page.goto('/#/settings?tab=system');
+  await page.goto('/#/settings?tab=audit');
   const card = page.getByTestId('editor-telemetry_sink');
   await card.getByRole('button', { name: 'Add log sink', exact: true }).click();
   const drawer = page.getByRole('dialog');
@@ -452,7 +456,7 @@ test('obs_010 editing a sink that has a hidden client key saves a change to anot
   });
   expect(made.status(), await made.text()).toBe(200);
   try {
-    await page.goto('/#/settings?tab=system');
+    await page.goto('/#/settings?tab=audit');
     const card = page.getByTestId('editor-telemetry_sink');
     const row = card.getByTestId('entry-row').filter({ hasText: name });
     await row.getByRole('button', { name: 'Edit', exact: true }).click();

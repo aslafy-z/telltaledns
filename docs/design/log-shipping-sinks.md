@@ -219,8 +219,8 @@ Following `crates/telltale-config/src/alert_fields.rs` (`ADR-156`, `ADR-179`, `A
 
 - `ManagedKind::TelemetrySink` integrates automatically into `state.db`, `GET /api/v1/settings/diff` (`ADR-287`), settings export/import (`ADR-268`), `telltale ctl config-diff`, and OpenAPI (`docs/api/openapi.json`).
 
-### 5.5 Web UI Placement & UX (`Settings → System`)
-- **Location:** **Settings → System** (admin-only card: **External log shipping & SIEM**, beside existing system cards; lazy-loaded component if needed to stay well within the 425 KiB gzipped core UI cap of `ADR-283`).
+### 5.5 Web UI Placement & UX (`Settings → Audit & logs`)
+- **Location:** **Settings → Audit & logs** (admin-only card: **External log shipping & SIEM**, under the audit log; it sat on the System tab until M61; lazy-loaded component if needed to stay well within the 425 KiB gzipped core UI cap of `ADR-283`).
 - **Built on `ConfigEditor` (`ADR-284`):**
   - Uses `kind="telemetry_sink"`, `path="telemetry/sinks"`, `role="admin"`.
   - Automatically renders `GitopsNotice.svelte`:

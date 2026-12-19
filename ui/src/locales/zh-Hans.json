@@ -2394,6 +2394,7 @@
     ["Ask for a code from an authenticator app when signing in, on top of the password.","登录时在密码之外，再要求验证器应用提供的验证码。"],
     ["Asked","询问对象"],
     ["At least 1,000. Newest first.","至少 1,000。从最新的开始。"],
+    ["Audit & logs","审计与日志"],
     ["Audit log","审计日志"],
     ["Availability target (%)","可用性目标（%）"],
     ["Backup","备份"],

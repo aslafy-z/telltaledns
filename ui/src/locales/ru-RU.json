@@ -2694,6 +2694,7 @@
     ["Ask for a code from an authenticator app when signing in, on top of the password.","Запрашивать код из приложения-аутентификатора при входе, помимо пароля."],
     ["Asked","Спрошено"],
     ["At least 1,000. Newest first.","Не меньше 1 000. Новейшие сверху."],
+    ["Audit & logs","Аудит и журналы"],
     ["Audit log","Журнал аудита"],
     ["Backup","Резервная копия"],
     ["Backup & restore","Резервное копирование и восстановление"],

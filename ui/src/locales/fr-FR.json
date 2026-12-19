@@ -2538,6 +2538,7 @@
     ["Ask for a code from an authenticator app when signing in, on top of the password.","Demander un code provenant d’une application d’authentification lors de la connexion, en complément du mot de passe."],
     ["Asked","Demandé"],
     ["At least 1,000. Newest first.","Au moins 1,000. Du plus récent au plus ancien."],
+    ["Audit & logs","Audit et journaux"],
     ["Audit log","Journal d’audit"],
     ["Backup","Sauvegarde"],
     ["Bake time (seconds)","Durée d’observation (secondes)"],

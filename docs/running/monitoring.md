@@ -404,7 +404,7 @@ buffer = 10000                  # copies held while the reader is slow
 - Read at startup: restart after changing it.
 
 ### Event sinks
-Ship DNS queries, audit logs, device anomalies, and change annotations asynchronously to your own SIEM or log pipeline (**Splunk HEC**, **Grafana Loki**, **Elasticsearch / OpenSearch**, **OpenTelemetry OTLP/HTTP**, **Syslog RFC 5424 JSON / CEF**, generic HTTP webhooks, container `stdout`, or rotated local files). Configure network and `stdout` sinks in **Settings → System → External log shipping & SIEM** (admin, with guided SIEM presets, live delivery health, and one-click **Send test**), via the API (`/api/v1/telemetry/sinks/{name}`, `/api/v1/telemetry/sinks/{name}/test`, `GET /api/v1/system/sinks`, which needs the operator role), or in `telltale.toml`:
+Ship DNS queries, audit logs, device anomalies, and change annotations asynchronously to your own SIEM or log pipeline (**Splunk HEC**, **Grafana Loki**, **Elasticsearch / OpenSearch**, **OpenTelemetry OTLP/HTTP**, **Syslog RFC 5424 JSON / CEF**, generic HTTP webhooks, container `stdout`, or rotated local files). Configure network and `stdout` sinks in **Settings → Audit & logs → External log shipping & SIEM** (admin, with guided SIEM presets, live delivery health, and one-click **Send test**), via the API (`/api/v1/telemetry/sinks/{name}`, `/api/v1/telemetry/sinks/{name}/test`, `GET /api/v1/system/sinks`, which needs the operator role), or in `telltale.toml`:
 ```toml
 [[telemetry.sink]]
 name = "splunk"

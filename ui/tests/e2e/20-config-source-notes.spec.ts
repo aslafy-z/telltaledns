@@ -77,8 +77,8 @@ const PAGES: Record<string, string[]> = {
   '/clients?tab=workloads': ['kubernetes_map', 'kubernetes_settings'],
   '/settings?tab=tokens': ['agents'],
   '/settings?tab=cluster': ['rollout', 'drill'],
-  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy', 'access', 'updates', 'probe'],
-  '/settings?tab=queries': ['ratelimit', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'],
+  '/settings?tab=system': ['listen_interfaces', 'outbound_proxy', 'updates', 'probe'],
+  '/settings?tab=queries': ['ratelimit', 'access', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'],
 };
 const KINDS = Object.values(PAGES).flat();
 const nameOf = (kind: string, source: Source) => `${kind.replace(/_/g, '-')}-${source}`;

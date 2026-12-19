@@ -6630,3 +6630,35 @@ REQ: OBS-002, OBS-006, OBS-010, API-002, API-005, OPS-005, CLU-003, CLU-004, CLU
 - The new strings of the web UI are translated into French, Russian and Chinese (the Chinese text is a draft for its owner to check).
 
 REQ: DNS-010, DNS-018, FLT-005, FLT-007, FLT-010, FLT-013, FLT-014, OBS-001, OBS-024.
+
+
+## ADR-294 — Settings: one-row settings sit in their status card, and three cards move to the tab they belong to (Proposed)
+
+**Context:** API-005, API-002, OPS-005, API-012, DOC-006, NFR-001, ADR-121, ADR-283, ADR-284, ADR-285, ADR-292. The System tab of Settings holds 11 cards for an administrator (2,252 px at 1440, 3,404 px at 390): the node's facts, version and updates, listener checks, the change list, and five one-row settings (network interfaces, outbound proxy, allowed networks, update checks, listener probe settings), each drawn as a card with its own heading, help button, source badge and, on a Git-managed cluster, its own notice, plus log shipping and the support package. A setting is far from what it controls (update checks four cards below the version card), the server sends people to `#/settings?tab=system` from fourteen places and none of them lands on the card that matters, and the tab strip does not wrap on a phone. The core bundle had 1,632 B of headroom (ADR-283) and the image 0.04 MiB (ADR-285).
+
+**Decision:**
+1. **A row layout.** `ConfigEditor` gets `layout="row"` for a single-entry editor: the setting is one line (its title with its help button, its summary, its source badge, Edit) inside the card of the thing it controls. Test ids (`editor-<kind>`, `entry-row`), the edit drawer, the help topic and the source badges do not change. A row holds no table and one heading; an entry that is not there yet shows nothing (the title only).
+2. **One notice.** On a Git-managed configuration a tab shows the Git notice once; the editors in rows, and the editors of Query handling, do not repeat it (`quiet`). The drawer's own warning stays.
+3. **The System tab** is: System (with Network interfaces), Version and updates (with Update checks and Outbound proxy), Listener checks (with Listener probe settings), Changes. Its label and id (`system`) stay.
+4. **Three moves.** External log shipping & SIEM goes to the tab of the Audit log, now labelled **Audit & logs** (id `audit`); the Support package goes to **Backup & restore** (id `backup`, label unchanged); Allowed networks goes to **Query handling**, beside Rate limit, in two-column pairs on wide screens. The tab order is Account, API tokens, Users, System, Audit & logs, Query handling, Cluster, Backup & restore for an administrator, and Account, API tokens, System, Query handling for the other roles.
+5. **The tab strip wraps** onto rows when it does not fit (CSS only; roles, roving tabindex and keys unchanged); it scrolls sideways only when a single label is wider than the strip.
+6. **No id or link changes.** Every tab id keeps its meaning, so every address the server writes (`?tab=system`) and every bookmark still opens a tab; the role fallback (the first tab) is unchanged. No new setting, permission, route, dependency or Rust change. One new string (`Audit & logs`) with fr, ru and zh-Hans texts.
+7. **Release:** target 0.13.1, cut from main (`docs/releasing.md`).
+8. **Budget:** the core bundle may grow by at most 900 B gzipped over its base (433,568 B) for the whole of M61 (the sum of the per-file sizes of `npm run build`), leaving at least 700 B to the 425.0 KiB limit; the Cache card stays.
+
+**Owner's answers (2026-12-18):** the label System stays; the API tokens tab (API tokens, API explorer and the policy card) is unchanged; Allowed networks goes beside Rate limit; Changes stays on System. Not decided, kept as it is: the Cache pointer card, no section index, the label Backup & restore.
+
+**Alternatives considered:**
+- *V1 "Tidy": keep eight tabs, one "Node settings" card with five rows.* Rejected: a vague bucket that puts a setting far from the status it controls, needs a new label, and still leaves log shipping and the support package on the System tab.
+- *V3 "Grouped side navigation": ten pages in five groups, a vertical navigation, new ids `network` and `logs`.* Rejected: a second navigation level the app has nowhere else, about eight new strings, `Tabs` needs a vertical form, and the bundle and image headroom cannot pay for it.
+- *Rename System to Node:* rejected by the owner (about 60 mentions in docs and site).
+- *Move API tokens to Account or Users:* rejected by the owner (they stay on their tab).
+
+**Consequences:**
+- The System tab drops from 11 to 4 cards for an administrator (about 950 px at 1440) and from 6 to 4 for the other roles; Audit & logs has 2 cards, Query handling 9 (in pairs), Backup & restore 3.
+- A bookmark to `?tab=system` that was about log shipping, the support package or allowed networks now lands on the System tab without that card; the guide and the FAQ say where they are.
+- The strip wrapping applies to every page that uses the shared tab strip (Cluster, Clients, Analyze).
+- The Git notice appears once per tab for the rows and the Query handling editors; cards that are still cards keep theirs.
+- Amends the tab list of ADR-121 only in the label `Audit & logs` and the order; no spec text names the moved cards' tab except history lines.
+
+REQ: API-005, API-002, OPS-005, API-012, DOC-006, NFR-001.

@@ -122,9 +122,17 @@ test('ops_005 Git-managed: one notice on the System tab for the rows, no Edit in
     await expect(page.getByTestId(`editor-${kind}`).getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
     await expect(page.getByTestId(`editor-${kind}`).getByTestId('gitops-notice')).toHaveCount(0);
   }
-  // The top notice, Allowed networks and the log shipping card (still cards, with their own).
-  await expect(page.getByTestId('gitops-notice')).toHaveCount(3);
+  // One notice for the tab: the cards that moved away (Allowed networks, log shipping) took theirs with them.
+  await expect(page.getByTestId('gitops-notice')).toHaveCount(1);
   await expect(page.getByTestId('system-card').getByTestId('gitops-notice')).toHaveCount(0);
+  // Query handling: one notice for its eight editors, and none of them draws Edit.
+  await page.goto('/#/settings?tab=queries');
+  await expect(page.getByTestId('editor-access').getByTestId('entry-row')).toHaveCount(1);
+  await expect(page.getByTestId('gitops-notice')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+  await page.goto('/#/settings?tab=audit');
+  await expect(page.getByTestId('editor-telemetry_sink')).toBeVisible();
+  await expect(page.getByTestId('editor-telemetry_sink').getByTestId('gitops-notice')).toHaveCount(1);
 });
 
 test('ops_005 a node whose configuration comes from Git: the rows keep Edit', async ({ page }) => {
@@ -192,4 +200,122 @@ test('api_005 the tab strip stays on one row at 1280 px', async ({ page }) => {
   const g = await geometry(page);
   expect(g.rows).toBe(1);
   expect(g.height).toBeLessThanOrEqual(48);
+});
+
+// ---- M61 / T61.2: the composition
+
+const ADMIN_TABS = ['Account', 'API tokens', 'Users', 'System', 'Audit & logs', 'Query handling', 'Cluster', 'Backup & restore'];
+const OTHER_TABS = ['Account', 'API tokens', 'System', 'Query handling'];
+
+/** From here on the page is told it is `role`'s (the session it holds is the admin's, as 21-config-parity.spec.ts does). */
+async function become(page: Page, role: 'operator' | 'viewer') {
+  await page.route('**/api/v1/auth/status', (r) =>
+    r.fulfill({ json: { user: { username: 'admin', role }, authenticated: true, setupRequired: false, oidc: [], csrfToken: 'test' } }),
+  );
+  await page.goto('/');
+}
+const tabNames = async (page: Page) => (await page.getByRole('tablist', { name: 'Settings' }).getByRole('tab').allTextContents()).map((n) => n.trim());
+
+test('api_005 the System tab holds four cards, and the moved cards are on their new tabs', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?tab=system');
+  for (const id of ['system-card', 'updates', 'probes', 'changes-list']) await expect(page.getByTestId(id)).toBeVisible();
+  await expect(page.locator('#tabpanel section.card')).toHaveCount(4);
+  const [probes, changes] = await Promise.all([page.getByTestId('probes').boundingBox(), page.getByTestId('changes-list').boundingBox()]);
+  expect(probes!.y, 'Listener checks above Changes').toBeLessThan(changes!.y);
+  for (const id of ['support-package', 'editor-telemetry_sink', 'editor-access']) await expect(page.getByTestId(id), `${id} is not on System`).toHaveCount(0);
+  await page.goto('/#/settings?tab=audit');
+  await expect(page.locator('table.audit')).toBeVisible();
+  await expect(page.getByTestId('editor-telemetry_sink')).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Audit & logs' })).toHaveAttribute('aria-selected', 'true');
+  await page.goto('/#/settings?tab=backup');
+  for (const id of ['backup-tab', 'settings-transfer', 'support-package']) await expect(page.getByTestId(id)).toBeVisible();
+  await page.goto('/#/settings?tab=queries');
+  await expect(page.getByTestId('editor-access')).toBeVisible();
+});
+
+for (const [width, height] of [[1440, 900], [1920, 1080]] as const) {
+  test(`api_002 Allowed networks sits beside Rate limit in two columns at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await signIn(page);
+    await page.goto('/#/settings?tab=queries');
+    const names = ['ratelimit', 'access', 'exclusions', 'reverse_dns', 'simulate', 'dnssec', 'special', 'slo'];
+    for (const k of names) await expect(page.getByTestId(`editor-${k}`)).toBeVisible();
+    const boxes = await Promise.all(names.map((k) => page.getByTestId(`editor-${k}`).boundingBox()));
+    const [rate, access, kept, reverse, sim, dnssec, special, slo] = boxes.map((b) => b!);
+    // Two columns, never more: a pair is a pair at any width.
+    for (const [left, right] of [[rate, access], [kept, reverse], [sim, dnssec], [special, slo]]) {
+      expect(Math.abs(left.y - right.y), 'the two cards of a pair start on one line').toBeLessThanOrEqual(2);
+      expect(right.x, 'the second card is to the right').toBeGreaterThan(left.x + left.width - 1);
+    }
+    expect(new Set(boxes.map((b) => Math.round(b!.x))).size, 'two columns').toBe(2);
+    // Edit opens the drawer with the setting's own label.
+    await page.getByTestId('editor-access').getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(page.getByLabel('Allowed client networks')).toBeVisible();
+  });
+}
+
+test('api_002 Allowed networks is stacked under Rate limit on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page);
+  await page.goto('/#/settings?tab=queries');
+  const [rate, access] = await Promise.all(['ratelimit', 'access'].map((k) => page.getByTestId(`editor-${k}`).boundingBox()));
+  expect(Math.abs(rate!.x - access!.x)).toBeLessThanOrEqual(1);
+  expect(access!.y).toBeGreaterThan(rate!.y + rate!.height - 1);
+});
+
+test('api_007 the tabs, in order, for each role', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings');
+  await expect(page.getByRole('tab', { name: 'Account' })).toBeVisible();
+  expect(await tabNames(page)).toEqual(ADMIN_TABS);
+  for (const role of ['operator', 'viewer'] as const) {
+    await become(page, role);
+    await page.goto('/#/settings');
+    await expect(page.getByRole('tab', { name: 'Account' })).toBeVisible();
+    expect(await tabNames(page), role).toEqual(OTHER_TABS);
+  }
+});
+
+for (const role of ['operator', 'viewer'] as const) {
+  test(`api_005 ${role}: the right System and Query handling cards, nothing asked that is not shown`, async ({ page }) => {
+    const asked: string[] = [];
+    await signIn(page);
+    await page.route('**/api/v1/config/entries?**', (r) => {
+      asked.push(new URL(r.request().url()).searchParams.get('kind') ?? '');
+      return r.fallback();
+    });
+    await become(page, role);
+    await page.goto('/#/settings?tab=system');
+    await expect(page.getByTestId('system-card').getByTestId('editor-listen_interfaces').getByTestId('entry-row')).toHaveCount(1);
+    await expect(page.getByTestId('editor-listen_interfaces').getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('editor-outbound_proxy').getByTestId('entry-row')).toHaveCount(1);
+    await expect(page.getByTestId('editor-outbound_proxy').getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+    for (const kind of ['updates', 'probe', 'access']) await expect(page.getByTestId(`editor-${kind}`)).toHaveCount(0);
+    await page.goto('/#/settings?tab=queries');
+    await expect(page.getByTestId('editor-ratelimit')).toBeVisible();
+    await expect(page.getByTestId('editor-access')).toHaveCount(0);
+    // The tabs of an admin open the first tab.
+    for (const tab of ['audit', 'backup', 'users', 'cluster']) {
+      await page.goto(`/#/settings?tab=${tab}`);
+      await expect(page.getByRole('tab', { name: 'Account' })).toHaveAttribute('aria-selected', 'true');
+    }
+    await expect(page.getByTestId('editor-telemetry_sink')).toHaveCount(0);
+    await expect(page.getByTestId('support-package')).toHaveCount(0);
+    expect(asked.filter((k) => ['access', 'updates', 'probe', 'telemetry_sink'].includes(k))).toEqual([]);
+  });
+}
+
+test('api_005 old addresses keep their meaning', async ({ page }) => {
+  await signIn(page);
+  await page.goto('/#/settings?tab=system');
+  await expect(page.getByTestId('changes-list')).toBeVisible();
+  await expect(page.getByTestId('probes')).toBeVisible();
+  await page.goto('/#/settings?tab=tokens');
+  await expect(page.getByRole('tab', { name: 'API tokens' })).toHaveAttribute('aria-selected', 'true');
+  await page.goto('/#/settings?tab=account');
+  await expect(page.getByRole('tab', { name: 'Account' })).toHaveAttribute('aria-selected', 'true');
+  await page.goto('/#/settings?tab=audit');
+  await expect(page.getByRole('tab', { name: 'Audit & logs' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('table.audit, p.empty').first()).toBeVisible();
 });

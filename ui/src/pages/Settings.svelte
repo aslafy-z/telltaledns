@@ -48,8 +48,10 @@
     [
       { id: 'account', label: t('Account') },
       { id: 'tokens', label: t('API tokens') },
-      ...(can('admin') ? [{ id: 'users', label: t('Users') }, { id: 'audit', label: t('Audit log') }] : []),
+      ...(can('admin') ? [{ id: 'users', label: t('Users') }] : []),
       { id: 'system', label: t('System') },
+      // REQ: API-005, OBS-010 (ADR-294) — the audit log, and the log shipping beside it.
+      ...(can('admin') ? [{ id: 'audit', label: t('Audit & logs') }] : []),
       // REQ: API-005 (ADR-121) — how queries are handled (cache, rate limit, what's kept out of
       // the log, simulation), apart from the node's own housekeeping.
       { id: 'queries', label: t('Query handling') },
@@ -1082,6 +1084,10 @@
         {/if}
       {/if}
     </section>
+    {#if can('admin')}
+      <!-- REQ: OBS-010, API-002 (M59, ADR-292, ADR-294) — external log shipping & SIEM sinks; an admin's card, so the check stays beside it. -->
+      <LogShippingSinks />
+    {/if}
   {:else if tab === 'cluster' && can('admin')}
     {#if clusterView && !clusterView.enabled}
       <section class="card"><p class="empty">{t('This node runs on its own: staged rollouts need a cluster (see the Cluster page).')}</p></section>
@@ -1225,16 +1231,6 @@
         {/if}
       </section>
     </div>
-    <!-- REQ: API-002 (ADR-284) — `[access]` admin-only cluster-shared settings. -->
-    <ConfigEditor kind="access" path="access" singleton role="admin" title={t('Allowed networks')} noun={t('access control settings')} fields={accessFields}
-      summary={(d) => {
-        const list = Array.isArray(d.allowed_networks) ? (d.allowed_networks as string[]) : [];
-        return list.length ? tn('{n} network', '{n} networks', list.length, { n: list.length }) : t('none');
-      }} />
-    {#if can('admin')}
-      <!-- REQ: OBS-010, API-002 (M59, ADR-292) — external log shipping & SIEM sinks. -->
-      <LogShippingSinks />
-    {/if}
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>
@@ -1336,25 +1332,31 @@
       {#if changeList?.missingNodes?.length}<p class="muted small">{t('Not answering: {nodes}.', { nodes: changeList.missingNodes.join(', ') })}</p>{/if}
       <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')} {t('Shown {n} at a time by default.', { n: num(CHANGE_SIZES[0]) })}</p>
     </section>
-    {#if can('admin')}
-      <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
-      <SupportPackage />
-    {/if}
   {:else if tab === 'queries'}
+    <!-- REQ: OPS-005, API-005 (ADR-294) — one Git notice for the editors below (they do not draw their own). -->
+    <GitopsNotice />
     <!-- REQ: DNS-006 (T6.15) — the cache has its own page now. -->
     <section class="card">
       <h2>{t('Cache')}</h2>
       <p class="small"><T ctx="settings" msg={"Hit rates, what's cached, settings, lookups, and flushing are on the <cachepage>Cache page</cachepage>."} {cachepage} /></p>
     </section>
+    <!-- REQ: API-005 (ADR-294) — in pairs on a wide screen, one column on a phone. -->
+    <div class="grid-2 pairs">
     <!-- REQ: DNS-014 (review 01 q1) — the per-client rate limit, adjustable here and in the config file. -->
-    <ConfigEditor kind="ratelimit" path="ratelimit" singleton title={t('Rate limit')} noun={t('rate limit')} fields={rateLimitFields}
+    <ConfigEditor kind="ratelimit" path="ratelimit" singleton quiet title={t('Rate limit')} noun={t('rate limit')} fields={rateLimitFields}
       summary={(d) => (d.enabled === false ? t('off') : t('{queries} queries per {secs} s per client, then {action}', { queries: String(d.queries), secs: String(d.window_secs), action: String(d.action) }))}>
       {#snippet caption()}
         {t('One client is one address (IPv6: one /64). A router or proxy that forwards for a whole network looks like one client: add it to "Never limited", or raise the number. A change applies at once and every client\'s count starts over.')}
       {/snippet}
     </ConfigEditor>
+    <!-- REQ: API-002 (ADR-284) — `[access]` admin-only cluster-shared settings, beside the rate limit. -->
+    <ConfigEditor kind="access" path="access" singleton quiet role="admin" title={t('Allowed networks')} noun={t('access control settings')} fields={accessFields}
+      summary={(d) => {
+        const list = Array.isArray(d.allowed_networks) ? (d.allowed_networks as string[]) : [];
+        return list.length ? tn('{n} network', '{n} networks', list.length, { n: list.length }) : t('none');
+      }} />
     <!-- REQ: OBS-022 (T12.1) — names and devices kept out of the query log and analytics. -->
-    <ConfigEditor kind="exclusions" path="exclusions" singleton title={t('Kept out of the log')} noun={t('exclusions')} fields={exclusionFields}
+    <ConfigEditor kind="exclusions" quiet path="exclusions" singleton title={t('Kept out of the log')} noun={t('exclusions')} fields={exclusionFields}
       summary={(d) => {
         const n = (k: string) => (Array.isArray(d[k]) ? (d[k] as unknown[]).length : 0);
         if (n('names') + n('clients') === 0) return t('nothing excluded');
@@ -1367,7 +1369,7 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: API-015 (T48.1) — device names from reverse DNS. -->
-    <ConfigEditor kind="reverse_dns" path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
+    <ConfigEditor kind="reverse_dns" quiet path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
       help="reverse-dns"
       summary={(d) => {
         const n = Array.isArray(d.networks) ? (d.networks as unknown[]).length : 0;
@@ -1379,7 +1381,7 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: OBS-024 (T13.1) — change simulation's switches and bounds. -->
-    <ConfigEditor kind="simulate" path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
+    <ConfigEditor kind="simulate" quiet path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
       help="simulate"
       summary={(d) =>
         d.enabled === false
@@ -1392,12 +1394,13 @@
       {/snippet}
     </ConfigEditor>
     <!-- REQ: DNS-011, DNS-019, OBS-026, API-002 (ADR-284) — `[dnssec]`, `[special]`, `[slo]`. -->
-    <ConfigEditor kind="dnssec" path="dnssec" singleton role="admin" title={t('DNSSEC validation')} noun={t('DNSSEC settings')} fields={dnssecFields}
+    <ConfigEditor kind="dnssec" path="dnssec" singleton quiet role="admin" title={t('DNSSEC validation')} noun={t('DNSSEC settings')} fields={dnssecFields}
       summary={(d) => (d.mode && d.mode !== 'off' ? String(d.mode) : t('off'))} />
-    <ConfigEditor kind="special" path="special" singleton title={t('Special names')} noun={t('special-name settings')} fields={specialFields}
+    <ConfigEditor kind="special" quiet path="special" singleton title={t('Special names')} noun={t('special-name settings')} fields={specialFields}
       summary={(d) => [d.block_firefox_canary !== false ? t('Firefox canary') : '', d.private_ptr_nxdomain !== false ? t('private PTR') : '', d.localhost !== false ? t('localhost') : '', d.refuse_chaos !== false ? t('CHAOS') : '', d.resolver_arpa !== false ? t('resolver.arpa') : ''].filter(Boolean).join(' · ') || t('all off')} />
-    <ConfigEditor kind="slo" path="slo-settings" singleton title={t('Service level objectives (SLO)')} noun={t('SLO settings')} fields={sloFields}
+    <ConfigEditor kind="slo" quiet path="slo-settings" singleton title={t('Service level objectives (SLO)')} noun={t('SLO settings')} fields={sloFields}
       summary={(d) => d.enabled === false ? t('off') : t('{avail}% availability · {lat}% ≤ {ms} ms ({days} d)', { avail: String(d.availability_target ?? 99.9), lat: String(d.latency_target ?? 99), ms: String(d.latency_ms ?? 250), days: String(d.window_days ?? 30) })} />
+    </div>
   {:else if tab === 'backup' && can('admin')}
     <!-- REQ: API-007 (T6.7) — moved here from the System tab. -->
     <!-- REQ: API-014 (T47.3) — the two apart, and the export and import card below the backup. -->
@@ -1415,6 +1418,8 @@
       </p>
     </section>
     <SettingsTransferStub />
+    <!-- REQ: OPS-011 (ADR-156, ADR-294) — one redacted file for a bug report. -->
+    <SupportPackage />
   {/if}
   </TabPanel>
 </div>
@@ -1542,6 +1547,11 @@
   }
   .foot {
     margin-top: 10px;
+  }
+  /* REQ: API-005 (ADR-294) — Query handling: at most two columns (of at least 380 px), so a pair stays a pair on a wide screen. */
+  .pairs {
+    grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 380px), calc((100% - var(--gap)) / 2)), 1fr));
+    align-items: start;
   }
   .sys-grid .card {
     display: flex;
