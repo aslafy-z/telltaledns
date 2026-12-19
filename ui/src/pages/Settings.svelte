@@ -1550,7 +1550,7 @@
   }
   /* REQ: API-005 (ADR-294) — Query handling: at most two columns (of at least 380 px), so a pair stays a pair on a wide screen. */
   .pairs {
-    grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 380px), calc((100% - var(--gap)) / 2)), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 380px), calc((100% - var(--gap) - 1px) / 2)), 1fr));
     align-items: start;
   }
   .sys-grid .card {

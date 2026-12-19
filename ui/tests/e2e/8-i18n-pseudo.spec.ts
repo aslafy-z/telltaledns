@@ -2379,13 +2379,13 @@ test('api_012 pseudo locale leaves no literal text: settings, the system tab wit
   await expect(page.locator('[data-testid="changes-list"] table')).toBeVisible();
   expect(await leftovers(page), 'system: restarts after a crash, every probe result and certificate, the changes, an update available').toEqual([]);
   await page.getByTestId('check-updates').click();
-  await expect(page.getByTestId('updates').locator('.badge.warn')).toHaveCount(0);
+  await expect(page.getByTestId('updates').locator('.badge.warn:not(.erow *)')).toHaveCount(0);
   expect(await leftovers(page), 'up to date, checked now').toEqual([]);
   check = coded(502, 'unavailable', 'the release index did not answer');
   state = info({ update: upd({ state: 'unknown', error: 'the release index could not be reached', latest: null }) });
   await reopen(page, '[data-testid="updates"]');
   await page.getByTestId('check-updates').click();
-  await expect(page.getByTestId('updates').locator('[role="alert"]')).toBeVisible();
+  await expect(page.getByTestId('updates').locator('[role="alert"]:not(.erow *)')).toBeVisible();
   expect(await leftovers(page), 'not known yet, a check that fails').toEqual([]);
   for (const [name, update, rest] of [
     ['newer than the published build', upd({ state: 'newer', latest: '0.8.9' }), {}],

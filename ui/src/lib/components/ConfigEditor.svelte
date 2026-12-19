@@ -452,7 +452,7 @@
   <h3 class="erow-title"><span id="erow-{kind}">{title}</span><HelpButton id={help ?? 'config-sources'} /></h3>
   {#each entries as e (e.name)}
     <div class="erow-line" data-testid="entry-row" data-entry={e.name}>
-      <span class="erow-sum small muted">{@render sum(e)}</span>
+      <span class="small muted">{@render sum(e)}</span>
       {@render flags(e)}
       {#if writable}<span class="erow-act">{@render actions(e)}</span>{/if}
     </div>

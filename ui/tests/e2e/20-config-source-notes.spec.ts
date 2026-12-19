@@ -326,7 +326,7 @@ for (const [name, query] of [
     await page.setViewportSize({ width: 360, height: 740 });
     await answer(page);
     await signIn(page);
-    for (const hash of ['/upstreams', '/settings?tab=queries', '/clients?tab=discovered']) {
+    for (const hash of ['/upstreams', '/settings?tab=queries', '/settings?tab=system', '/clients?tab=discovered']) {
       await visit(page, hash, query);
       for (const kind of PAGES[hash]) {
         for (const source of ['override', 'hidden'] as const) {
