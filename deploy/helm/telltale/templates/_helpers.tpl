@@ -105,7 +105,9 @@ dnsPolicy: ClusterFirstWithHostNet
 {{- end }}
 {{/* `config` has an upstream or an upstream group of its own: an array table (`[[upstream]]`, also
 spaced or indented) or an inline array (`upstream = [`). Not a route's `upstream_group = "x"`
-(a string), and not a comment. */}}
+(a string), and not a comment. Known limits: a quoted key (`[["upstream"]]`) is not read (the defaults are
+then added beside it), and the word at the start of a line inside a multi-line string counts (the
+defaults stay out); both are pinned in first-hour-test.sh. */}}
 {{- define "telltale.configNamesUpstream" -}}
 {{- if regexMatch `(?m)^[ \t]*(\[\[[ \t]*upstream(_group)?[ \t]*\]\]|upstream(_group)?[ \t]*=[ \t]*\[)` (.Values.config | toString) }}true{{ end }}
 {{- end }}
@@ -120,7 +122,8 @@ spaced or indented) or an inline array (`upstream = [`). Not a route's `upstream
 Deployment of 2 or more pods, and not switched off. Decided from the values alone. */}}
 {{- define "telltale.resolverPdb" -}}
 {{- $r := .Values.resolvers }}
-{{- if and (include "telltale.scaled" .) (eq $r.kind "Deployment") $r.podDisruptionBudget.enabled (ge (int $r.replicas) 2) }}true{{ end }}
+{{- $b := $r.podDisruptionBudget | default dict }}
+{{- if and (include "telltale.scaled" .) (eq $r.kind "Deployment") $b.enabled (ge (int $r.replicas) 2) }}true{{ end }}
 {{- end }}
 {{/* A budget number: an integer, or a percentage as a quoted string. Empty: nothing. */}}
 {{- define "telltale.pdbNumber" -}}
@@ -128,8 +131,8 @@ Deployment of 2 or more pods, and not switched off. Decided from the values alon
 {{- end }}
 {{/* REQ: OBS-003, OPS-002 (ADR-295) — the value of `[telemetry.qlog] retention_bytes` the chart writes (empty:
 no line). qlog.retentionBytes as given; else, with a volume the chart creates and a plain quantity
-(a whole number, with Ki, Mi, Gi, k, M or G), half of it when that is under the node's 2 GiB default,
-and never under 64 MiB. A quantity with a fraction, an exponent, a leading zero or in terabytes is not
+(a whole number, with Ki, Mi, Gi, k, M or G), half of it (a third in mode scaled, where resolver pods
+ship their logs to the volume too) when that is under the node's 2 GiB default, and never under 64 MiB. A quantity with a fraction, an exponent, a leading zero or in terabytes is not
 read: no line, so the node's default stays. int64 sums only (no 32-bit overflow). */}}
 {{- define "telltale.qlogRetentionBytes" -}}
 {{- $q := .Values.qlog | default dict }}
@@ -139,8 +142,9 @@ read: no line, so the node's default stays. int64 sums only (no 32-bit overflow)
 {{- $size := .Values.persistence.size | toString }}
 {{- if regexMatch `^[1-9][0-9]{0,8}(Ki|Mi|Gi|k|M|G)?$` $size }}
 {{- $units := dict "" 1 "Ki" 1024 "k" 1000 "Mi" 1048576 "M" 1000000 "Gi" 1073741824 "G" 1000000000 }}
-{{- $half := div (mul (int64 (regexFind `^[0-9]+` $size)) (int64 (get $units (regexReplaceAll `^[0-9]+` $size "")))) 2 }}
-{{- if lt $half (int64 2147483648) }}{{ max $half (int64 67108864) }}{{ end }}
+{{- $share := 2 }}{{ if include "telltale.scaled" . }}{{ $share = 3 }}{{ end }}
+{{- $cap := div (mul (int64 (regexFind `^[0-9]+` $size)) (int64 (get $units (regexReplaceAll `^[0-9]+` $size "")))) (int64 $share) }}
+{{- if lt $cap (int64 2147483648) }}{{ max $cap (int64 67108864) }}{{ end }}
 {{- end }}
 {{- end }}
 {{- end }}

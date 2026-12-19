@@ -2,7 +2,9 @@
 # REQ: OPS-002, CLU-009 (ADR-295, T62.1). The chart's resolver PodDisruptionBudget and soft spread, and
 # the opt-in controller budget, with `helm template` only (deploy/helm/scaled-e2e.sh runs them on kind):
 #   - `mode: scaled` with a Deployment of two or more resolver pods gets a budget and a hostname spread;
-#   - nothing else changes: every `allInOne` object, and the ConfigMap in every mode, render as before;
+#   - nothing else changes: every `allInOne` object, and the ConfigMap in every mode, equal the render with
+#     both switches off (so these two features add only the budget and the spread). Compared with 0.13.0,
+#     a default 2Gi volume also gets the query-log cap of first-hour-test.sh, and that is not tested here;
 #   - no HPA, no `lookup`: the budget is a plain boolean, decided from the values alone.
 # Needs helm and python3.
 set -euo pipefail
@@ -43,7 +45,20 @@ for line in sys.stdin.read().splitlines():
 while out and not out[-1].strip():
     out.pop()
 print("\n".join(out))' "$1"; }
-pdbs() { render "$@" --show-only templates/pdb.yaml 2>/dev/null || true; }
+# The budget template of a render. Helm says "could not find template" when the file renders to nothing:
+# that is an empty result. Any other helm failure is loud (stderr, and a failing status), so a negative
+# check ("no budget") cannot pass because the chart did not render at all.
+pdbs() {
+  local out rc=0
+  out=$(render "$@" --show-only templates/pdb.yaml 2>"$tmp/pdbs.err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    if grep -q 'could not find template templates/pdb.yaml' "$tmp/pdbs.err"; then return 0; fi
+    echo "FAIL: helm template failed for pdb.yaml ($*):" >&2
+    cat "$tmp/pdbs.err" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
 resolvers() { render "$@" --show-only templates/resolvers.yaml; }
 refused() { # label needle <helm arguments...>
   local label=$1 needle=$2 out
@@ -107,6 +122,8 @@ pdbs "${scaled[@]}" --set resolvers.replicas=2 | grep -q '^kind: PodDisruptionBu
 # 5. The switches are independent.
 pdbs "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=false > "$tmp/pdb-off.yaml"
 [ "$(count '^kind: PodDisruptionBudget$' "$tmp/pdb-off.yaml")" = 0 ] && ok "podDisruptionBudget.enabled=false: no budget" || bad "enabled=false still renders a budget"
+pdbs "${scaled[@]}" --set resolvers.podDisruptionBudget=null > "$tmp/pdb-null.yaml"
+[ "$(count '^kind: PodDisruptionBudget$' "$tmp/pdb-null.yaml")" = 0 ] && ok "podDisruptionBudget=null (key deleted): renders, no budget" || bad "podDisruptionBudget=null renders a budget"
 resolvers "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=false | grep -q '^      topologySpreadConstraints:$' && ok "...and the spread stays" || bad "the spread went with the budget"
 resolvers "${scaled[@]}" --set resolvers.spread.enabled=false > "$tmp/deploy-nospread.yaml"
 grep -q 'topologySpreadConstraints' "$tmp/deploy-nospread.yaml" && bad "spread.enabled=false still renders a spread" || ok "spread.enabled=false: no spread"
@@ -119,8 +136,8 @@ pdbs "${scaled[@]}" --set resolvers.podDisruptionBudget.minAvailable=1 > "$tmp/p
 { grep -q '^  minAvailable: 1$' "$tmp/pdb-min.yaml" && ! grep -q 'maxUnavailable' "$tmp/pdb-min.yaml"; } && ok "minAvailable=1 alone: minAvailable only" || bad "minAvailable=1: $(cat "$tmp/pdb-min.yaml")"
 pdbs "${scaled[@]}" --set-string resolvers.podDisruptionBudget.minAvailable=50% | grep -q '^  minAvailable: "50%"$' && ok "minAvailable=50% is quoted" || bad "minAvailable=50%"
 refused "both maxUnavailable and minAvailable" "resolvers.podDisruptionBudget" "${scaled[@]}" --set resolvers.podDisruptionBudget.maxUnavailable=1 --set resolvers.podDisruptionBudget.minAvailable=1
-refused "enabled=maybe" "resolvers" "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=maybe
-refused "enabled=auto (the old design's word)" "resolvers" "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=auto
+refused "enabled=maybe" "resolvers.podDisruptionBudget.enabled" "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=maybe
+refused "enabled=auto (the old design's word)" "resolvers.podDisruptionBudget.enabled" "${scaled[@]}" --set resolvers.podDisruptionBudget.enabled=auto
 refused "maxUnavailable=lots" "maxUnavailable" "${scaled[@]}" --set resolvers.podDisruptionBudget.maxUnavailable=lots
 refused "spread.whenUnsatisfiable=sometimes" "whenUnsatisfiable" "${scaled[@]}" --set resolvers.spread.whenUnsatisfiable=sometimes
 resolvers "${scaled[@]}" --set resolvers.spread.maxSkew=2 --set resolvers.spread.topologyKey=topology.kubernetes.io/zone --set resolvers.spread.whenUnsatisfiable=DoNotSchedule \
@@ -194,7 +211,11 @@ sys.exit(0 if a == b and a else 1)' "$tmp/s-off.yaml" "$tmp/s-default.yaml" \
 
 # 10. No HPA and no lookup for any of this.
 if grep -rn --include='*.yaml' 'HorizontalPodAutoscaler' "$here/telltale/templates" > /dev/null; then bad "a HorizontalPodAutoscaler template"; else ok "no HorizontalPodAutoscaler in the chart"; fi
-if grep -n 'lookup' "$here/telltale/templates/pdb.yaml" "$here/telltale/templates/resolvers.yaml" > /dev/null; then bad "pdb.yaml or resolvers.yaml uses lookup"; else ok "no lookup in pdb.yaml or resolvers.yaml"; fi
+#   The budget logic lives in _helpers.tpl and NOTES.txt too (cluster-secret.yaml has an older `lookup`
+#   of its own, so the files are listed by name).
+lookup_files=(pdb.yaml resolvers.yaml configmap.yaml NOTES.txt _helpers.tpl)
+for f in "${lookup_files[@]}"; do [ -f "$here/telltale/templates/$f" ] || bad "templates/$f is missing"; done
+if (cd "$here/telltale/templates" && grep -n 'lookup' "${lookup_files[@]}") > /dev/null; then bad "a lookup in ${lookup_files[*]}"; else ok "no lookup in ${lookup_files[*]}"; fi
 # The chart's CI values for a two-pod Deployment.
 if [ -f "$here/telltale/ci/ha-values.yaml" ]; then
   render -f "$here/telltale/ci/ha-values.yaml" --set cluster.bootstrapSecret.existingSecret=join --show-only templates/pdb.yaml | grep -q '^kind: PodDisruptionBudget$' \

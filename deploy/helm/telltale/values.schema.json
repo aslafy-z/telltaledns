@@ -195,7 +195,7 @@
       }
     },
     "qlog": {
-      "description": "REQ: OBS-003, OPS-002 (ADR-295) — the query log's size cap in 00-chart.toml: empty is half of persistence.size when under 2 GiB, else the node default.",
+      "description": "REQ: OBS-003, OPS-002 (ADR-295) — the query log's size cap in 00-chart.toml: empty is half of persistence.size (a third with mode scaled) when under 2 GiB, else the node default.",
       "type": "object",
       "properties": {
         "retentionBytes": {

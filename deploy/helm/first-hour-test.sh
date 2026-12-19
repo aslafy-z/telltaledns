@@ -2,7 +2,8 @@
 # REQ: OPS-002, UPS-004, UPS-007 (ADR-295, T62.1). The chart's first hour, with `helm template` only:
 #   - a release whose `config` names no upstream answers external names like a native install: the
 #     installer's default set (presets/upstreams.toml, `cloudflare-quad9-tls`) is added to the same
-#     file as `config`; one that names an upstream or an upstream group renders what it always did;
+#     file as `config`; one that names an upstream or an upstream group gets none (its ConfigMap equals the
+#     one with the opt-out, which carries the query-log cap of section 9 on a chart-created volume);
 #   - `defaultUpstreams.set: ""` keeps none, and the install notes say so;
 #   - the install notes: forwarding, a check before pointing clients at it, plain-HTTP Ingress and
 #     a LoadBalancer reachable from outside, with no failure when a key they read is missing;
@@ -89,8 +90,9 @@ grep -q '^\[node\]$' "$tmp/v-default.toml" && ok "the user's config is still the
 values_toml "${scaled[@]}" > "$tmp/v-scaled.toml"
 same_trimmed "scaled: the same 10-values.toml" "$tmp/v-default.toml" "$tmp/v-scaled.toml"
 
-# 3. A config that names an upstream or a group renders as it always did, byte for byte. Each case
-#    is also compared with the same values and the opt-out, which is what 0.13.0 rendered.
+# 3. A config that names an upstream or a group gets no default set: its ConfigMap equals the one of the
+#    same values with the opt-out (not 0.13.0's: both carry the query-log cap of section 9), and its
+#    10-values.toml is the config, verbatim.
 cat > "$tmp/own-upstream.toml" <<'EOF'
 [[upstream]]
 name = "mine"
@@ -182,11 +184,57 @@ for c in comment-only route-only string-key; do
 done
 grep -q 'upstream_group = "corp"' "$tmp/v-route-only.toml" && ok "route-only: the user's routes are still there" || bad "route-only: the routes were lost"
 
+# 4b. The edges of the gate (what `telltale.configNamesUpstream` reads, and what it knows it doesn't):
+#     - CRLF line ends: still an upstream of its own (the defaults stay out);
+#     - a key that only starts with `upstream` (`upstreams = "x"`): not one (the defaults are added);
+#     - the word at the start of a line inside a multi-line string: counted, so the defaults stay out
+#       (the conservative false positive: nothing is added behind the user's back);
+#     - a quoted key (`[["upstream"]]`): NOT read, a documented limit. The defaults are added next to it.
+cat > "$tmp/crlf.json" <<'EOF'
+{"config": "[node]\r\n\r\n[[upstream]]\r\nname = \"mine\"\r\nurl = \"udp://192.0.2.1\"\r\n"}
+EOF
+configmap -f "$tmp/crlf.json" > "$tmp/cm-crlf.yaml"
+configmap -f "$tmp/crlf.json" --set defaultUpstreams.set= > "$tmp/cm-crlf-off.yaml"
+same "CRLF line ends: an upstream of its own, the ConfigMap equals the opt-out's" "$tmp/cm-crlf-off.yaml" "$tmp/cm-crlf.yaml"
+grep -q 'cloudflare' "$tmp/cm-crlf.yaml" && bad "CRLF: the defaults were added" || ok "CRLF: no defaults added"
+cat > "$tmp/plural.toml" <<'EOF'
+[node]
+upstreams = "not the key"
+EOF
+config_file "$tmp/plural.yaml" < "$tmp/plural.toml"
+values_toml -f "$tmp/plural.yaml" > "$tmp/v-plural.toml"
+preset_equal "a key that only starts with upstream (upstreams = ...): the defaults are added" cloudflare-quad9-tls "$tmp/v-plural.toml"
+cat > "$tmp/multiline.toml" <<'EOF'
+[[record]]
+name = "note.home.arpa"
+type = "TXT"
+value = """
+[[upstream]]
+"""
+EOF
+config_file "$tmp/multiline.yaml" < "$tmp/multiline.toml"
+values_toml -f "$tmp/multiline.yaml" > "$tmp/v-multiline.toml"
+if grep -q 'cloudflare' "$tmp/v-multiline.toml"; then
+  bad "a multi-line string with [[upstream]] at a line start: the defaults were added"
+else
+  ok "a multi-line string with [[upstream]] at a line start: counted, no defaults (known, conservative)"
+fi
+cat > "$tmp/quoted.toml" <<'EOF'
+[["upstream"]]
+name = "quoted"
+url = "udp://192.0.2.7"
+EOF
+config_file "$tmp/quoted.yaml" < "$tmp/quoted.toml"
+values_toml -f "$tmp/quoted.yaml" > "$tmp/v-quoted.toml"
+[ "$(grep -c '^\[\[upstream\]\]$' "$tmp/v-quoted.toml")" = 2 ] && grep -q '^\[\["upstream"\]\]$' "$tmp/v-quoted.toml" \
+  && ok "a quoted key ([[\"upstream\"]]) is not read: the defaults are added next to it (documented limit)" \
+  || bad "quoted key: $(grep -c 'upstream' "$tmp/v-quoted.toml") lines"
+
 # 5. The opt-out keeps none, and says so.
 values_toml --set defaultUpstreams.set= > "$tmp/v-off.toml"
 no_upstream "defaultUpstreams.set empty: no upstream is rendered" "$tmp/v-off.toml"
 python3 -I -c 'import sys; a = open(sys.argv[1]).read().rstrip(); sys.exit(0 if a == "[node]\n# workers = 0  # auto: CPU limit or cores" else 1)' "$tmp/v-off.toml" \
-  && ok "the opt-out renders the default config and nothing else (what 0.13.0 rendered)" || { bad "the opt-out changed the file"; cat "$tmp/v-off.toml"; }
+  && ok "the opt-out renders the default config in 10-values.toml and nothing else (what 0.13.0 rendered there)" || { bad "the opt-out changed the file"; cat "$tmp/v-off.toml"; }
 
 # 6. The other set, and a set that doesn't exist.
 values_toml --set defaultUpstreams.set=cloudflare-quad9-plain > "$tmp/v-plain.toml"
@@ -281,10 +329,11 @@ text absent  "notes: autoscaling as a plain true does not fail the render" "not 
 text absent  "notes: an empty autoscaling map prints nothing"           "not used by this chart" --set-json 'autoscaling={}'
 text absent  "notes: podDisruptionBudget null does not fail the render" "PodDisruptionBudget of the controller" --set podDisruptionBudget=null
 text absent  "notes: defaultUpstreams null does not fail the render"    "Forwarding: names this release" --set defaultUpstreams=null
+text absent  "notes: resolvers.podDisruptionBudget null does not fail the render" "Resolver pods: a PodDisruptionBudget" --set mode=scaled --set resolvers.podDisruptionBudget=null
 
-# 9. REQ: OBS-003, OPS-002 (ADR-295) — the query log is capped at half of a small volume (never more than the
-#    node's 2 GiB default, never under 64 MiB), written in 00-chart.toml, where a user's config overrides it.
-#    A volume of 4Gi or more renders what it always did.
+# 9. REQ: OBS-003, OPS-002 (ADR-295) — the query log is capped at half of a small volume (a third in mode: scaled;
+#    never more than the node's 2 GiB default, never under 64 MiB), written in 00-chart.toml, where a user's
+#    config overrides it. A volume of 4Gi or more (6Gi in mode: scaled) renders no cap, as 0.13.0 did.
 qlog_line() { # the retention_bytes line of 00-chart.toml for these arguments ('' for none)
   configmap "$@" | cm_file 00-chart.toml | grep '^retention_bytes = ' || true
 }
@@ -294,14 +343,27 @@ qlog() { # label want <helm arguments...>
   got=$(qlog_line "$@")
   if [ "$got" = "$want" ]; then ok "qlog: $label"; else bad "qlog: $label: wanted '$want', got '$got'"; fi
 }
-qlog "the default 2Gi volume: half, 1 GiB"           'retention_bytes = 1073741824'
-qlog "3Gi: 1.5 GiB"                                 'retention_bytes = 1610612736' --set persistence.size=3Gi
-qlog "500Mi: 250 MiB"                               'retention_bytes = 262144000' --set persistence.size=500Mi
-qlog "3G (decimal): 1.5 GB"                         'retention_bytes = 1500000000' --set persistence.size=3G
-qlog "100Mi: the 64 MiB floor"                      'retention_bytes = 67108864' --set persistence.size=100Mi
-qlog "4Gi: half is 2 GiB, the node's default: no line" ''   --set persistence.size=4Gi
-qlog "10Gi: no line (renders as before)"            ''   --set persistence.size=10Gi
-qlog "5G: no line"                                  ''   --set persistence.size=5G
+qlog "allInOne, the default 2Gi volume: half, 1 GiB" 'retention_bytes = 1073741824'
+qlog "allInOne 3Gi: 1.5 GiB"                        'retention_bytes = 1610612736' --set persistence.size=3Gi
+qlog "allInOne 500Mi: 250 MiB"                      'retention_bytes = 262144000' --set persistence.size=500Mi
+qlog "allInOne 3G (decimal): 1.5 GB"                'retention_bytes = 1500000000' --set persistence.size=3G
+qlog "allInOne 100Mi: the 64 MiB floor"             'retention_bytes = 67108864' --set persistence.size=100Mi
+qlog "allInOne 4Gi: half is 2 GiB, the node's default: no line" ''   --set persistence.size=4Gi
+qlog "allInOne 10Gi: no line (the node's default stays)" ''   --set persistence.size=10Gi
+qlog "allInOne 5G: no line"                         ''   --set persistence.size=5G
+# Scaled: a third (the shipped logs get a budget of their own next to the controller's log).
+qlog "scaled, the default 2Gi volume: a third, 715827882" 'retention_bytes = 715827882' "${scaled[@]}"
+qlog "scaled 3Gi: a third is 1 GiB"                 'retention_bytes = 1073741824' "${scaled[@]}" --set persistence.size=3Gi
+qlog "scaled 4Gi: a third is 1431655765 (a line, where allInOne has none)" 'retention_bytes = 1431655765' "${scaled[@]}" --set persistence.size=4Gi
+qlog "scaled 5Gi: a third is 1789569706"            'retention_bytes = 1789569706' "${scaled[@]}" --set persistence.size=5Gi
+qlog "scaled 6Gi: a third is 2 GiB, the node's default: no line" '' "${scaled[@]}" --set persistence.size=6Gi
+qlog "scaled 10Gi: no line"                         ''   "${scaled[@]}" --set persistence.size=10Gi
+qlog "scaled 500Mi: 174762666"                      'retention_bytes = 174762666' "${scaled[@]}" --set persistence.size=500Mi
+qlog "scaled 100Mi: the 64 MiB floor"               'retention_bytes = 67108864' "${scaled[@]}" --set persistence.size=100Mi
+qlog "scaled 6G (decimal): a third is 2 GB, under 2 GiB: a line" 'retention_bytes = 2000000000' "${scaled[@]}" --set persistence.size=6G
+qlog "scaled with an existing claim: no line"       ''   "${scaled[@]}" --set persistence.existingClaim=mine
+qlog "scaled without persistence: no line"          ''   "${scaled[@]}" --set persistence.enabled=false
+qlog "scaled: qlog.retentionBytes beats the automatic cap" 'retention_bytes = "512MiB"' "${scaled[@]}" --set qlog.retentionBytes=512MiB
 qlog "1Ti and 1T: no line"                          ''   --set persistence.size=1Ti
 qlog "1.5Gi (not a plain quantity): no line"        ''   --set persistence.size=1.5Gi
 qlog "a leading zero (010Mi): no line"              ''   --set persistence.size=010Mi
@@ -312,7 +374,6 @@ qlog "qlog.retentionBytes=512MiB is written as given" 'retention_bytes = "512MiB
 qlog "qlog.retentionBytes beats the automatic cap on a small volume" 'retention_bytes = "3GiB"' --set qlog.retentionBytes=3GiB
 qlog "qlog.retentionBytes as an integer"            'retention_bytes = 1073741824' --set-json qlog.retentionBytes=1073741824
 qlog "qlog.retentionBytes with an existing claim"   'retention_bytes = "512MiB"' --set persistence.existingClaim=mine --set qlog.retentionBytes=512MiB
-qlog "scaled: the same line (the pods read the same file)" 'retention_bytes = 1073741824' "${scaled[@]}"
 cm_default=$(configmap)
 if grep -qx '\[telemetry.qlog\]' <<<"$(cm_file 00-chart.toml <<<"$cm_default")" && ! grep -q 'retention_bytes' <<<"$(cm_file 10-values.toml <<<"$cm_default")"; then
   ok "qlog: the table is in 00-chart.toml, and not in 10-values.toml"
@@ -324,10 +385,14 @@ if python3 -I -c 'import sys, tomllib; t = tomllib.loads(sys.stdin.read()); asse
 else
   bad "qlog: 00-chart.toml does not parse as it should"
 fi
-# A volume of 4Gi or more: the ConfigMap is what the chart rendered before, byte for byte (the same with the
-# automatic cap switched off by an explicit size is the way to compare: no qlog line at all).
+# A volume at or over the threshold (4Gi allInOne, 6Gi scaled): no qlog text at all, so the ConfigMap is what
+# 0.13.0 rendered, byte for byte (the same goes for an existing claim and for persistence.enabled=false).
 configmap --set persistence.size=10Gi > "$tmp/cm-10gi.yaml"
-if grep -q 'qlog' "$tmp/cm-10gi.yaml"; then bad "qlog: a 10Gi volume renders a qlog table"; else ok "qlog: a 10Gi volume renders no qlog table (as before)"; fi
+if grep -q 'qlog' "$tmp/cm-10gi.yaml"; then bad "qlog: a 10Gi volume renders a qlog table"; else ok "qlog: a 10Gi volume renders no qlog table (the node's default stays)"; fi
+configmap "${scaled[@]}" --set persistence.size=6Gi > "$tmp/cm-6gi-scaled.yaml"
+if grep -q 'qlog' "$tmp/cm-6gi-scaled.yaml"; then bad "qlog: a scaled 6Gi volume renders a qlog table"; else ok "qlog: a scaled 6Gi volume renders no qlog table"; fi
+configmap --set persistence.existingClaim=mine > "$tmp/cm-claim.yaml"
+if grep -q 'qlog' "$tmp/cm-claim.yaml"; then bad "qlog: an existing claim renders a qlog table"; else ok "qlog: an existing claim renders no qlog table"; fi
 for v in lots "-1" "5 XB" 12.5MiB; do
   if out=$(render --set "qlog.retentionBytes=$v" 2>&1); then
     bad "qlog.retentionBytes=$v rendered"

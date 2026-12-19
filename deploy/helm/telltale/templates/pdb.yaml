@@ -1,7 +1,7 @@
 {{- /* REQ: OPS-002, CLU-009 (ADR-295) — the resolver pods' PodDisruptionBudget. Decided from the values
 alone, with no read of the cluster, so `helm template`, Argo CD, Flux and `helm upgrade` render the same. */}}
 {{- if include "telltale.resolverPdb" . }}
-{{- $b := .Values.resolvers.podDisruptionBudget }}
+{{- $b := .Values.resolvers.podDisruptionBudget | default dict }}
 {{- $max := include "telltale.pdbNumber" $b.maxUnavailable }}
 {{- $min := include "telltale.pdbNumber" $b.minAvailable }}
 {{- if and $max $min }}

@@ -135,7 +135,10 @@ config: |
 # install has them. When `config` has no `[[upstream]]` and no `[[upstream_group]]` of its own, the chart
 # adds the installer's default set to the same file, after `config`: the entries that
 # presets/upstreams.toml calls `cloudflare-quad9-tls` (`cloudflare` and `quad9`, group `default`,
-# whichever answers faster). A `config` that names an upstream or a group renders as it always did.
+# whichever answers faster). A `config` that names an upstream or a group gets no default set. Only the
+# array forms with plain keys count: a quoted key (`[["upstream"]]`) is not read, so the defaults are then
+# added beside it and a name used twice stops the node ("duplicate upstream name"): use "" if you write it
+# so. `[[upstream]]` at the start of a line in a multi-line string counts, and the defaults stay out.
 # Names this release does not answer itself, block or find in its cache then go from its address to
 # Cloudflare and Quad9, which see them under their own privacy terms; the transport is encrypted, so the
 # network between cannot read them. An upstream or group of the same name made in the web UI overrides
@@ -297,14 +300,16 @@ ingress:
     secretName: ""
 
 # REQ: OBS-003, OPS-002 (ADR-295) — the query log shares the volume with lists, snapshots, rollups
-# and state.db. Empty (the default): the chart caps `[telemetry.qlog] retention_bytes` at half of
-# `persistence.size` when that is under the node's default of 2 GiB (never under 64 MiB), so a
-# 2Gi volume gets 1 GiB; a volume of 4Gi or more, an `existingClaim` (its size is unknown to the
-# chart) and `persistence.enabled: false` get no line. Or set a size ("512MiB", or bytes) to
-# write that. A `[telemetry.qlog]` in `config` wins. The cap bounds each directory of the
-# query log (the node's own, and one per resolver pod that ships its log), not their sum: with
-# resolver pods, size the volume for the controller's own log plus a share per pod. The upgrade
-# note: a 2Gi to under 4Gi volume holding more than the new cap loses its oldest segments once.
+# and state.db. Empty (the default): the chart caps `[telemetry.qlog] retention_bytes` on a volume it
+# creates, at half of `persistence.size` (a third with `mode: scaled`, where resolver pods ship their
+# logs to the volume too) when that is under the node's default of 2 GiB, and never under 64 MiB:
+# a 2Gi volume gets 1 GiB (715827882 bytes with `mode: scaled`). A volume of 4Gi or more (6Gi or more
+# with `mode: scaled`), an `existingClaim` (its size is unknown to the chart) and
+# `persistence.enabled: false` get no line. Or set a size ("512MiB", or bytes) to write that. A
+# `[telemetry.qlog]` in `config` wins. The cap bounds each directory of the query log (the node's
+# own, and one per resolver pod that ships its log), not their sum: with resolver pods, size the
+# volume for the controller's own log plus a share per pod. Upgrade note: a volume of 2Gi to under
+# 4Gi (6Gi with `mode: scaled`) holding more than the new cap loses its oldest segments once.
 qlog:
   retentionBytes: ""
 

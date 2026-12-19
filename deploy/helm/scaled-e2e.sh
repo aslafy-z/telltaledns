@@ -2,11 +2,11 @@
 # REQ: CLU-009 — T5.10 acceptance on kind with this build's binary: `mode: scaled`.
 #   1. the controller creates the cluster; resolver pods join it with the generated Secret and
 #      turn ready only once synced (so `helm install --wait` passing proves join + sync);
+#   1a. (ADR-295) the resolver Deployment's PodDisruptionBudget and soft spread (none with a DaemonSet).
 #   2. DNS answers through a resolver pod;
 #   3. a node outside Kubernetes (like a Pi) joins through the cluster port with a token from
 #      the controller, and both sides see each other;
 #   4. a deleted resolver pod is replaced by a new member, and the old one leaves at once.
-#   1a. (ADR-295) the resolver Deployment's PodDisruptionBudget and soft spread (none with a DaemonSet).
 #   6. staged rollouts (CLU-013): with nothing set, a change reaches the outside node at once;
 #      after `canaries = ["ephemeral"]` through the settings API, the pods are the canaries and
 #      the outside node gets the next change only after the bake.

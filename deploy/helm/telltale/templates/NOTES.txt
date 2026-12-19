@@ -99,7 +99,7 @@ Resolver pods: a PodDisruptionBudget keeps them up while nodes are drained (reso
 and a soft spread prefers different nodes (resolvers.spread). On a single-node cluster, kubectl
 drain then waits for a replacement pod that cannot be scheduled:
 set resolvers.podDisruptionBudget.enabled: false there (also under Argo CD or Flux).
-{{- else if and .Values.resolvers.podDisruptionBudget.enabled (lt (int .Values.resolvers.replicas) 2) }}
+{{- else if and (.Values.resolvers.podDisruptionBudget | default dict).enabled (lt (int .Values.resolvers.replicas) 2) }}
 
 Resolver pods: no PodDisruptionBudget, because resolvers.replicas is under 2 (a budget on one pod
 only blocks node drains).
