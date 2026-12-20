@@ -64,9 +64,6 @@
   const zoneFields = $derived<Field[]>([
     { key: 'groups', label: t('Seen only by groups'), type: 'multi', omitEmpty: true, options: groupNames,
       help: t('Leave all unticked so every device sees this zone (split horizon when restricted).') },
-    // REQ: DNS-018 (ADR-303) — the zone by the network a query arrives from.
-    { key: 'network_groups', label: t('Seen only from the networks of groups'), type: 'multi', omitEmpty: true, options: groupNames, advanced: true,
-      help: t('Only queries that arrive from these groups’ networks (or Kubernetes workloads) get this zone, whatever groups the device has. An address no group lists arrives from “default”.') },
     { key: 'negative_ttl', label: t('Negative TTL (seconds)'), type: 'number', placeholder: '300', advanced: true },
     { key: 'record', label: t('Records (one per line: name TYPE value)'), type: 'lines',
       placeholder: 'nas.home.arpa A 192.168.1.10\n*.home.arpa A 192.168.1.20',
