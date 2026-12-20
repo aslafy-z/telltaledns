@@ -474,7 +474,7 @@ fn explain_steps(
         ));
     }
     // REQ: DNS-018, UPS-007 (ADR-303) — zones and routes also see the group of the network the
-    // query arrives from; said when one selects on it and it is not one of the device's groups.
+    // query arrives from; said while one selects on it.
     let audience = Audience {
         groups: clients.group_names(ident),
         arrival: clients.arrival_names(ident, req.client, st.workloads),
@@ -483,11 +483,9 @@ fn explain_steps(
         && let Some(a) = audience.arrival.first()
     {
         e.client.arrival = Some(a.to_string());
-        if !audience.groups.contains(a) {
-            e.notes.push(format!(
-                "arrival group {a}: the group of the network the query arrives from (a workload's group, else the network group at this site, else default), which zones with network_groups and routes with match_network_group select on (the device's own groups decide everything else)"
-            ));
-        }
+        e.notes.push(format!(
+            "arrival group {a} (zones with network_groups and routes with match_network_group select on it)"
+        ));
     }
     let group = clients.primary_group(ident);
     let special = match answered_early(policy, &q, req.client, forwarded, audience) {

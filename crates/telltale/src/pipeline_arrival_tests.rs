@@ -451,33 +451,39 @@ fn dns_018_zone_precedence_for_one_apex() {
     );
 }
 
-// REQ: FLT-013, DNS-018 (ADR-303) — Explain decides the zone with the arrival group and names it.
+// REQ: FLT-013, DNS-018 (ADR-303) — Explain decides the zone with the arrival group and names it
+// in a note (the CLI text and the web UI show notes), also when it is one of the device's groups.
 #[test]
 fn flt_013_explain_names_the_arrival_group() {
     let p = node("a", HOMES);
-    let req = |client: &str| crate::explain::Request {
-        name: "nas.home.example",
-        qtype: rtype::A,
-        client: client.parse().unwrap(),
-        mac: None,
-        client_id: Some("phone-1"),
-        site: None,
+    let explain = |client: &str, client_id: Option<&str>| {
+        let req = crate::explain::Request {
+            name: "nas.home.example",
+            qtype: rtype::A,
+            client: client.parse().unwrap(),
+            mac: None,
+            client_id,
+            site: None,
+        };
+        crate::explain::explain_pipeline(&p, &req, |_| None, &|_| {
+            crate::explain::CachedAnswer::Unavailable("none".into())
+        })
+        .unwrap()
     };
-    let home = crate::explain::explain_pipeline(&p, &req(LAN), |_| None, &|_| {
-        crate::explain::CachedAnswer::Unavailable("none".into())
-    })
-    .unwrap();
+    let noted = |e: &crate::explain::Explanation, group: &str| {
+        e.notes
+            .iter()
+            .any(|n| n.starts_with(&format!("arrival group {group} ")))
+    };
+    let home = explain(LAN, Some("phone-1"));
     assert_eq!(home.outcome, crate::explain::Outcome::Local, "{home:?}");
-    assert!(
-        home.notes.iter().any(|n| n.contains("arrival group lan-a")),
-        "{:?}",
-        home.notes
-    );
-    let away = crate::explain::explain_pipeline(&p, &req(EDGE), |_| None, &|_| {
-        crate::explain::CachedAnswer::Unavailable("none".into())
-    })
-    .unwrap();
+    assert!(noted(&home, "lan-a"), "{:?}", home.notes);
+    let own = explain(LAN, None);
+    assert_eq!(own.client.groups, ["lan-a"], "{own:?}");
+    assert!(noted(&own, "lan-a"), "{:?}", own.notes);
+    let away = explain(EDGE, Some("phone-1"));
     assert_ne!(away.outcome, crate::explain::Outcome::Local, "{away:?}");
+    assert!(noted(&away, "default"), "{:?}", away.notes);
 }
 
 // REQ: DNS-018, UPS-007, FLT-005 (ADR-303) — the split horizon fails closed: at a site with a
