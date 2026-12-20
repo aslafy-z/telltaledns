@@ -98,7 +98,13 @@ pub(crate) async fn run(
                 continue;
             };
             if pipeline
-                .lookup_internal(buf[..len].to_vec(), &groups)
+                .lookup_internal(
+                    buf[..len].to_vec(),
+                    crate::pipeline::Views {
+                        groups: &groups,
+                        arrival: &groups,
+                    },
+                )
                 .await
                 .is_some()
             {

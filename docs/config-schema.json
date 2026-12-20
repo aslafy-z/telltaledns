@@ -3327,6 +3327,14 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "match_network_group": {
+          "description": "REQ: UPS-007 (ADR-303) — arrival groups this route applies to (empty = all): the group the\nquery's address gives a device without groups of its own, whatever groups the device has.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "match_qtype": {
           "description": "Query types this route applies to, e.g. `[\"PTR\"]` (empty = all).",
           "type": "array",
@@ -4723,6 +4731,14 @@
           "format": "uint32",
           "default": 300,
           "minimum": 0
+        },
+        "network_groups": {
+          "description": "REQ: DNS-018 (ADR-303) — only queries that arrive from these groups see this zone: the\ngroup the address gives a device without groups of its own. With `groups`, both match.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
         },
         "record": {
           "description": "Records, as in `[[record]]` (names under the zone).",

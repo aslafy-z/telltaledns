@@ -341,7 +341,7 @@ impl<'a> Side<'a> {
             "forward" => cfg
                 .route
                 .iter()
-                .filter(|r| r.match_group.is_empty() && r.match_qtype.is_empty())
+                .filter(|r| r.is_plain())
                 .flat_map(|r| r.match_suffix.iter())
                 .map(|s| (s.to_ascii_lowercase(), None))
                 .collect(),

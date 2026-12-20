@@ -285,6 +285,7 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
             apex,
             data,
             groups: z.groups.iter().map(|g| g.as_str().into()).collect(),
+            network_groups: z.network_groups.iter().map(|g| g.as_str().into()).collect(),
             negative_ttl: z.negative_ttl,
             soa,
             ns,
@@ -294,8 +295,9 @@ pub(crate) fn load_zones(cfg: &Config) -> Result<Vec<crate::pipeline::Zone>, Vec
     if !errors.is_empty() {
         return Err(errors);
     }
-    // Most specific first; group views before the zone for everyone.
-    zones.sort_by_key(|z| (std::cmp::Reverse(z.apex.wire_len()), z.groups.is_empty()));
+    // Most specific first; then (ADR-303) both selectors, `groups`, `network_groups`, and the zone
+    // for everyone. The sort is stable: zones of one rank keep the file's order.
+    zones.sort_by_key(|z| (std::cmp::Reverse(z.apex.wire_len()), z.rank()));
     Ok(zones)
 }
 

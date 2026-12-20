@@ -7001,8 +7001,7 @@ fn base_record(
 /// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited plain forwarded domain from `file`.
 fn base_forward(file: &telltale_config::Config, domain: &str) -> Option<crate::managed::Forward> {
     let route = file.route.iter().find(|r| {
-        r.match_group.is_empty()
-            && r.match_qtype.is_empty()
+        r.is_plain()
             && r.match_suffix
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(domain))
@@ -9560,7 +9559,7 @@ impl ApiBackend {
         };
         let mut out = Vec::new();
         for r in &cfg.route {
-            if !r.match_group.is_empty() || !r.match_qtype.is_empty() {
+            if !r.is_plain() {
                 continue; // per-group or per-type routes aren't "send this domain" routes
             }
             let members: Vec<(Vec<String>, bool)> = cfg
