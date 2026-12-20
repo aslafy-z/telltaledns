@@ -6216,10 +6216,8 @@ export interface components {
         };
         ExplainClient: {
             /**
-             * @description REQ: DNS-018, UPS-007, FLT-013 (ADR-303) — the arrival group, while a zone's
-             *     `network_groups` or a route's `match_network_group` selects on it: the group of the network
-             *     the query arrives from (a workload's group, else the network group at the answering node's
-             *     site, else `default`), whatever groups the device has.
+             * @description The group of the network the query arrives from, while a zone's `network_groups` or a
+             *     route's `match_network_group` selects on it.
              * @example lan-a
              */
             arrival?: string | null;
@@ -8052,9 +8050,8 @@ export interface components {
                  */
                 negativeTtlSeconds: number;
                 /**
-                 * @description REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these
-                 *     groups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to
-                 *     match; the zone is seen by everyone only when both are empty.
+                 * @description Only queries that arrive from these groups' networks see it; empty: every network. With
+                 *     `groups`, both match.
                  */
                 networkGroups?: string[];
                 /**
@@ -11258,9 +11255,8 @@ export interface components {
              */
             negativeTtlSeconds: number;
             /**
-             * @description REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these
-             *     groups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to
-             *     match; the zone is seen by everyone only when both are empty.
+             * @description Only queries that arrive from these groups' networks see it; empty: every network. With
+             *     `groups`, both match.
              */
             networkGroups?: string[];
             /**

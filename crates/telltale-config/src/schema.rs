@@ -825,10 +825,9 @@ pub struct Route {
     /// Client group names this route applies to (empty = all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_group: Vec<SafeString>,
-    /// REQ: UPS-007 (ADR-303) — arrival groups this route applies to (empty = all): a workload's
-    /// group, else the network group at the answering node's site, else `default`, whatever groups
-    /// the device has. Needs a `match_suffix` other than the root. An earlier version refuses this
-    /// key: set it once every node runs a version that has it.
+    // REQ: UPS-007 (ADR-303)
+    /// Groups of the network the query arrives from that this route applies to (empty = all).
+    /// Needs a `match_suffix` other than the root. Set it once every node runs this version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_network_group: Vec<SafeString>,
     /// Query types this route applies to, e.g. `["PTR"]` (empty = all).
@@ -1407,10 +1406,9 @@ pub struct ZoneConfig {
     /// Only these groups see this zone (split horizon); empty: everyone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<SafeString>,
-    /// REQ: DNS-018 (ADR-303) — only queries that arrive from these groups see this zone: a
-    /// workload's group, else the network group at the answering node's site, else `default`.
-    /// With `groups`, both match. An earlier version refuses this key: set it once every node runs
-    /// a version that has it.
+    // REQ: DNS-018 (ADR-303)
+    /// Only queries that arrive from these groups' networks see this zone (empty = all); with
+    /// `groups`, both match. Set it once every node runs this version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_groups: Vec<SafeString>,
     /// TTL of negative answers (NXDOMAIN, no data), in seconds.

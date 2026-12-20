@@ -790,10 +790,9 @@ pub struct ExplainClient {
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<ExplainWorkload>,
-    /// REQ: DNS-018, UPS-007, FLT-013 (ADR-303) — the arrival group, while a zone's
-    /// `network_groups` or a route's `match_network_group` selects on it: the group of the network
-    /// the query arrives from (a workload's group, else the network group at the answering node's
-    /// site, else `default`), whatever groups the device has.
+    // REQ: DNS-018, UPS-007, FLT-013 (ADR-303)
+    /// The group of the network the query arrives from, while a zone's `network_groups` or a
+    /// route's `match_network_group` selects on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = "lan-a")]
     pub arrival: Option<String>,
@@ -1014,9 +1013,9 @@ pub struct ZoneInfo {
     pub name: String,
     /// Groups that see it (split horizon); empty: every group.
     pub groups: Vec<String>,
-    /// REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these
-    /// groups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to
-    /// match; the zone is seen by everyone only when both are empty.
+    // REQ: DNS-018 (ADR-303)
+    /// Only queries that arrive from these groups' networks see it; empty: every network. With
+    /// `groups`, both match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_groups: Vec<String>,
     /// Records loaded (from the file and inline).
