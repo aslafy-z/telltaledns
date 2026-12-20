@@ -922,11 +922,20 @@ negative_ttl = 300
 name = "intranet.corp.example.com"
 type = "A"
 value = "10.10.0.5"
+
+[[zone]]
+name = "home.example"
+network_groups = ["lan"]            # only queries that arrive from the network of the group lan
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "192.168.1.10"
 ```
 - Answers are authoritative (AA). The zone's apex and names that only have names below them exist (no data, not NXDOMAIN). Negative answers carry the zone's SOA, owned by its apex, with `negative_ttl`.
 - **SOA and NS at the apex** (`dig SOA home.example`, `dig NS home.example`) answer with the zone file's own records. Without a file, or a file without them, they're made up as resolvers serving local zones do: `localhost.` as the name server, `hostmaster.<zone>` as the contact, and `negative_ttl` as the SOA minimum.
 - **Split horizon:** with `groups`, only those groups' devices see the zone; everyone else resolves the domain normally (the public answer). Several zones for the same domain can serve different groups.
-- The most specific zone wins (`a.corp.example.com` over `corp.example.com`). Zones are answered before filtering, like local records.
+- **By the network a query arrives from:** with `network_groups`, only queries that arrive from those groups' networks see the zone, whatever groups the device has: the group its address gives a device without groups of its own (see [Different answers per network](#different-answers-per-network-split-horizon)). With both `groups` and `network_groups`, both have to match.
+- The most specific zone wins (`a.corp.example.com` over `corp.example.com`). Among zones for the same domain, a zone with both `groups` and `network_groups` comes first, then one with `groups`, then one with `network_groups`, then the zone for everyone; zones of the same kind are used in the order of the file. Zones are answered before filtering, like local records.
 - **A zone answers before a `[[route]]`.** A name under a zone that the zone does not hold is NXDOMAIN, also when a route forwards that part of the domain: a zone for `example.com` covers `ad.example.com`, so a forwarded `ad.example.com` is not reached while that zone is served, from a direct query or from a CNAME that points there. To forward a subdomain, do not serve its parent as a zone: write the parent's names as local records, which let every other name go on to the routes. `telltale config check` warns about a route for a domain that a zone covers.
 - A zone record that is a CNAME to a name outside the zones is resolved like a local record's (see [Local records](#local-records)); a target under a zone that does not hold it gets the zone's NXDOMAIN.
 - Zone files use the record types local records support (A, AAAA, CNAME, PTR, TXT, MX, SRV), plus the apex's SOA and NS. Changes need a reload (`SIGHUP`).
@@ -1264,6 +1273,9 @@ networks = ["192.168.10.0/24"]
   `[[client]]` entry with its own `groups` still wins. Naming a device (in the UI or with a
   `[[client]]` entry without `groups`) keeps it in its network's group. Devices outside every
   network are in `default`.
+- **The network still counts for zones and routes:** a zone with `network_groups` and a route with
+  `match_network_group` select on the group of the network a query arrives from, also for a device
+  that has groups of its own (see [Different answers per network](#different-answers-per-network-split-horizon)).
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
 - **A network belongs to one group:** the same CIDR in two groups is a configuration error,
@@ -1320,6 +1332,11 @@ nodes = ["site:home1"]
   replaced), and a node whose site no group names has the groups without `nodes`.
 - **`nodes` says where a network counts, not who may use the group.** A `[[client]]` with `groups`
   puts its device in them at every site, and a token restricted to a group acts at every site.
+- **Zones and routes can follow the site a query arrives at.** A zone with `network_groups` and a
+  route with `match_network_group` look at the group the query's address has at the node's site
+  (its network group there, else the site's default), so two homes that reuse a range each get
+  their own zone and route, also for a device known by client ID with groups of its own (see
+  [Different answers per network](#different-answers-per-network-split-horizon)).
 - **The group follows the node that answers.** Devices must reach their site's node with their own
   address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
   site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
@@ -1385,13 +1402,20 @@ upstreams = "privacy"
   group. The group's card shows the choice.
 - **What wins,** most specific first:
   1. a `[[route]]` for a domain (`match_suffix`), such as `home.arpa` to your router, applies
-     to every group, so local names keep working;
-  2. a `[[route]]` with `match_group` naming the group (for example, only its `TXT`
-     questions);
+     to every group, so local names keep working; the longest domain wins;
+  2. a `[[route]]` without a domain, with `match_group` naming the group (for example, only its
+     `TXT` questions) or `match_network_group` naming the group of the network the query
+     arrives from;
   3. the group's `upstreams`;
   4. `default`.
-- **A device in several groups** (a network group plus a `[[client]]` group) goes where its
-  highest-priority group with `upstreams` says.
+
+  `match_group`, `match_network_group` and `match_qtype` are conditions: a route applies only
+  when every condition it sets holds, and they don't make a route rank higher. Between routes
+  that apply with a domain of the same length (or with none), the first in the file wins.
+- **A device in several groups** (a `[[client]]` entry with several `groups`) goes where its
+  highest-priority group with `upstreams` says. A device with groups of its own is never also in
+  its network's group: that group's `upstreams` don't apply to it, but a route with
+  `match_network_group` does.
 - **Reverse lookups of private addresses** (`20.1.168.192.in-addr.arpa`) from the group's
   devices are answered here, not sent to its upstream servers: those are often a public family
   or privacy resolver, and these names describe your network. Only a `[[route]]` sends them
@@ -1524,10 +1548,57 @@ value = "0 5 631 printer.lab.example.org"
 ```
 - **Devices on other networks** get the public answer for `internal.example.org` names, and resolve `lab.example.org` normally.
 - **A rewrite or a zone?** A rewrite answers with an address (A, or AAAA for an IPv6 address) or a CNAME, and leaves every other name to the upstreams. A zone holds any type local records support (A, AAAA, CNAME, PTR, TXT, MX, SRV), and answers "no such name" for names it doesn't have, so the groups that see it never send that domain to a public resolver.
-- **One domain for several networks, as a zone:** one `[[zone]]` with the same `name` per group, each with its own records. A zone without `groups` for the same domain answers everyone else (the groups' own zones are used first); without one, devices outside those groups resolve the domain normally. The same zone twice for the same groups is a configuration error.
-- **What answers first,** for one question: [local records](#local-records) (`[[record]]`, and names added in **Names on my network**), for every device; then the zones the device's groups see; then quick rules and blocking; then the rewrites of the device's highest-priority group. So don't also give a per-network name a local record, which every network would get, and remember that a blocked name isn't rewritten while a name in a zone is answered before blocking. A device in several groups sees the zones of all of them.
+- **One domain for several networks, as a zone:** one `[[zone]]` with the same `name` per group, each with its own records. A zone without `groups` for the same domain answers everyone else (the groups' own zones are used first); without one, devices outside those groups resolve the domain normally. The same zone twice for the same groups and the same `network_groups` is a configuration error.
+- **What answers first,** for one question: [local records](#local-records) (`[[record]]`, and names added in **Names on my network**), for every device; then the zones the device's groups and the network it asks from see; then quick rules and blocking; then the rewrites of the device's highest-priority group. So don't also give a per-network name a local record, which every network would get, and remember that a blocked name isn't rewritten while a name in a zone is answered before blocking. A device in several groups sees the zones of all of them.
 - **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](#seeing-real-client-ips)).
 - **Check it** with `telltale explain nas.internal.example.org --client 10.10.0.5 -c telltale.toml`, or **Explain** in the UI, from an address on each network.
+
+**Devices that keep their groups everywhere.** A device recognized by its client ID (`id:` in `[[client]] match`, from the DoT or DoQ name or the DoH path) with groups of its own keeps them on every network, which is what its filtering needs. For a zone or a route that belongs to a network, select on the network the query arrives from instead: `[[zone]] network_groups` and `[[route]] match_network_group`. The **arrival group** of a query is the group its address gives a device without groups of its own: a Kubernetes pod's workload group (its label, or a `[[kubernetes.map]]` rule), else the most specific network group at the node's site, else the site's default group, else `default`. For a device without groups of its own it is the group it already has.
+```toml
+[[group]]
+name = "lan-a"
+nodes = ["site:a"]                  # site A's default group
+
+[[group]]
+name = "lan-b"
+nodes = ["site:b"]                  # site B's, which reuses site A's addresses
+
+[[group]]
+name = "internet"                   # the edge proxy that passes TLS through
+networks = ["198.51.100.10/32", "198.51.100.11/32"]
+
+[[client]]
+name = "phone"
+match = ["id:phone-1"]              # phone-1.dns.home.example
+groups = ["roaming"]                # its filtering, everywhere
+
+[[zone]]
+name = "home.example"
+network_groups = ["lan-a"]
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "192.168.1.10"
+
+[[route]]
+match_suffix = ["home.example"]
+match_network_group = ["lan-b"]
+upstream_group = "lan-b-dns"        # site B's own DNS server
+```
+
+| Where the phone asks from | Arrival group | Filtering | `nas.home.example` |
+|---|---|---|---|
+| Site A's network | `lan-a` | `roaming` | `192.168.1.10`, from the zone |
+| Site B's network | `lan-b` | `roaming` | site B's DNS server |
+| Mobile data, through the edge proxy | `internet` | `roaming` | the public answer |
+
+- **Only zones and routes look at it.** Lists, quick rules, block mode, rewrites, safe search, DNS64, schedules, the query log's group and the statistics follow the device's own groups. With `groups` (or `match_group`) as well, both have to match.
+- **Which zone wins** for one domain: one with both keys, then one with `groups`, then one with `network_groups`, then the zone for everyone ([Local zones](#local-zones)). A route's `match_network_group` is a condition like `match_group`: see "What wins" in [Upstream servers per group](#upstream-servers-per-group).
+- **A server that asks back.** A route that sends a domain to a DNS server on your network, which sends the names it doesn't know back to TelltaleDNS, needs that server's address in a network group of its own. Otherwise its query arrives from the site's default group, takes the route again, and loops.
+- **Behind a proxy that rewrites the address** (PROXY protocol, `X-Forwarded-For`), the address that counts is the one it gives: the device's public address arrives from the site default, not from the proxy's network group.
+- **Check it** with `telltale explain nas.home.example --client 192.168.1.30 --client-id phone-1 -c telltale.toml`: while a zone or a route selects on the arrival group, a note names it when it is not one of the device's own groups.
+- **Set it only once every node runs a version that has it.** An older node refuses a configuration with `network_groups` or `match_network_group` and keeps serving its last version.
+- The zone list in the web UI and `GET /api/v1/zones` don't show `network_groups` yet: a zone that sets only that key is listed as seen by everyone. `PUT /api/v1/zones/{name}` takes it in its body, like the other `[[zone]]` fields.
 - **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). In the web UI, **Names on my network** lists the zones and the groups that see them, and **Manage zones** edits them (the **Seen only by groups** field); on the Groups page a group's **Rewrites** field edits its rewrites. File changes apply on reload (`SIGHUP`).
 
 ### DNS64

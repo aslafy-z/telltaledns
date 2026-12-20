@@ -334,6 +334,7 @@ groups = ["office"]
 name = "intranet.corp.example.com"
 type = "A"
 value = "10.10.0.5"</code></pre>
+      <p>With <code>network_groups</code>, only queries that arrive from those groups' networks see it, also from a device known by client ID that keeps its own groups (and so its filtering) everywhere. <code>[[route]] match_network_group</code> does the same for a route.</p>
     </div>
     <div class="panel" id="local-api"><h3>API</h3>
       <ul>
