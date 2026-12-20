@@ -634,16 +634,15 @@ impl Router {
 
     /// REQ: UPS-007, OBS-015 (ADR-273) — whether every query has an upstream group to go to: the
     /// group `default` exists (it takes what no route matches), or one route applies to every
-    /// query type, every client group and every name (no `match_qtype`, no `match_group`, no
-    /// `match_network_group`, and no `match_suffix` or the root `.`). A route for some types,
-    /// clients or suffixes leaves the rest to `default`. Read when health is read;
-    /// [`Router::select`] is the query path.
+    /// query type, every client group and every name (no `match_qtype`, no `match_group`, and no
+    /// `match_suffix` or the root `.`; a route with `match_network_group` has a suffix, ADR-303). A
+    /// route for some types, clients or suffixes leaves the rest to `default`. Read when health is
+    /// read; [`Router::select`] is the query path.
     pub fn unrouted_has_upstream(&self) -> bool {
         self.default.is_some()
             || self.routes.iter().any(|r| {
                 r.qtypes.is_empty()
                     && r.client_groups.is_empty()
-                    && r.network_groups.is_empty()
                     && (r.suffixes.is_empty() || r.suffixes.iter().any(NameBuf::is_root))
             })
     }

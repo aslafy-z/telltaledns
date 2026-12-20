@@ -2142,12 +2142,7 @@ impl Pipeline {
                     prefix,
                     exclude,
                     groups: audience.groups.to_vec(),
-                    // Nothing reads it while no route selects on arrival: no allocation then.
-                    arrival: if st.policy.clients.arrival_used() {
-                        audience.arrival.to_vec()
-                    } else {
-                        Vec::new()
-                    },
+                    arrival: audience.arrival.to_vec(),
                 });
         match self.cache.get(&key, &q.qname, &client, start, out) {
             Lookup::Hit { len, prefetch } => {
