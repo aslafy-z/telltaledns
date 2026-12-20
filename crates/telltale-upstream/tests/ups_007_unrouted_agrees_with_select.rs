@@ -1,8 +1,10 @@
 //! REQ: UPS-007, OBS-015 (ADR-273) — `Router::unrouted_has_upstream` says what `Router::select`
 //! does: over every set of up to three route kinds (suffix none, the root, one name, a name and
-//! its parent, two names; query type none or A; client group none or `kids`; and a client group's
-//! own upstream group), with and without `default`, "true" means a group answers every probe
-//! (names, query types, client groups) and "false" means some probe has none. No clock, no random.
+//! its parent, two names; query type none or A; client group none or `kids`; arrival group none
+//! or `kids` (ADR-303, on a route with a suffix other than the root); and a client group's own
+//! upstream group), with and without `default`, "true" means a group answers every probe (names,
+//! query types, client groups, arrival groups) and "false" means some probe has none. No clock, no
+//! random.
 
 #![allow(clippy::unwrap_used)]
 
@@ -28,9 +30,12 @@ fn kinds() -> Vec<Kind> {
     let mut out = Vec::new();
     for (suffix, names) in suffixes {
         for qtype in [false, true] {
-            for client in [false, true] {
+            for (client, arrival) in [(false, false), (true, false), (false, true), (true, true)] {
                 if names.is_empty() && !qtype && !client {
                     continue; // a route needs one of the three
+                }
+                if arrival && (names.is_empty() || names.contains(&".")) {
+                    continue; // REQ: UPS-007 (ADR-303) — the key needs a suffix, not the root
                 }
                 let mut lines = vec!["[[route]]".to_owned()];
                 if !names.is_empty() {
@@ -43,9 +48,12 @@ fn kinds() -> Vec<Kind> {
                 if client {
                     lines.push("match_group = [\"kids\"]".to_owned());
                 }
+                if arrival {
+                    lines.push("match_network_group = [\"kids\"]".to_owned());
+                }
                 lines.push("upstream_group = \"other\"".to_owned());
                 let toml = lines.join("\n") + "\n";
-                let label = format!("{suffix}/qtype={qtype}/client={client}");
+                let label = format!("{suffix}/qtype={qtype}/client={client}/arrival={arrival}");
                 out.push(Kind { label, toml });
             }
         }
@@ -101,6 +109,7 @@ fn ups_007_unrouted_has_upstream_agrees_with_select() {
     let names = ["a.b", "corp.example", "x.corp.example", "example", "."];
     let qtypes = [rtype::A, rtype::AAAA, rtype::TXT];
     let clients: [&[&str]; 5] = [&[], &["kids"], &["teens"], &["kids", "teens"], &["other"]];
+    let arrivals: [&[&str]; 3] = [&[], &["kids"], &["other"]];
 
     let mut sets: Vec<Vec<&Kind>> = vec![vec![]];
     for (i, a) in kinds.iter().enumerate() {
@@ -120,9 +129,13 @@ fn ups_007_unrouted_has_upstream_agrees_with_select() {
             for name in names {
                 for qtype in qtypes {
                     for groups in clients {
-                        let found = router.select(&question(name, qtype), groups).is_some();
-                        every_probe &= found;
-                        some_probe_without |= !found;
+                        for arrival in arrivals {
+                            let found = router
+                                .select_arriving(&question(name, qtype), groups, arrival)
+                                .is_some();
+                            every_probe &= found;
+                            some_probe_without |= !found;
+                        }
                     }
                 }
             }

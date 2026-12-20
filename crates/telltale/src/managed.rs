@@ -1049,11 +1049,11 @@ pub(crate) fn apply_one_of(cfg: &mut Config, e: &Entries) {
     }
 }
 
-/// REQ: API-011, CLU-003 (ADR-243) — whether `cfg` has a per-group or per-qtype `[[route]]`
-/// matching `domain`: `/api/v1/forwards` only manages plain domain-forwarding routes.
+/// REQ: API-011, CLU-003 (ADR-243) — whether `cfg` has a per-group, per-network-group or per-qtype
+/// `[[route]]` matching `domain`: `/api/v1/forwards` only manages plain domain-forwarding routes.
 pub(crate) fn has_non_plain_route(cfg: &Config, domain: &str) -> bool {
     cfg.route.iter().any(|r| {
-        (!r.match_group.is_empty() || !r.match_qtype.is_empty())
+        !r.is_plain()
             && r.match_suffix
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(domain))
@@ -1064,7 +1064,7 @@ pub(crate) fn has_non_plain_route(cfg: &Config, domain: &str) -> bool {
 /// its generated `forward:<domain>` upstream group and upstreams if nothing else references them.
 fn remove_plain_forward(cfg: &mut Config, domain: &str) {
     for r in &mut cfg.route {
-        if r.match_group.is_empty() && r.match_qtype.is_empty() {
+        if r.is_plain() {
             r.match_suffix.retain(|s| !s.eq_ignore_ascii_case(domain));
         }
     }
@@ -1290,6 +1290,7 @@ pub(crate) fn merge_unvalidated(file: &Config, e: &Entries, override_base: bool)
                 cfg.route.push(Route {
                     match_suffix: vec![d],
                     match_group: Vec::new(),
+                    match_network_group: Vec::new(),
                     match_qtype: Vec::new(),
                     upstream_group: g,
                     dnssec_nta: true,

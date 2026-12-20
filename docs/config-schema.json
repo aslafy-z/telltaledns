@@ -3327,6 +3327,14 @@
             "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
           }
         },
+        "match_network_group": {
+          "description": "Groups of the network the query arrives from that this route applies to (empty = all).\nNeeds a `match_suffix` other than the root. Set it once every node runs this version.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "match_qtype": {
           "description": "Query types this route applies to, e.g. `[\"PTR\"]` (empty = all).",
           "type": "array",
@@ -4723,6 +4731,14 @@
           "format": "uint32",
           "default": 300,
           "minimum": 0
+        },
+        "network_groups": {
+          "description": "Only queries that arrive from these groups' networks see this zone (empty = all); with\n`groups`, both match. Set it once every node runs this version.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
         },
         "record": {
           "description": "Records, as in `[[record]]` (names under the zone).",

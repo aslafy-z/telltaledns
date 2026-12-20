@@ -33,6 +33,8 @@ backup = ["isp-dns"]                          # UPS-013: asked only while no mem
 match_suffix = ["corp.example.com", "168.192.in-addr.arpa"]
 upstream_group = "ad-only"
 dnssec_nta = true                             # local zones are usually unsigned
+# match_group = ["kids"]                      # the device's groups (FLT-005)
+# match_network_group = ["lan-a"]             # the group of the network the query arrives from (ADR-303)
 
 [[upstream]]                                  # DNS-022: a stub zone (BIND static-stub)
 name = "lab-stub"

@@ -133,40 +133,68 @@ fn upstream_tls(u: &crate::schema::Upstream, s: &str, p: &str, r: &mut Report<'_
     }
 }
 
+/// REQ: DNS-018, UPS-007 (ADR-303) — only an address in a group's `networks`, or a Kubernetes
+/// workload mapped to it, arrives from a group (an unlisted address arrives from `default`): a
+/// group without `networks` named in either key is warned about.
+fn no_arrival(cfg: &Config, path: &str, names: &[crate::SafeString], r: &mut Report<'_>) {
+    for n in names {
+        if n.as_str() != "default"
+            && cfg
+                .group
+                .iter()
+                .any(|g| g.name == *n && g.networks.is_empty())
+        {
+            let who = if cfg.kubernetes.enabled {
+                "only a Kubernetes workload mapped to it"
+            } else {
+                "nothing"
+            };
+            r.warn(format!(
+                "{path}: group `{n}` has no networks, so {who} arrives from it"
+            ));
+        }
+    }
+}
+
 // REQ: OBS-010 (T7.13) — event sinks: unique names and what each kind needs.
-// REQ: DNS-018 (T7.22) — zones: a valid, unique apex; known groups; records under it.
+// REQ: DNS-018 (T7.22) — zones: a valid apex, unique for its groups and (ADR-303) network
+// groups; known groups; records under it.
 fn zones(cfg: &Config, r: &mut Report<'_>) {
     let mut apexes = HashSet::new();
     let lower = |s: &str| s.trim_end_matches('.').to_ascii_lowercase();
+    let sorted = |gs: &[crate::SafeString]| {
+        let mut g: Vec<String> = gs.iter().map(ToString::to_string).collect();
+        g.sort();
+        g
+    };
     for (i, z) in cfg.zone.iter().enumerate() {
         let apex = lower(&z.name);
         if apex.is_empty() || apex.split('.').any(str::is_empty) {
             r.err(format!("zone[{i}].name"), "a domain, e.g. home.example.com");
         }
-        let key = (apex.clone(), {
-            let mut g: Vec<String> = z
-                .groups
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect();
-            g.sort();
-            g
-        });
-        if !apexes.insert(key) {
+        if !apexes.insert((apex.clone(), sorted(&z.groups), sorted(&z.network_groups))) {
             r.err(
                 format!("zone[{i}].name"),
-                "the same zone twice for the same groups",
+                "the same zone twice for the same groups and network groups",
             );
         }
         if z.file.is_none() && z.record.is_empty() {
             r.err(format!("zone[{i}]"), "give a file or records");
         }
-        for (j, g) in z.groups.iter().enumerate() {
-            if g.as_str() != "default" && !cfg.group.iter().any(|x| x.name == *g) {
-                r.err(
-                    format!("zone[{i}].groups[{j}]"),
-                    format!("no group `{}`", g.as_str()),
-                );
+        no_arrival(
+            cfg,
+            &format!("zone[{i}].network_groups"),
+            &z.network_groups,
+            r,
+        );
+        for (key, names) in [("groups", &z.groups), ("network_groups", &z.network_groups)] {
+            for (j, g) in names.iter().enumerate() {
+                if g.as_str() != "default" && !cfg.group.iter().any(|x| x.name == *g) {
+                    r.err(
+                        format!("zone[{i}].{key}[{j}]"),
+                        format!("no group `{}`", g.as_str()),
+                    );
+                }
             }
         }
         for (j, rec) in z.record.iter().enumerate() {
@@ -190,7 +218,13 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
                 let same_groups = z.groups.is_empty()
                     || route.match_group.is_empty()
                     || z.groups.iter().any(|g| route.match_group.contains(g));
-                if !apex.is_empty() && covered && same_groups {
+                // REQ: DNS-018, UPS-007 (ADR-303) — and the same arrival groups.
+                let same_arrival = z.network_groups.is_empty()
+                    || route.match_network_group.is_empty()
+                    || z.network_groups
+                        .iter()
+                        .any(|g| route.match_network_group.contains(g));
+                if !apex.is_empty() && covered && same_groups && same_arrival {
                     r.warn(format!(
                         "route[{i}] for {s} is under the zone {apex}: zones answer first, so a name the zone does not hold is NXDOMAIN and never reaches the route (list the names as local records, or serve a zone that does not cover {s})"
                     ));
@@ -2586,11 +2620,12 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
         }
         if route.match_suffix.is_empty()
             && route.match_group.is_empty()
+            && route.match_network_group.is_empty()
             && route.match_qtype.is_empty()
         {
             r.err(
                 &p,
-                "needs at least one of match_suffix, match_group, match_qtype",
+                "needs at least one of match_suffix, match_group, match_network_group, match_qtype",
             );
         }
         for (j, s) in route.match_suffix.iter().enumerate() {
@@ -2600,6 +2635,20 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
                     format!("invalid domain `{s}`"),
                 );
             }
+        }
+        // REQ: UPS-007 (ADR-303) — explicit routes rank before a group's own `upstreams`
+        // (ADR-096): an arrival route for every name would take devices away from theirs.
+        if !route.match_network_group.is_empty()
+            && (route.match_suffix.is_empty()
+                || route
+                    .match_suffix
+                    .iter()
+                    .any(|s| s.as_str().trim_end_matches('.').is_empty()))
+        {
+            r.err(
+                format!("{p}.match_suffix"),
+                "match_network_group needs a match_suffix other than the root",
+            );
         }
     }
 }
@@ -2709,8 +2758,10 @@ fn at_private_address(u: &crate::schema::Upstream) -> bool {
 /// questions (or every type), and it has no suffix or one that covers private reverse names
 /// (`.`, `arpa`, `in-addr.arpa`, `ip6.arpa`, or a name below the last two).
 fn forwards_private_reverse(route: &crate::schema::Route, group: &str) -> bool {
-    let for_group =
-        route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group);
+    // REQ: UPS-007 (ADR-303) — a route by arrival covers the group's devices on some networks
+    // only: elsewhere their lookups still get NXDOMAIN.
+    let for_group = route.match_network_group.is_empty()
+        && (route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group));
     let ptr = route.match_qtype.is_empty()
         || route.match_qtype.iter().any(|t| {
             t.as_str().eq_ignore_ascii_case("PTR") || t.as_str().eq_ignore_ascii_case("TYPE12")
@@ -3039,6 +3090,21 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 ));
             }
         }
+        // REQ: UPS-007 (ADR-303) — as for `match_group`: an unknown name is a warning, so a
+        // group used by the route can be renamed or removed without refusing the configuration.
+        for g in &route.match_network_group {
+            if !groups.contains(g.as_str()) {
+                r.warn(format!(
+                    "route[{i}].match_network_group: no group `{g}` is configured, so this route never applies"
+                ));
+            }
+        }
+        no_arrival(
+            cfg,
+            &format!("route[{i}].match_network_group"),
+            &route.match_network_group,
+            r,
+        );
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");

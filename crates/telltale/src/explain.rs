@@ -17,7 +17,7 @@ use telltale_proto::{
 };
 use telltale_upstream::Question;
 
-use crate::pipeline::{Dynamic, FilterState, Pipeline, ScheduleNow, unix_now};
+use crate::pipeline::{Audience, Dynamic, FilterState, Pipeline, ScheduleNow, unix_now};
 
 /// What to explain.
 #[derive(Debug, Clone)]
@@ -164,6 +164,10 @@ pub(crate) struct ClientInfo {
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workload: Option<WorkloadInfo>,
+    /// REQ: DNS-018, UPS-007, FLT-013 (ADR-303) — the arrival group zones and routes select on,
+    /// while one of them does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) arrival: Option<String>,
 }
 
 /// REQ: FLT-017 — a pod address's workload, its pod, and where the group came from.
@@ -407,6 +411,7 @@ fn explain_steps(
             site: own.site_scoped().then(|| clients.site().to_owned()),
             groups_by_site,
             workload: workload.as_ref().map(|(w, _)| w.clone()),
+            arrival: None,
         },
         outcome: Outcome::Resolved,
         summary: String::new(),
@@ -468,9 +473,22 @@ fn explain_steps(
             req.client
         ));
     }
-    let groups = clients.group_names(ident);
+    // REQ: DNS-018, UPS-007 (ADR-303) — zones and routes also see the group of the network the
+    // query arrives from; said while one selects on it.
+    let audience = Audience {
+        groups: clients.group_names(ident),
+        arrival: clients.arrival_names(ident, req.client, st.workloads),
+    };
+    if clients.arrival_used()
+        && let Some(a) = audience.arrival.first()
+    {
+        e.client.arrival = Some(a.to_string());
+        e.notes.push(format!(
+            "arrival group {a} (zones with network_groups and routes with match_network_group select on it)"
+        ));
+    }
     let group = clients.primary_group(ident);
-    let special = match answered_early(policy, &q, req.client, forwarded, groups) {
+    let special = match answered_early(policy, &q, req.client, forwarded, audience) {
         Ok(special) => special,
         Err((outcome, summary)) => {
             e.outcome = outcome;
@@ -489,7 +507,7 @@ fn explain_steps(
                     pause: st.pause,
                     qtype: req.qtype,
                 };
-                explain_chased(&mut e, st, &cx, &q, groups, source, cached);
+                explain_chased(&mut e, st, &cx, &q, audience, source, cached);
             }
             return Ok(e);
         }
@@ -572,8 +590,11 @@ fn explain_steps(
     }
 
     // Step 7+: where a forwarded query goes.
-    let groups = clients.group_names(ident);
-    let selection = st.dynamic.router.select(&Question::from_query(&q), groups);
+    let selection = st.dynamic.router.select_arriving(
+        &Question::from_query(&q),
+        audience.groups,
+        audience.arrival,
+    );
     e.view = selection.as_ref().map(|s| s.view);
     // Same rules as the pipeline's `resolve_or_defer`.
     if special == Some(Special::PrivatePtr)
@@ -1032,13 +1053,13 @@ fn explain_chased(
     st: &State<'_>,
     cx: &ChainCx<'_>,
     q: &Query<'_>,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
     source: &impl Fn(&str) -> Option<Vec<u8>>,
     cached: CachedReader<'_>,
 ) {
     use crate::pipeline::chase::{Chased, local_chase_target};
     let router = &st.dynamic.router;
-    let (target, special) = match local_chase_target(cx.policy, router, q, groups, cx.group) {
+    let (target, special) = match local_chase_target(cx.policy, router, q, audience, cx.group) {
         Chased::No | Chased::Local => return,
         Chased::TooLong => {
             e.summary = "answered from local records, but the chain of CNAMEs is longer than 8 names, or passes back and forth between local sources: SERVFAIL".into();
@@ -1104,9 +1125,9 @@ fn explain_chased(
     let tq = build_query(&mut buf, 0, &target, q.qtype, class::IN, true, None)
         .ok()
         .and_then(|n| parse_query(buf.get(..n)?).ok());
-    let selection = tq
-        .as_ref()
-        .and_then(|tq| router.select(&Question::from_query(tq), groups));
+    let selection = tq.as_ref().and_then(|tq| {
+        router.select_arriving(&Question::from_query(tq), audience.groups, audience.arrival)
+    });
     match selection {
         // REQ: DNS-019 (ADR-014, ADR-199) — a private reverse name, and `resolver.arpa`, stay local.
         Some(sel)
@@ -1275,7 +1296,7 @@ pub(crate) fn answered_early(
     q: &telltale_proto::Query<'_>,
     client: IpAddr,
     forwarded: bool,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
 ) -> Result<Option<Special>, (Outcome, String)> {
     if !forwarded && !telltale_policy::is_allowed(&policy.allowed, client) {
         return Err((
@@ -1307,12 +1328,9 @@ pub(crate) fn answered_early(
             if policy.local.answer(q, &mut out, None).is_some() {
                 return Err((Outcome::Local, "answered from local records".into()));
             }
-            // REQ: DNS-018 — an authoritative zone this client's groups see answers before
-            // any filtering (the pipeline's `zone_hit`).
-            if let Some(z) = policy.zones.iter().find(|z| {
-                q.qname.is_subdomain_of(&z.apex)
-                    && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-            }) {
+            // REQ: DNS-018 — an authoritative zone this client sees answers before any filtering
+            // (the pipeline's `zone_hit`).
+            if let Some(z) = policy.zone_for(q, audience) {
                 return Err((
                     Outcome::Local,
                     format!(

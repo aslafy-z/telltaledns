@@ -100,6 +100,13 @@
     removeForward: t('Remove'),
   };
 
+  // REQ: DNS-018 (ADR-303) — who sees a zone: its groups and the arrival groups it is limited to.
+  function seenBy(z: S['ZoneInfo']): string {
+    const parts = z.groups.length ? [z.groups.join(', ')] : [];
+    if (z.networkGroups?.length) parts.push(t('arriving from {groups}', { groups: z.networkGroups.join(', ') }));
+    return parts.length ? parts.join(' · ') : words.everyone;
+  }
+
   function load() {
     Promise.all([api.localNames(), api.forwards()])
       .then(([n, f]) => {
@@ -360,7 +367,7 @@
               <tr>
                 <td class="mono" translate="no">{z.name}</td>
                 <td class="num">{z.records}</td>
-                <td class="small">{z.groups.length ? z.groups.join(', ') : words.everyone}</td>
+                <td class="small">{seenBy(z)}</td>
                 <td class="small mono">{z.file ?? words.byFile}</td>
                 <td class="num"><a class="small" href={href('/explain', { name: z.name, client: '127.0.0.1' })}>{words.testZone}</a></td>
               </tr>

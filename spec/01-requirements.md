@@ -24,7 +24,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 | DNS-015 | P1 | ECS (RFC 7871): strip, pass through, or substitute per upstream; never leak ECS by default. |
 | DNS-016 | P1 | DNS64 (RFC 6147) per group. |
 | DNS-017 | P0 | Conditional forwarding / per-domain upstream routing, including reverse zones (Pi-hole `rev-server` parity). |
-| DNS-018 | P1 | Local zones: a small authoritative zone loaded from an RFC 1035 zone file or config (split-horizon views per group). |
+| DNS-018 | P1 | Local zones: a small authoritative zone loaded from an RFC 1035 zone file or config (split-horizon views per group, or per the group of the network a query arrives from, ADR-303). |
 | DNS-019 | P0 | Refuse ANY queries (RFC 8482 minimal response), refuse zone transfers (AXFR, IXFR) without forwarding, and drop malformed packets cheaply. |
 | DNS-020 | P1 | PROXY protocol v2 on TCP/DoT/DoH listeners, to preserve client IPs behind load balancers. |
 | DNS-021 | P2 | NSID (RFC 5001), off by default: a query that asks for it gets the answering node's name, so a client can tell which node or pod answered behind a shared address (owner request 2026-10-09, from Technitium #1932). |
@@ -39,7 +39,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 | UPS-004 | P0 | A built-in preset catalog covering every Pi-hole preset (Google, OpenDNS, Level3, Comodo, Quad9 filtered/unfiltered/ECS, Cloudflare) and the common Technitium forwarder presets (Cloudflare, Google, Quad9, AdGuard, NextDNS, ControlD), each in all protocols it offers. |
 | UPS-005 | P0 | Selection strategies: `failover`, `round_robin`, `weighted`, `fastest` (EWMA latency), `parallel` (race N, first valid answer wins). |
 | UPS-006 | P0 | Active and passive health checks; a circuit breaker per upstream; failover within one query (retry next upstream before the client timeout). |
-| UPS-007 | P0 | Upstream groups referenced by name; routing by domain suffix, client group, and qtype. |
+| UPS-007 | P0 | Upstream groups referenced by name; routing by domain suffix, client group, the group of the network a query arrives from (ADR-303), and qtype. |
 | UPS-008 | P0 | Connection reuse/pipelining for TCP/DoT/DoH (HTTP/2 multiplexing); configurable pool size; idle timeouts. |
 | UPS-009 | P0 | Bootstrap resolution for hostname upstreams (pinned IPs or dedicated bootstrap servers; never resolve through ourselves). |
 | UPS-010 | P1 | SOCKS5 and HTTP CONNECT proxy per upstream (Tor parity with Technitium). |
@@ -55,7 +55,7 @@ Detailed behavior lives in the referenced spec section. If this table and a sect
 | FLT-002 | P0 | Domain rules match the domain and all subdomains by default (Technitium semantics), with an exact-match opt-in (Pi-hole "exact" parity). |
 | FLT-003 | P0 | Compiled filter snapshot: an FST for domain sets plus a compiled multi-pattern DFA for regexes. Lookup cost is independent of the number of rules. |
 | FLT-004 | P0 | Background list download (ETag/If-Modified-Since), compile, and atomic swap with no query pause; the last-good snapshot is kept on failure. |
-| FLT-005 | P0 | Groups (Pi-hole model): clients → groups → {lists, allow/deny rules, upstream group, schedules, response policy}. A default group exists. |
+| FLT-005 | P0 | Groups (Pi-hole model): clients → groups → {lists, allow/deny rules, upstream group, schedules, response policy}. A default group exists. Each query also has an arrival group: the group of the network it arrives from (a workload's group, else its network group at the node's site, else `default`); only zones and routes can select on it (ADR-303). |
 | FLT-006 | P0 | Client identification by IP/CIDR, MAC (ARP/NDP neighbor table), hostname (DHCP lease / reverse lookup), client ID (DoH path, DoT/DoQ SNI prefix), and EDNS MAC option (dnsmasq `add-mac` format). A listed forwarder may name its client by a full-length EDNS Client Subnet (ADR-238). A node on the same host as a `dnsmasq` may read its lease file (`[[dnsmasq_leases]]`, node-local): host names always name devices, and the file's MACs identify devices only with `identify = true` and a file owned by root or the node's user that others cannot write (ADR-267). |
 | FLT-007 | P0 | CNAME deep inspection: block if any CNAME target in the answer chain is blocked for that client. |
 | FLT-008 | P0 | Block response modes: NXDOMAIN, NODATA, null IP (0.0.0.0/::), custom IPs, REFUSED; always with EDE 15 (Blocked) or 17 (Filtered) plus the rule attribution text (configurable). |

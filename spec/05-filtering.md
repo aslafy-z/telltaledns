@@ -2,7 +2,7 @@
 
 ## 1. Concepts
 - **List:** a source of rules: a URL (with update interval), a local file, or inline rules (the UI's "manual allow/deny"). Each list has a `kind`: `block` or `allow` (Pi-hole parity: allow lists exist). AdBlock syntax can mix the two inside one list via `@@`.
-- **Group:** `{ id, name, lists: [list_id], upstream_group, block_mode, schedules, safe_search, blocked_services, rewrites, dns64, rate_limit }`. Clients map to ≥ 1 group. With multiple groups, the enabled lists are the union, and settings come from the highest `priority` group.
+- **Group:** `{ id, name, lists: [list_id], upstream_group, block_mode, schedules, safe_search, blocked_services, rewrites, dns64, rate_limit }`. Clients map to ≥ 1 group. With multiple groups, the enabled lists are the union, and settings come from the highest `priority` group. A query's **arrival group** is the group of the network it arrives from: a pod's workload group, else its network group (`networks`) at the node's site, else `default` (a site's default group is not one: an unlisted address fails closed); `[[zone]] network_groups` and `[[route]] match_network_group` select on it, and nothing else does (ADR-303).
 - **Rule precedence (deterministic, documented in the UI):**
   1. `important` allow (`@@...$important`)
   2. `important` block (`...$important`)

@@ -260,13 +260,13 @@ pub(super) fn copied<'a>(
     Some(((owner != *asked).then_some(owner), data))
 }
 
-/// REQ: DNS-010 — local data's answer, then (DNS-018, T7.22) the authoritative zones the client's
-/// groups see (`groups`), before any filtering.
+/// REQ: DNS-010 — local data's answer, then (DNS-018, T7.22) the authoritative zones the client
+/// sees (`audience`: its groups and, ADR-303, its arrival group), before any filtering.
 pub(super) fn local_hit(
     policy: &Policy,
     payload: u16,
     q: &Query<'_>,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
     out: &mut [u8],
 ) -> Option<Hit> {
     if let Some(hit) = policy
@@ -278,7 +278,7 @@ pub(super) fn local_hit(
     if policy.zones.is_empty() {
         return None;
     }
-    zone_hit(policy, payload, q, groups, out)
+    zone_hit(policy, payload, q, audience, out)
 }
 
 /// REQ: DNS-018 (T7.22) — the answer from the most specific zone this client sees: its
@@ -288,13 +288,10 @@ fn zone_hit(
     policy: &Policy,
     payload: u16,
     q: &Query<'_>,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
     out: &mut [u8],
 ) -> Option<Hit> {
-    let z = policy.zones.iter().find(|z| {
-        q.qname.is_subdomain_of(&z.apex)
-            && (z.groups.is_empty() || z.groups.iter().any(|g| groups.contains(g)))
-    })?;
+    let z = policy.zone_for(q, audience)?;
     let edns = response_edns(q, payload, None);
     // REQ: DNS-018 (T9.18) — the apex's SOA and NS.
     if q.qname == z.apex && matches!(q.qtype, rtype::SOA | rtype::NS) {
@@ -352,7 +349,7 @@ pub(super) fn chase_chain(
     router: &Router,
     payload: u16,
     q: &Query<'_>,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
     group: &Group,
     scratch: &mut [u8],
     len: usize,
@@ -386,7 +383,7 @@ pub(super) fn chase_chain(
         let Some(Ok(tq)) = buf.get(..n).map(parse_query) else {
             return Chase::TooLong;
         };
-        if let Some(next) = local_hit(policy, payload, &tq, groups, scratch) {
+        if let Some(next) = local_hit(policy, payload, &tq, audience, scratch) {
             hit = next;
             continue;
         }
@@ -396,7 +393,13 @@ pub(super) fn chase_chain(
         if matches!(
             special,
             Some(Special::Refused | Special::Nxdomain | Special::Localhost)
-        ) || router.select(&Question::from_query(&tq), groups).is_none()
+        ) || router
+            .select_arriving(
+                &Question::from_query(&tq),
+                audience.groups,
+                audience.arrival,
+            )
+            .is_none()
         {
             return Chase::Bare;
         }
@@ -425,18 +428,18 @@ pub(crate) enum Chased {
 }
 
 /// REQ: DNS-010, DNS-018, FLT-013, OBS-024 (ADR-293) — whether `q`, answered by local data (or a
-/// zone `groups` see), is chased, and where the chain leaves local data. The same decision the
+/// zone `audience` see), is chased, and where the chain leaves local data. The same decision the
 /// query path takes, for Explain and the change simulation to take too.
 pub(crate) fn local_chase_target(
     policy: &Policy,
     router: &Router,
     q: &Query<'_>,
-    groups: &[Box<str>],
+    audience: Audience<'_>,
     group: &Group,
 ) -> Chased {
     let mut scratch = [0u8; INNER_BYTES];
     let payload = telltale_proto::DEFAULT_EDNS_PAYLOAD;
-    let Some(Hit::External(len)) = local_hit(policy, payload, q, groups, &mut scratch) else {
+    let Some(Hit::External(len)) = local_hit(policy, payload, q, audience, &mut scratch) else {
         return Chased::No;
     };
     let mut chain = Chain::new();
@@ -445,7 +448,7 @@ pub(crate) fn local_chase_target(
         router,
         payload,
         q,
-        groups,
+        audience,
         group,
         &mut scratch,
         len,
@@ -514,7 +517,7 @@ impl Pipeline {
         oc: &mut Outcome,
     ) -> Response {
         let st = self.state.load();
-        let groups = st.policy.clients.group_names(ident);
+        let audience = self.audience(&st.policy, ident, who.client);
         let group = st.policy.clients.primary_group(ident);
         let mut chain = Chain::new();
         let special = match chase_chain(
@@ -522,7 +525,7 @@ impl Pipeline {
             &st.router,
             self.settings.edns_payload,
             q,
-            groups,
+            audience,
             group,
             out,
             len,
@@ -531,7 +534,9 @@ impl Pipeline {
             Chase::Bare => {
                 // Today's answer: the chain alone (the buffer held the other sources').
                 oc.status = Status::Local;
-                let len = self.local_answer(q, &st.policy, ident, out).map(Hit::len);
+                let len = self
+                    .local_answer(q, &st.policy, audience, out)
+                    .map(Hit::len);
                 return ready(len.map(|l| self.finish(q, out, l, meta.transport)));
             }
             Chase::TooLong => return self.chase_failed(q, meta, out, oc, "CNAME chain too long"),
@@ -599,7 +604,7 @@ impl Pipeline {
             &mut large
         };
         match self.resolve_stage(
-            treq, &tq, special, groups, who, meta, inner, start, oc, true,
+            treq, &tq, special, audience, who, meta, inner, start, oc, true,
         ) {
             Staged::Now(Response::Ready(n)) => {
                 let resp = inner.get(..n).unwrap_or_default();

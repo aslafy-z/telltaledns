@@ -825,6 +825,11 @@ pub struct Route {
     /// Client group names this route applies to (empty = all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_group: Vec<SafeString>,
+    // REQ: UPS-007 (ADR-303)
+    /// Groups of the network the query arrives from that this route applies to (empty = all).
+    /// Needs a `match_suffix` other than the root. Set it once every node runs this version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_network_group: Vec<SafeString>,
     /// Query types this route applies to, e.g. `["PTR"]` (empty = all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_qtype: Vec<SafeString>,
@@ -837,6 +842,17 @@ pub struct Route {
     /// other nodes answer these names as if the route weren't there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub node_only: bool,
+}
+
+impl Route {
+    /// REQ: API-011 (ADR-243, ADR-303) — a plain forwarded domain: a route for every client
+    /// and every query type, which `/api/v1/forwards` manages.
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.match_group.is_empty()
+            && self.match_network_group.is_empty()
+            && self.match_qtype.is_empty()
+    }
 }
 
 /// A local DNS record (DNS-010). Value formats by type:
@@ -1390,6 +1406,11 @@ pub struct ZoneConfig {
     /// Only these groups see this zone (split horizon); empty: everyone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<SafeString>,
+    // REQ: DNS-018 (ADR-303)
+    /// Only queries that arrive from these groups' networks see this zone (empty = all); with
+    /// `groups`, both match. Set it once every node runs this version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_groups: Vec<SafeString>,
     /// TTL of negative answers (NXDOMAIN, no data), in seconds.
     #[serde(default = "default_zone_negative_ttl")]
     pub negative_ttl: u32,

@@ -1546,7 +1546,7 @@ impl ApiBackend {
         name: &str,
         qtype: u16,
         outcome: crate::explain::Outcome,
-        groups: &[String],
+        (groups, arrival): (&[String], Option<&String>),
         view: Option<u16>,
     ) -> Vec<telltale_api::model::AnswerRecord> {
         use crate::explain::Outcome;
@@ -1575,13 +1575,16 @@ impl ApiBackend {
                 if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
                     return crate::records::decode_answers(&out[..len], 0);
                 }
-                if let Some(z) = cur.policy.zones.iter().find(|z| {
-                    q.qname.is_subdomain_of(&z.apex)
-                        && (z.groups.is_empty()
-                            || z.groups
-                                .iter()
-                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
-                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                // REQ: DNS-018 (ADR-303) — the zone the query path chooses: the client's groups
+                // and its arrival group.
+                let groups: Vec<Box<str>> = groups.iter().map(|g| g.as_str().into()).collect();
+                let arrival: Vec<Box<str>> = arrival.iter().map(|g| g.as_str().into()).collect();
+                let audience = crate::pipeline::Audience {
+                    groups: &groups,
+                    arrival: &arrival,
+                };
+                if let Some(z) = cur.policy.zone_for(&q, audience)
+                    && let Some(len) = z.data.answer(&q, &mut out, None)
                 {
                     return crate::records::decode_answers(&out[..len], 0);
                 }
@@ -1595,11 +1598,13 @@ impl ApiBackend {
         }
     }
 
-    /// REQ: FLT-013, FLT-007 (ADR-246, ADR-291) — the entry of this node's cache an explanation
-    /// reads (its answer records and the names it points to): for the type asked, the one
-    /// cached for the explained client's routing view (`view`, from the route that would answer)
-    /// without DO or CD, else any one without them, else any. A cached answer keeps no client
-    /// subnet, so one cached per subnet (`ecs = "client"`) is whichever this finds first.
+    /// REQ: FLT-013, FLT-007 (ADR-246, ADR-291, ADR-303) — the entry of this node's cache an
+    /// explanation reads (its answer records and the names it points to): for the type asked, the
+    /// one cached for the explained client's routing view (`view`, from the route that would
+    /// answer) without DO or CD, else any one without them, else any. While a zone or a route
+    /// selects on arrival, only that view's, and none when no route answers: another may be a LAN
+    /// server's private answer. A cached answer keeps no client subnet, so one cached per subnet
+    /// (`ecs = "client"`) is whichever this finds first.
     fn explain_cached(
         &self,
         name: &telltale_proto::NameBuf,
@@ -1610,7 +1615,14 @@ impl ApiBackend {
             .src
             .cache
             .inspect_with_wire(name, std::time::Instant::now());
-        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| e.qtype == qtype;
+        let arrival = self.src.pipeline.current().policy.clients.arrival_used();
+        if arrival && view.is_none() {
+            return None;
+        }
+        let only = view.filter(|_| arrival);
+        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| {
+            e.qtype == qtype && only.is_none_or(|v| e.view == v)
+        };
         let plain =
             |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| !e.dnssec_ok && !e.checking_disabled;
         entries
@@ -2738,7 +2750,13 @@ impl Backend for ApiBackend {
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
         // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
         // this node's cache.
-        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups, e.view);
+        let records = self.explain_records(
+            &e.name,
+            e.qtype,
+            e.outcome,
+            (&e.client.groups, e.client.arrival.as_ref()),
+            e.view,
+        );
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2759,6 +2777,7 @@ impl Backend for ApiBackend {
                         pod: w.pod,
                         group_from: w.group_from.to_owned(),
                     }),
+                arrival: e.client.arrival,
             },
             outcome: label(&e.outcome),
             summary: e.summary,
@@ -4284,6 +4303,10 @@ impl Backend for ApiBackend {
                     .to_string()
                     .trim_end_matches('.')
                     .to_owned();
+                // REQ: DNS-018 (ADR-303) — of the zones of one apex, the one with these selectors.
+                let same = |a: &[telltale_config::SafeString], b: &[Box<str>]| {
+                    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| x.as_str() == &**y))
+                };
                 let file = cfg
                     .zone
                     .iter()
@@ -4292,10 +4315,13 @@ impl Backend for ApiBackend {
                             .as_str()
                             .trim_end_matches('.')
                             .eq_ignore_ascii_case(&name)
+                            && same(&c.groups, &z.groups)
+                            && same(&c.network_groups, &z.network_groups)
                     })
                     .and_then(|c| c.file.as_ref().map(ToString::to_string));
                 telltale_api::model::ZoneInfo {
                     groups: z.groups.iter().map(ToString::to_string).collect(),
+                    network_groups: z.network_groups.iter().map(ToString::to_string).collect(),
                     records: z.data.len() as u64,
                     file,
                     negative_ttl_seconds: z.negative_ttl,
@@ -7001,8 +7027,7 @@ fn base_record(
 /// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited plain forwarded domain from `file`.
 fn base_forward(file: &telltale_config::Config, domain: &str) -> Option<crate::managed::Forward> {
     let route = file.route.iter().find(|r| {
-        r.match_group.is_empty()
-            && r.match_qtype.is_empty()
+        r.is_plain()
             && r.match_suffix
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case(domain))
@@ -8099,6 +8124,18 @@ fn shares_max_backoff(upstreams: &[telltale_config::Upstream], name: &str) -> bo
     })
 }
 
+/// REQ: DNS-018, CLU-010 (ADR-303) — whether a zone of apex `name` sets `network_groups`, a key an
+/// earlier version refuses (it is written only when set).
+fn sets_network_groups(zones: &[telltale_config::ZoneConfig], name: &str) -> bool {
+    zones.iter().any(|z| {
+        z.name
+            .as_str()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(name.trim_end_matches('.'))
+            && !z.network_groups.is_empty()
+    })
+}
+
 /// REQ: OBS-010, CLU-010 (ADR-278) — the kind the alert rule `name` watches, when it is one an earlier
 /// version doesn't know (`group_on_backup`, `upstream_group_down`); `None` for every other kind and
 /// when there is no such rule.
@@ -9055,6 +9092,18 @@ fn plan_override(
     {
         warnings.push(n);
     }
+    // REQ: DNS-018, CLU-010 (ADR-220, ADR-303) — a zone that sets `network_groups` is refused by a
+    // member on an earlier version the same way: every write of a zone is planned here.
+    if w.kind == ManagedKind::Zone
+        && w.body.is_some()
+        && let Some(n) = crate::site_scope::key_warning(
+            src,
+            "network_groups",
+            sets_network_groups(&merged.zone, &name),
+        )
+    {
+        warnings.push(n);
+    }
     // REQ: OBS-010, CLU-010 (ADR-278) — an alert rule that watches `group_on_backup` or
     // `upstream_group_down` is refused by a member on an earlier version, which stops following the
     // shared configuration (it keeps serving its last version): the write says which, whatever way it
@@ -9560,7 +9609,7 @@ impl ApiBackend {
         };
         let mut out = Vec::new();
         for r in &cfg.route {
-            if !r.match_group.is_empty() || !r.match_qtype.is_empty() {
+            if !r.is_plain() {
                 continue; // per-group or per-type routes aren't "send this domain" routes
             }
             let members: Vec<(Vec<String>, bool)> = cfg

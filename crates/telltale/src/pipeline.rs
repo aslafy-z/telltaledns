@@ -164,6 +164,8 @@ pub(crate) struct Zone {
     pub(crate) data: LocalData,
     /// Groups that see it (empty: everyone).
     pub(crate) groups: Vec<Box<str>>,
+    /// REQ: DNS-018 (ADR-303) — arrival groups that see it (empty: every arrival).
+    pub(crate) network_groups: Vec<Box<str>>,
     pub(crate) negative_ttl: u32,
     /// REQ: DNS-018 (T9.18) — the apex's SOA (RDATA) and name servers: the zone file's, else
     /// made up (`localhost.`, as resolvers serving local zones do).
@@ -173,7 +175,45 @@ pub(crate) struct Zone {
     pub(crate) ttl: u32,
 }
 
+impl Zone {
+    /// REQ: DNS-018 (ADR-303) — whether a query `v` describes sees this zone: one of the device's
+    /// groups is in `groups` and its arrival group is in `network_groups`, each when set.
+    pub(crate) fn seen_by(&self, v: Audience<'_>) -> bool {
+        (self.groups.is_empty() || self.groups.iter().any(|g| v.groups.contains(g)))
+            && (self.network_groups.is_empty()
+                || self.network_groups.iter().any(|g| v.arrival.contains(g)))
+    }
+
+    /// REQ: DNS-018 (ADR-303) — the order of zones of one apex: both selectors, then `groups`,
+    /// then `network_groups`, then the zone for everyone.
+    pub(crate) fn rank(&self) -> u8 {
+        match (self.groups.is_empty(), self.network_groups.is_empty()) {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        }
+    }
+}
+
+/// REQ: DNS-018, UPS-007 (ADR-303) — what zones and routes select a query by: the device's groups
+/// (highest priority first) and the group of the network it arrives from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Audience<'a> {
+    pub(crate) groups: &'a [Box<str>],
+    pub(crate) arrival: &'a [Box<str>],
+}
+
 impl Policy {
+    /// REQ: DNS-018 (T7.22, ADR-303) — the zone that answers `q` for a query `v` describes: the
+    /// most specific apex, then the rank of its selectors, then the file's order (`load_zones`
+    /// sorts them so). The query path, Explain and the API's answer records all take it.
+    pub(crate) fn zone_for(&self, q: &Query<'_>, v: Audience<'_>) -> Option<&Zone> {
+        self.zones
+            .iter()
+            .find(|z| q.qname.is_subdomain_of(&z.apex) && z.seen_by(v))
+    }
+
     #[cfg(test)]
     pub(crate) fn from_config(cfg: &telltale_config::Config, local: LocalData) -> Self {
         Self::from_config_for_site(cfg, local, cfg.cluster.site.as_str())
@@ -1263,7 +1303,10 @@ impl Pipeline {
             Ok(special) => special,
             Err(early) => return early,
         };
-        match self.local_answer(&q, &st.policy, ident, out) {
+        // REQ: DNS-018, UPS-007 (ADR-303) — after the checks: refused and rate-limited queries
+        // never look the arrival group up.
+        let audience = self.audience(&st.policy, ident, who.client);
+        match self.local_answer(&q, &st.policy, audience, out) {
             Some(Hit::Done(len)) => {
                 oc.status = Status::Local;
                 return Response::Ready(self.finish(&q, out, len, meta.transport));
@@ -1296,8 +1339,8 @@ impl Pipeline {
                 }
                 // REQ: FLT-014 (T9.20) — list rewrites (`$dnsrewrite`) win over blocking.
                 if let Some(r) = self.list_rewrite(&q, who) {
-                    let groups = st.policy.clients.group_names(ident);
-                    return self.list_rewrite_answer(req, &q, r, groups, who, meta, out, start, oc);
+                    return self
+                        .list_rewrite_answer(req, &q, r, audience, who, meta, out, start, oc);
                 }
                 if let Some(blocked) = self.filter_block(&q, meta, out, oc, who) {
                     return blocked;
@@ -1310,14 +1353,13 @@ impl Pipeline {
             oc.status = Status::Special;
             return self.simple(&q, out, rcode::NOERROR, None, meta);
         }
-        let groups = st.policy.clients.group_names(ident);
         // REQ: DNS-016 (T9.10) — RFC 6147 §5.3.1: a reverse name inside the NAT64 prefix is
         // the IPv4 address's (a CNAME to its in-addr.arpa name, resolved like any other).
         if q.qtype == rtype::PTR
             && let Some(prefix) = st.policy.clients.primary_group(ident).dns64
             && let Some(target) = dns64_reverse_target(&q.qname, prefix)
         {
-            return self.safe_search(req, &q, &target, groups, who, meta, out, start, oc);
+            return self.safe_search(req, &q, &target, audience, who, meta, out, start, oc);
         }
         // REQ: FLT-014 (T7.20) — the group's rewrites (blocks above still win).
         match st.policy.clients.primary_group(ident).rewrite_for(&q.qname) {
@@ -1326,33 +1368,42 @@ impl Pipeline {
                 return self.rewrite_answer(&q, ip, out, meta);
             }
             Some(RewriteTarget::Name(target)) => {
-                return self.safe_search(req, &q, &target, groups, who, meta, out, start, oc);
+                return self.safe_search(req, &q, &target, audience, who, meta, out, start, oc);
             }
             None => {}
         }
         // REQ: FLT-011 (T7.11) — safe search: the engine's safe name instead.
         if let Some(target) = Self::safe_search_target(&q, st.policy.clients.primary_group(ident)) {
-            return self.safe_search(req, &q, &target, groups, who, meta, out, start, oc);
+            return self.safe_search(req, &q, &target, audience, who, meta, out, start, oc);
         }
-        self.resolve_or_defer(req, &q, special, groups, who, meta, out, start, oc)
+        self.resolve_or_defer(req, &q, special, audience, who, meta, out, start, oc)
+    }
+
+    /// REQ: DNS-018, UPS-007 (ADR-303) — what zones and routes see of `ident`, asking from
+    /// `client`: its groups and its arrival group. No allocation: query path.
+    pub(crate) fn audience<'a>(
+        &self,
+        policy: &'a Policy,
+        ident: Identity,
+        client: IpAddr,
+    ) -> Audience<'a> {
+        Audience {
+            groups: policy.clients.group_names(ident),
+            arrival: policy.clients.arrival_names(ident, client, &self.workloads),
+        }
     }
 
     /// REQ: DNS-010 — local data is authoritative and answered before cache/upstreams; then
-    /// (DNS-018, T7.22) the authoritative zones the client's groups see, before any filtering.
+    /// (DNS-018, T7.22) the authoritative zones the client's groups (and, ADR-303, the network it
+    /// asks from) see, before any filtering.
     fn local_answer(
         &self,
         q: &Query<'_>,
         policy: &Policy,
-        ident: Identity,
+        audience: Audience<'_>,
         out: &mut [u8],
     ) -> Option<Hit> {
-        // The client's groups matter only to a zone, so a node without zones looks nothing up.
-        let groups: &[Box<str>] = if policy.zones.is_empty() {
-            &[]
-        } else {
-            policy.clients.group_names(ident)
-        };
-        chase::local_hit(policy, self.settings.edns_payload, q, groups, out)
+        chase::local_hit(policy, self.settings.edns_payload, q, audience, out)
     }
 
     /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
@@ -1365,10 +1416,14 @@ impl Pipeline {
 
     /// REQ: DNS-016 — `name` answered from the cache, else resolved (coalesced and cached
     /// like any upstream answer), without a query event: DNS64's A lookup.
-    fn cached_internal(&self, req: &[u8], groups: &[Box<str>]) -> Option<Internal> {
+    fn cached_internal(&self, req: &[u8], audience: Audience<'_>) -> Option<Internal> {
         let q = parse_query(req).ok()?;
         let st = self.state.load();
-        let sel = st.router.select(&Question::from_query(&q), groups)?;
+        let sel = st.router.select_arriving(
+            &Question::from_query(&q),
+            audience.groups,
+            audience.arrival,
+        )?;
         let key = self.key(&q, sel.view);
         let client = Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
         let mut out = vec![0u8; MAX_RESPONSE];
@@ -1387,9 +1442,9 @@ impl Pipeline {
     pub(crate) async fn lookup_internal(
         self: &Arc<Self>,
         req: Vec<u8>,
-        groups: &[Box<str>],
+        audience: Audience<'_>,
     ) -> Option<Vec<u8>> {
-        let (key, view) = match self.cached_internal(&req, groups)? {
+        let (key, view) = match self.cached_internal(&req, audience)? {
             Internal::Hit(bytes) => return Some(bytes),
             Internal::Miss(key, view) => (key, view),
         };
@@ -1421,25 +1476,39 @@ impl Pipeline {
                 source: telltale_policy::IdSource::Default,
                 net: None,
             };
+            // REQ: DNS-018, UPS-007 (ADR-303) — the node itself is a device nothing places: it
+            // has its site's default group, and arrives from `default`.
+            let audience = Audience {
+                groups: st.policy.clients.group_names(ident),
+                arrival: st.policy.clients.default_names(),
+            };
             let mut out = vec![0u8; MAX_RESPONSE];
-            if let Some(hit) = self.local_answer(&q, &st.policy, ident, &mut out) {
+            if let Some(hit) = self.local_answer(&q, &st.policy, audience, &mut out) {
                 return ptr_of(&out[..hit.len()]);
             }
-            let groups = st.policy.clients.group_names(ident).to_vec();
             let private =
                 telltale_policy::classify(&q, &st.policy.special) == Some(Special::PrivatePtr);
+            // REQ: DNS-019 (ADR-199) — the same route the lookup below takes.
             if private
                 && private_ptr_answered_here(
                     st.router
-                        .select(&Question::from_query(&q), &groups)
+                        .select_arriving(
+                            &Question::from_query(&q),
+                            audience.groups,
+                            audience.arrival,
+                        )
                         .as_ref(),
                 )
             {
                 return Some((None, 0));
             }
-            groups
+            (audience.groups.to_vec(), audience.arrival.to_vec())
         };
-        ptr_of(&self.lookup_internal(req, &groups).await?)
+        let audience = Audience {
+            groups: &groups.0,
+            arrival: &groups.1,
+        };
+        ptr_of(&self.lookup_internal(req, audience).await?)
     }
 
     /// The A query for the AAAA query `req` (same ID, RD, and DO).
@@ -1472,7 +1541,9 @@ impl Pipeline {
         d: &Dns64,
         transport: Transport,
     ) -> Option<Vec<u8>> {
-        let a = self.lookup_internal(Self::a_query(req)?, &d.groups).await?;
+        let a = self
+            .lookup_internal(Self::a_query(req)?, d.audience())
+            .await?;
         let mut out = vec![0u8; MAX_RESPONSE];
         let len = self.synthesize_aaaa(req, &a, d.prefix, &d.exclude, &mut out)?;
         let q = parse_query(req).ok()?;
@@ -1590,7 +1661,7 @@ impl Pipeline {
         let a_req = Self::a_query(req);
         if let Some(Internal::Hit(a)) = a_req
             .as_deref()
-            .and_then(|r| self.cached_internal(r, &d.groups))
+            .and_then(|r| self.cached_internal(r, d.audience()))
         {
             let mut tmp = vec![0u8; MAX_RESPONSE];
             if let Some(n) = self.synthesize_aaaa(req, &a, d.prefix, &d.exclude, &mut tmp)
@@ -1667,7 +1738,7 @@ impl Pipeline {
         req: &[u8],
         q: &Query<'_>,
         (rewrite, list): (telltale_filter::rewrite::ListRewrite, u16),
-        groups: &[Box<str>],
+        audience: Audience<'_>,
         who: Who,
         meta: &RequestMeta,
         out: &mut [u8],
@@ -1684,7 +1755,7 @@ impl Pipeline {
         match rewrite {
             ListRewrite::Rcode(rc) => self.simple(q, out, rc, None, meta),
             ListRewrite::Cname(target) => match NameBuf::from_presentation(&target) {
-                Ok(t) => self.safe_search(req, q, &t, groups, who, meta, out, start, oc),
+                Ok(t) => self.safe_search(req, q, &t, audience, who, meta, out, start, oc),
                 Err(_) => self.simple(q, out, rcode::SERVFAIL, None, meta),
             },
             ListRewrite::Addrs(ips) => {
@@ -1776,7 +1847,7 @@ impl Pipeline {
         req: &[u8],
         q: &Query<'_>,
         target: &NameBuf,
-        groups: &[Box<str>],
+        audience: Audience<'_>,
         who: Who,
         meta: &RequestMeta,
         out: &mut [u8],
@@ -1809,7 +1880,9 @@ impl Pipeline {
             .filter(|s| matches!(s, Special::PrivatePtr | Special::LocallyServed));
         // REQ: OBS-001 (ADR-293) — the row, the count and the answer are the client's query's: the
         // name that was asked, once, with the target's resolution (a miss said the target's name).
-        match self.resolve_stage(&treq, &tq, special, groups, who, meta, out, start, oc, true) {
+        match self.resolve_stage(
+            &treq, &tq, special, audience, who, meta, out, start, oc, true,
+        ) {
             Staged::Now(Response::Ready(n)) => {
                 let resp = out[..n].to_vec();
                 match self.safe_search_answer(&orig, &target, &resp, out) {
@@ -1987,14 +2060,14 @@ impl Pipeline {
         req: &[u8],
         q: &Query<'_>,
         special: Option<Special>,
-        groups: &[Box<str>],
+        audience: Audience<'_>,
         who: Who,
         meta: &RequestMeta,
         out: &mut [u8],
         start: Instant,
         oc: &mut Outcome,
     ) -> Response {
-        match self.resolve_stage(req, q, special, groups, who, meta, out, start, oc, false) {
+        match self.resolve_stage(req, q, special, audience, who, meta, out, start, oc, false) {
             Staged::Now(r) => r,
             Staged::Later(m) => self.defer(
                 req, meta, m.key, m.view, m.stale_ok, start, *oc, who, m.dns64,
@@ -2011,7 +2084,7 @@ impl Pipeline {
         req: &[u8],
         q: &Query<'_>,
         special: Option<Special>,
-        groups: &[Box<str>],
+        audience: Audience<'_>,
         who: Who,
         meta: &RequestMeta,
         out: &mut [u8],
@@ -2022,8 +2095,11 @@ impl Pipeline {
         let st = self.state.load();
         let q = *q;
         let question = Question::from_query(&q);
-        // REQ: FLT-005, UPS-007 — routes can match the client's groups.
-        let selection = st.router.select(&question, groups);
+        // REQ: FLT-005, UPS-007 — routes can match the client's groups and (ADR-303) the group of
+        // the network it asks from.
+        let selection = st
+            .router
+            .select_arriving(&question, audience.groups, audience.arrival);
         // REQ: DNS-019, DNS-017 (ADR-014, ADR-199) — private reverse lookups stay local unless
         // an explicit `[[route]]` forwards them (RFC 6303); a group's own upstreams don't.
         if special == Some(Special::PrivatePtr) && private_ptr_answered_here(selection.as_ref()) {
@@ -2065,7 +2141,8 @@ impl Pipeline {
                 .map(|(prefix, exclude)| Dns64 {
                     prefix,
                     exclude,
-                    groups: groups.to_vec(),
+                    groups: audience.groups.to_vec(),
+                    arrival: audience.arrival.to_vec(),
                 });
         match self.cache.get(&key, &q.qname, &client, start, out) {
             Lookup::Hit { len, prefetch } => {
@@ -3258,6 +3335,17 @@ pub(crate) struct Dns64 {
     /// REQ: DNS-016 (T9.10) — the exclusion set.
     exclude: Vec<Cidr>,
     groups: Vec<Box<str>>,
+    /// REQ: UPS-007 (ADR-303) — the client's arrival group, for the A lookup's route.
+    arrival: Vec<Box<str>>,
+}
+
+impl Dns64 {
+    fn audience(&self) -> Audience<'_> {
+        Audience {
+            groups: &self.groups,
+            arrival: &self.arrival,
+        }
+    }
 }
 
 /// An internal lookup's cache result: the answer, or where to resolve it.
@@ -7508,6 +7596,10 @@ mod recursive_tests;
 #[cfg(test)]
 #[path = "pipeline_other_rcode_tests.rs"]
 mod other_rcode_tests;
+
+#[cfg(test)]
+#[path = "pipeline_arrival_tests.rs"]
+mod arrival_tests;
 
 #[cfg(test)]
 mod policy_tests {

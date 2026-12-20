@@ -1,4 +1,4 @@
-//! Routing queries to upstream groups by domain suffix, client group, and qtype.
+//! Routing queries to upstream groups by domain suffix, client group, arrival group, and qtype.
 //!
 //! REQ: UPS-007, DNS-017 (conditional forwarding incl. reverse zones). The longest matching
 //! suffix wins; routes without suffixes match any name. Unmatched queries use `default`.
@@ -22,6 +22,8 @@ use crate::upstream::{Question, Upstream, UpstreamOptions};
 struct Route {
     suffixes: Vec<NameBuf>,
     client_groups: Vec<String>,
+    /// REQ: UPS-007 (ADR-303) — `match_network_group`: the arrival groups it applies to.
+    network_groups: Vec<String>,
     qtypes: Vec<u16>,
     target: usize,
     /// REQ: DNS-019, UPS-007 (ADR-199) — made from a client group's own `[[group]] upstreams`
@@ -509,6 +511,11 @@ fn routes(cfg: &Config, by_name: &HashMap<String, usize>, errors: &mut Vec<Strin
         routes.push(Route {
             suffixes,
             client_groups: r.match_group.iter().map(ToString::to_string).collect(),
+            network_groups: r
+                .match_network_group
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             qtypes,
             target,
             from_group: false,
@@ -530,6 +537,7 @@ fn routes(cfg: &Config, by_name: &HashMap<String, usize>, errors: &mut Vec<Strin
     routes.extend(own.into_iter().map(|(_, _, name, target)| Route {
         suffixes: Vec::new(),
         client_groups: vec![name],
+        network_groups: Vec::new(),
         qtypes: Vec::new(),
         target,
         from_group: true,
@@ -570,6 +578,24 @@ impl Router {
         q: &Question,
         client_groups: &[S],
     ) -> Option<Selection<'_>> {
+        self.select_arriving(q, client_groups, &[])
+    }
+
+    /// [`Router::select`] for a query that arrives from `arrival` (REQ: UPS-007, ADR-303): a
+    /// route with `match_network_group` applies only when it names one of them. It is a condition
+    /// like the others and doesn't change how routes rank.
+    pub fn select_arriving<S: AsRef<str>>(
+        &self,
+        q: &Question,
+        client_groups: &[S],
+        arrival: &[S],
+    ) -> Option<Selection<'_>> {
+        let any_of = |want: &[String], have: &[S]| {
+            want.is_empty()
+                || want
+                    .iter()
+                    .any(|g| have.iter().any(|c| c.as_ref() == g.as_str()))
+        };
         // (suffix label count, target, made from a group's own upstreams). The explicit routes
         // come first and a later route wins only with a longer suffix, so a group's own route
         // chooses only when no explicit route matches (ADR-096, ADR-199).
@@ -578,12 +604,7 @@ impl Router {
             if !r.qtypes.is_empty() && !r.qtypes.contains(&q.qtype) {
                 continue;
             }
-            if !r.client_groups.is_empty()
-                && !r
-                    .client_groups
-                    .iter()
-                    .any(|g| client_groups.iter().any(|c| c.as_ref() == g.as_str()))
-            {
+            if !any_of(&r.client_groups, client_groups) || !any_of(&r.network_groups, arrival) {
                 continue;
             }
             let depth = if r.suffixes.is_empty() {
@@ -614,8 +635,9 @@ impl Router {
     /// REQ: UPS-007, OBS-015 (ADR-273) — whether every query has an upstream group to go to: the
     /// group `default` exists (it takes what no route matches), or one route applies to every
     /// query type, every client group and every name (no `match_qtype`, no `match_group`, and no
-    /// `match_suffix` or the root `.`). A route for some types, clients or suffixes leaves the
-    /// rest to `default`. Read when health is read; [`Router::select`] is the query path.
+    /// `match_suffix` or the root `.`; a route with `match_network_group` has a suffix, ADR-303). A
+    /// route for some types, clients or suffixes leaves the rest to `default`. Read when health is
+    /// read; [`Router::select`] is the query path.
     pub fn unrouted_has_upstream(&self) -> bool {
         self.default.is_some()
             || self.routes.iter().any(|r| {

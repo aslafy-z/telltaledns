@@ -2922,10 +2922,12 @@ pub(crate) async fn delete_alerts_settings(
 /// Add or change an authoritative inline zone (DNS-018).
 ///
 /// The body has the same fields as `[[zone]]` in `telltale.toml` (`record`, `groups`,
-/// `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only be set in the
-/// configuration file and are refused here (422). A zone name is matched without regard to case.
-/// Writing a zone the configuration file defines replaces the whole zone (its `file` is dropped)
-/// until that write is deleted; deleting a zone only the file defines hides it. Every record is
+/// `network_groups`, `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only
+/// be set in the configuration file and are refused here (422). A zone name is matched without
+/// regard to case. Writing a zone the configuration file defines replaces the whole zone (its
+/// `file` is dropped) until that write is deleted; deleting a zone only the file defines hides it.
+/// The apex names the zone: a write replaces every zone of that apex, including zones the file
+/// has for other `groups` or `network_groups`. Every record is
 /// checked as the resolver loads it before anything is stored. Applies across the cluster until
 /// removed.
 #[utoipa::path(put, path = "/api/v1/zones/{name}", tag = "config",

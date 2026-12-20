@@ -1219,3 +1219,31 @@ fn dns_010_the_simulation_applies_a_quick_rule_and_leaves_a_too_long_chain_alone
         .finish(None);
     assert_eq!(s.unchanged, 6);
 }
+
+// REQ: OBS-024, UPS-007 (ADR-303) — the simulation decides routes with the arrival group, from the
+// logged address: a route by `match_network_group` for a new network group changes the route of
+// every device on that network, the tablet with groups of its own included, while the same route
+// by `match_group` leaves the tablet (in `kids`) alone. A device off that network is unchanged.
+#[test]
+fn obs_024_a_route_by_arrival_is_simulated_from_the_logged_address() {
+    let _s = serial();
+    let lab = Lab::new("");
+    lab.log("www.example", 5, 4, t0_s(), false);
+    lab.log("www.example", 7, 3, t0_s() - 50, false);
+    lab.log("www.example", 9, 2, t0_s() - 80, false);
+    let office = "[[group]]\nname = \"office\"\nnetworks = [\"10.0.0.4/30\"]\n";
+    let changed = |key: &str| {
+        let candidate = lab.candidate(&format!(
+            "{office}[[route]]\nmatch_suffix = [\"www.example\"]\n{key} = [\"office\"]\nupstream_group = \"lan\"\n"
+        ));
+        let s = lab.simulate(candidate).finish(None);
+        assert_eq!(s.rows, 9);
+        s.changed_route.queries
+    };
+    assert_eq!(
+        changed("match_network_group"),
+        7,
+        "the tablet and the device at .7"
+    );
+    assert_eq!(changed("match_group"), 3, "the device at .7 only");
+}

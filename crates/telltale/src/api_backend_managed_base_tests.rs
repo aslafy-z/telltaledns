@@ -3474,6 +3474,33 @@ async fn ups_006_max_backoff_secs_is_written_and_read_back_through_the_api() {
     assert_eq!(cap(&n, "bad"), None);
 }
 
+/// REQ: DNS-018, CLU-010 (ADR-220, ADR-303) — the write plan of a zone warns about the members on
+/// an earlier version only when a zone of that apex sets `network_groups` (unset, the key is not
+/// written), and the warning names the key.
+#[test]
+fn clu_010_only_a_zone_with_network_groups_warns() {
+    let cfg = config(
+        "[[group]]\nname = \"lan-a\"\nnetworks = [\"192.168.1.0/24\"]\n[[zone]]\nname = \"home.example\"\nnetwork_groups = [\"lan-a\"]\n[[zone.record]]\nname = \"nas.home.example\"\ntype = \"A\"\nvalue = \"192.168.1.10\"\n[[zone]]\nname = \"lab.example\"\ngroups = [\"lan-a\"]\n[[zone.record]]\nname = \"x.lab.example\"\ntype = \"A\"\nvalue = \"192.168.1.11\"\n",
+    );
+    assert!(super::sets_network_groups(&cfg.zone, "home.example"));
+    assert!(super::sets_network_groups(&cfg.zone, "HOME.example."));
+    assert!(
+        !super::sets_network_groups(&cfg.zone, "lab.example"),
+        "groups only"
+    );
+    assert!(
+        !super::sets_network_groups(&cfg.zone, "ghost.example"),
+        "no such zone"
+    );
+    let members = vec![
+        ("pi".to_owned(), "0.1.0".to_owned(), false),
+        ("nas".to_owned(), "99.0.0".to_owned(), false),
+    ];
+    let w = crate::site_scope::key_warning_for("network_groups", &members, "99.0.0")
+        .expect("a member on an earlier version");
+    assert!(w.contains("network_groups") && w.contains("pi"), "{w}");
+}
+
 /// REQ: UPS-006, CLU-010 (ADR-276) — the write plan of an upstream warns about the members on an
 /// earlier version only when the written upstream goes to the other nodes with a `max_backoff_secs`
 /// that isn't 300 (at 300 the key is not written): a node-only upstream, one without the key and one

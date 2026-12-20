@@ -523,6 +523,7 @@ impl Neighbors {
 
 /// Every configured group and client, indexed for identification.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about the configuration
 pub struct ClientTable {
     groups: Vec<Group>,
     clients: Vec<Client>,
@@ -563,6 +564,8 @@ pub struct ClientTable {
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
+    /// REQ: DNS-018, UPS-007 (ADR-303) — some zone or route selects on the arrival group.
+    arrival_used: bool,
 }
 
 /// REQ: FLT-005 (ADR-220) — the part of the group table that depends on the site: every group
@@ -786,6 +789,8 @@ impl ClientTable {
             groups: Vec::new(),
             any_answers,
             any_dns64,
+            arrival_used: cfg.zone.iter().any(|z| !z.network_groups.is_empty())
+                || cfg.route.iter().any(|r| !r.match_network_group.is_empty()),
         };
         for c in &cfg.client {
             let Ok(ci) = u16::try_from(t.clients.len()) else {
@@ -1195,6 +1200,56 @@ impl ClientTable {
                 .and_then(|g| self.single_names.get(usize::from(g)))
                 .map_or(&self.unplaced_names, |s| s.as_slice()),
         }
+    }
+
+    /// REQ: DNS-018, UPS-007 (ADR-303) — whether a zone or a route selects on the arrival group.
+    pub fn arrival_used(&self) -> bool {
+        self.arrival_used
+    }
+
+    /// REQ: FLT-005, DNS-018, UPS-007 (ADR-303) — the arrival group of a query from `client`
+    /// identified as `id`: a pod's workload group, else the most specific network group at this
+    /// site, else `default`, whatever groups the device has. The site's default group is not in
+    /// the chain: an address no group lists arrives from `default`, so a split horizon fails
+    /// closed behind an edge proxy, a PROXY header or a port-forward. `id.net` of a device
+    /// recognized before the workload step (by client ID or MAC) is the address's network group,
+    /// so the workload is looked up for it, only while a zone or a route selects on arrival.
+    /// No allocation: query path.
+    pub fn arrival_names(
+        &self,
+        id: Identity,
+        client: IpAddr,
+        workloads: &crate::workloads::Workloads,
+    ) -> &[Box<str>] {
+        let mut group = id.net;
+        if self.arrival_used
+            && matches!(
+                id.source,
+                IdSource::ClientId
+                    | IdSource::EdnsMac
+                    | IdSource::NeighborMac
+                    | IdSource::RouterMac
+            )
+            && workloads.is_active()
+            && let Some(hit) = workloads.load().get(client.to_canonical())
+            && let Some(g) = hit.workload.group.as_deref().and_then(|g| self.group_id(g))
+        {
+            group = Some(g);
+        }
+        self.names_of(group.unwrap_or(self.default_group[0]))
+    }
+
+    /// REQ: DNS-018, UPS-007 (ADR-303) — the arrival of a query nothing places, such as the
+    /// node's own lookups: `default`.
+    pub fn default_names(&self) -> &[Box<str>] {
+        self.names_of(self.default_group[0])
+    }
+
+    /// A one-group slice of group `g`'s name (empty for an unknown index).
+    fn names_of(&self, g: u16) -> &[Box<str>] {
+        self.single_names
+            .get(usize::from(g))
+            .map_or(&[], |s| s.as_slice())
     }
 
     /// The group whose settings apply (highest priority).
