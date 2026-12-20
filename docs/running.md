@@ -1555,15 +1555,23 @@ value = "0 5 631 printer.lab.example.org"
 - **Devices must reach TelltaleDNS with their own addresses** for their network to count: a VPN that is routed, not hidden behind one address, and no forwarder that rewrites the sender (see [Seeing real client IPs](#seeing-real-client-ips)).
 - **Check it** with `telltale explain nas.internal.example.org --client 10.10.0.5 -c telltale.toml`, or **Explain** in the UI, from an address on each network.
 
-**Devices that keep their groups everywhere.** A device recognized by its client ID (`id:` in `[[client]] match`, from the DoT or DoQ name or the DoH path) with groups of its own keeps them on every network, which is what its filtering needs. For a zone or a route that belongs to a network, select on the network the query arrives from instead: `[[zone]] network_groups` and `[[route]] match_network_group`. The **arrival group** of a query is, in order: a Kubernetes pod's workload group (a pod or namespace label, a `[[kubernetes.map]]` rule, or `[kubernetes] default_group`); else the most specific network group (`networks`) at the answering node's site; else `default`. A site's default group (a group with `nodes` and no `networks`) is not an arrival group: an address no group lists arrives from `default`, so a split horizon fails closed. Name each LAN by its `networks`, with `nodes` when two sites reuse a range.
+**Devices that keep their groups everywhere.** A device recognized by its client ID (`id:` in `[[client]] match`, from the DoT or DoQ name or the DoH path) with groups of its own keeps them on every network, which is what its filtering needs. For a zone or a route that belongs to a network, select on the network the query arrives from instead: `[[zone]] network_groups` and `[[route]] match_network_group`. The **arrival group** of a query is, in order: a Kubernetes pod's workload group (a pod or namespace label, a `[[kubernetes.map]]` rule, or `[kubernetes] default_group`); else the most specific network group (`networks`) at the answering node's site; else `default`. Only an address in a group's `networks` (or a workload mapped to it) arrives from that group: an address no group lists arrives from `default`, so a split horizon fails closed, and a site's default group (`nodes` and no `networks`) is not an arrival group. Name each LAN by its `networks`, with `nodes` when two sites reuse a range; `telltale config check` warns about a group without `networks` named in either key. The web UI's zone list says "arriving from" for the arrival group.
 ```toml
 [[upstream]]
-name = "router-b"                   # site B's router: only lan-b arrivals use it,
-url = "udp://192.168.1.1"           # and they arrive at site B's nodes only
+name = "dns-b"                      # site B's DNS server, at an address site A
+url = "udp://192.0.2.53"            # doesn't reuse: only lan-b arrivals use it
+
+[[upstream]]
+name = "dns-public"
+url = "udp://203.0.113.53"
+
+[[upstream_group]]
+name = "default"
+members = ["dns-public"]
 
 [[upstream_group]]
 name = "lan-b-dns"
-members = ["router-b"]
+members = ["dns-b"]
 
 [[group]]
 name = "lan-a"
@@ -1607,6 +1615,8 @@ upstream_group = "lan-b-dns"
 - **Which zone wins** for one domain: one with both keys, then one with `groups`, then one with `network_groups`, then the zone for everyone ([Local zones](#local-zones)). A device's own `groups` zone comes before its network's `network_groups` zone. A route's `match_network_group` is a condition like `match_group`: see "What wins" in [Upstream servers per group](#upstream-servers-per-group).
 - **A route with `match_network_group` needs a `match_suffix`** other than the root: a route for every name would come before the devices' own groups' `upstreams` (a family filter's resolver, for instance) wherever they arrive from. `telltale config check` refuses it.
 - **An unlisted address gets no LAN view.** The address that counts is the one the node sees. Behind an edge proxy that rewrites it (PROXY protocol, `X-Forwarded-For`) it is the device's public address, and a router port-forward or a LoadBalancer may show another; an address no group lists arrives from `default`. An edge proxy needs no group of its own.
+- **List the LAN's IPv6 prefixes too.** A device that asks over IPv6 (an RDNSS address, or a DoT name with an AAAA record) arrives from its IPv6 address: with only the IPv4 range in `networks`, it arrives from `default` and gets the public answers. When the ISP changes the global prefix, give the LAN a ULA prefix (`fd00::/8`) and list that.
+- **The node's own lookups arrive from `default`:** device names from [reverse DNS](#names-from-reverse-dns) and cache warming never take a `match_network_group` route. For device names, route the reverse domain (`168.192.in-addr.arpa`) without `match_network_group`.
 - **The resolver's own name at home.** A phone that resolves the DoT or DoH name to the edge proxy and connects to it from home arrives from the edge, and gets the public answers. Inside the LAN, resolve that name to the LAN listener (a local record, or a `network_groups` zone).
 - **An edge proxy on a LAN node,** or a node that reuses another site's range behind a shared Service: give the proxy's address (a `/32`) a group without `nodes`, which every other query from that address then shares, and keep one LoadBalancer per site with `externalTrafficPolicy: Local` (see [Several sites on one cluster](#several-sites-on-one-cluster)).
 - **Pod labels decide too:** `telltaledns.io/group` on a pod or its namespace picks which network's zones and routes the pod's queries get, as it picks its group.
@@ -1615,9 +1625,9 @@ upstream_group = "lan-b-dns"
 - **Answers stay in the device's cache** for their TTL after it changes networks: give `network_groups` records short TTLs.
 - **A server that asks back.** A route that sends a domain to a DNS server that forwards the names it doesn't know back to TelltaleDNS loops, by arrival as by any other condition, unless the server's own queries take another route: put its address in a network group the route doesn't name. When the server passes EDNS options on, TelltaleDNS drops the returning query and logs it instead (see [Forwarding loops](#forwarding-loops)).
 - **DNSSEC trust anchors and rebinding exemptions stay per domain.** A route's `dnssec_nta = true` turns validation off for its `match_suffix` for every client, and a routed domain is exempt from [rebinding protection](#rebinding-protection) in every group, whatever its `match_network_group`. For a publicly signed name answered differently on a LAN, use a `network_groups` zone instead: a zone answers before validation and needs no trust anchor.
-- **Check it** with `telltale explain nas.home.example --client 192.168.1.30 --client-id phone-1 -c telltale.toml`, or **Explain** in the web UI from an address on each network: while a zone or a route selects on it, the explanation shows the arrival group (`client.arrival` in `GET /api/v1/explain`) and a note names it when it is not one of the device's own groups. The offline command has no workload table, so it can't explain an arrival through a pod.
+- **Check it** with `TELLTALE_CLUSTER_SITE=a telltale explain nas.home.example --client 192.168.1.30 --client-id phone-1 -c telltale.toml` (the offline command explains as a node of that site; without one, no `nodes` group applies and the query arrives from `default`), `GET /api/v1/explain?name=nas.home.example&client=192.168.1.30&site=b` for another site, or **Explain** in the web UI from an address on each network. While a zone or a route selects on it, the explanation names the arrival group in a note and in `client.arrival`. The offline command has no workload table, so it can't explain an arrival through a pod.
 - **Set it only once every node runs a version that has it.** An older node refuses a configuration with `network_groups` or `match_network_group` and keeps serving its last version; a zone written through the API with `network_groups` warns about such nodes.
-- **In the web UI and the API,** the zone list (`GET /api/v1/zones`, and **Names on my network**) shows each zone's `networkGroups` next to its `groups`, and **Manage zones** edits them (the **Seen only from the networks of groups** field, in advanced mode). `PUT /api/v1/zones/{name}` takes `network_groups` in its body. A zone written through the API replaces every zone of its apex, including the file's zones of that apex for other groups or networks.
+- **In the web UI and the API,** the zone list (`GET /api/v1/zones`, and **Names on my network**) shows each zone's `networkGroups` next to its `groups`. `PUT /api/v1/zones/{name}` takes `network_groups` in its body, and **Manage zones** keeps a zone's `network_groups` when it edits the zone. A zone written through the API replaces every zone of its apex, including the file's zones of that apex for other groups or networks.
 - **Where they are set:** zones in the configuration file (or Git); rewrites there too, or through `PUT /api/v1/groups/{name}` (its body is the whole group, with the same fields as `[[group]]`, `networks` and `rewrite` included, and it replaces a file's group of that name). In the web UI, **Names on my network** lists the zones and the groups that see them, and **Manage zones** edits them (the **Seen only by groups** field); on the Groups page a group's **Rewrites** field edits its rewrites. File changes apply on reload (`SIGHUP`).
 
 ### DNS64
