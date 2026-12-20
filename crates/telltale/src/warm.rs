@@ -100,7 +100,7 @@ pub(crate) async fn run(
             if pipeline
                 .lookup_internal(
                     buf[..len].to_vec(),
-                    crate::pipeline::Views {
+                    crate::pipeline::Audience {
                         groups: &groups,
                         arrival: &groups,
                     },

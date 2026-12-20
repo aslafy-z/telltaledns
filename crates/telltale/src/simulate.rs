@@ -38,7 +38,7 @@ use telltale_store::qlog;
 use telltale_telemetry::Status;
 use telltale_upstream::{Question, Router};
 
-use crate::pipeline::{FilterState, Pipeline, Policy, ScheduleNow, Views};
+use crate::pipeline::{Audience, FilterState, Pipeline, Policy, ScheduleNow};
 
 /// Names reported per kind of difference, and devices.
 const TOP_NAMES: usize = 20;
@@ -856,16 +856,17 @@ impl Decider {
             // What nothing placed is the group its site gives it, in this table's group numbers.
             ident = t.pin(ident);
         }
+        let audience = Audience {
+            groups: clients.group_names(ident),
+            arrival,
+        };
         let mut target_buf = [0u8; 512];
         let (q, special, chased) = match crate::explain::answered_early(
             &self.policy,
             &q,
             row.ip,
             row.forwarded && self.policy.forwarded_only(row.ip),
-            Views {
-                groups: clients.group_names(ident),
-                arrival,
-            },
+            audience,
         ) {
             Ok(s) => (q, s, false),
             // REQ: DNS-010, DNS-018, OBS-024 (ADR-293) — a local CNAME to a name that is not local
@@ -877,10 +878,7 @@ impl Decider {
                     &self.policy,
                     &self.router,
                     &q,
-                    Views {
-                        groups: clients.group_names(ident),
-                        arrival,
-                    },
+                    audience,
                     clients.primary_group(ident),
                 ) {
                     Chased::Resolve { target, special } => {
@@ -927,8 +925,7 @@ impl Decider {
             }
             return self.after_filter(
                 &q,
-                ident,
-                arrival,
+                audience,
                 group,
                 Some(Arc::from(format!("quick rule: {desc}"))),
                 special,
@@ -984,18 +981,16 @@ impl Decider {
             Decision::Allow(a) => Some(list_name(a.list)),
             Decision::None => None,
         };
-        self.after_filter(&q, ident, arrival, group, allowed_by, special, chased)
+        self.after_filter(&q, audience, group, allowed_by, special, chased)
     }
 
     /// After the filter let it through: AAAA filtering, the group's rewrites and safe search,
     /// then where it's forwarded. `chased`: `q` is the target of a local CNAME (ADR-293): the
     /// name that was asked is local data, and none of those apply to its target.
-    #[allow(clippy::too_many_arguments)] // the decision so far
     fn after_filter(
         &self,
         q: &telltale_proto::Query<'_>,
-        ident: Identity,
-        arrival: &[Box<str>],
+        audience: Audience<'_>,
         group: &telltale_policy::Group,
         allowed_by: Option<Arc<str>>,
         special: Option<Special>,
@@ -1018,10 +1013,11 @@ impl Decider {
                 return Verdict::Answered(Arc::from(format!("safe search: {}", t.display())));
             }
         }
-        let names = self.policy.clients.group_names(ident);
-        let selection = self
-            .router
-            .select_arriving(&Question::from_query(q), names, arrival);
+        let selection = self.router.select_arriving(
+            &Question::from_query(q),
+            audience.groups,
+            audience.arrival,
+        );
         // REQ: DNS-019 (ADR-014, ADR-199) — forwarded only by an explicit `[[route]]`.
         if special == Some(Special::PrivatePtr)
             && crate::pipeline::private_ptr_answered_here(selection.as_ref())

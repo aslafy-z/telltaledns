@@ -396,6 +396,7 @@ impl Backend for Fake {
                 site: None,
                 groups_by_site: Vec::new(),
                 workload: None,
+                arrival: None,
             },
             outcome: "resolved".into(),
             summary: "no rule applies; resolved normally".into(),
@@ -9693,6 +9694,7 @@ async fn api_002_the_zone_list_shows_a_files_path_to_admins_only() {
     *backend.zones.lock().unwrap() = vec![crate::model::ZoneInfo {
         name: "lab.example.com".into(),
         groups: Vec::new(),
+        network_groups: Vec::new(),
         records: 12,
         file: Some("/data/example.zone".into()),
         negative_ttl_seconds: 300,

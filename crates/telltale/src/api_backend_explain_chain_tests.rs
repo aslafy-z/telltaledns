@@ -189,9 +189,10 @@ fn backend(n: &Node) -> super::ApiBackend {
     }
 }
 
-// REQ: FLT-007, FLT-013 (ADR-291) — of the answers cached for one name and type, the explanation
-// reads the one for the client's routing view without DO or CD, else any one without them, else
-// any: for its answer records (`explain_records`) and for the names it points to.
+// REQ: FLT-007, FLT-013 (ADR-291, ADR-303) — of the answers cached for one name and type, the
+// explanation reads the one for the client's routing view without DO or CD, else that view's DO
+// one, never another view's: for its answer records (`explain_records`) and for the names it
+// points to.
 #[tokio::test]
 async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
     use crate::explain::Outcome;
@@ -205,17 +206,25 @@ async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
         let (e, _) = b.explain_cached(&name, rtype::A, view).unwrap();
         (e.view, e.dnssec_ok)
     };
-    // The client's view first (never the DO one), another view's plain entry before a DO one.
+    // The client's view (its plain entry before its DO one); without a view, a plain entry.
     assert_eq!(pick(Some(1)), (1, false));
     assert_eq!(pick(Some(0)), (0, false));
     assert!(!pick(None).1);
+    // REQ: FLT-013, UPS-007 (ADR-303) — never another view's entry: it may be another route's
+    // answer, such as a LAN server's private one.
     assert!(
-        !pick(Some(9)).1,
-        "a view nothing is cached for: a plain entry"
+        b.explain_cached(&name, rtype::A, Some(9)).is_none(),
+        "a view nothing is cached for: no entry"
     );
     // The answer records follow the same entry.
     let address = |view: Option<u16>| {
-        let records = b.explain_records("app.example.org", rtype::A, Outcome::Resolved, &[], view);
+        let records = b.explain_records(
+            "app.example.org",
+            rtype::A,
+            Outcome::Resolved,
+            (&[], None),
+            view,
+        );
         records
             .iter()
             .find(|r| r.rtype == "A")
@@ -237,5 +246,194 @@ async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
         backend(&only_do)
             .explain_cached(&name, rtype::AAAA, Some(0))
             .is_none()
+    );
+}
+
+/// Two homes that reuse one range (a node of site `a`), a zone for each home's arrival group and
+/// one for everyone, and a route to home A's DNS server by arrival.
+const HOMES: &str = r#"
+[cluster]
+site = "a"
+
+[[upstream]]
+name = "u"
+url = "udp://127.0.0.1:9"
+
+[[upstream_group]]
+name = "default"
+members = ["u"]
+
+[[upstream_group]]
+name = "lan-a-dns"
+members = ["u"]
+
+[[group]]
+name = "lan-a"
+networks = ["192.168.1.0/24"]
+nodes = ["site:a"]
+
+[[group]]
+name = "lan-b"
+networks = ["192.168.1.0/24"]
+nodes = ["site:b"]
+
+[[zone]]
+name = "home.example"
+network_groups = ["lan-a"]
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "192.168.1.10"
+
+[[zone]]
+name = "home.example"
+network_groups = ["lan-b"]
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "192.168.2.10"
+
+[[zone]]
+name = "home.example"
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "203.0.113.80"
+
+[[route]]
+match_suffix = ["lan.example"]
+match_network_group = ["lan-a"]
+upstream_group = "lan-a-dns"
+"#;
+
+/// The `A` addresses of `GET /api/v1/explain` for `name`, asked from `client` at `site`, and the
+/// explanation's `arrival`.
+async fn explained(
+    n: &Node,
+    name: &str,
+    client: &str,
+    site: Option<&str>,
+) -> (Vec<String>, String) {
+    let site = site.map(|s| format!("&site={s}")).unwrap_or_default();
+    let url = format!("/api/v1/explain?name={name}&client={client}{site}");
+    let (s, v) = n.send("GET", &url, &n.admin, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let records = v["records"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r["rtype"] == "A")
+        .map(|r| r["value"].as_str().unwrap_or("").to_owned())
+        .collect();
+    let arrival = v["client"]["arrival"].as_str().unwrap_or("").to_owned();
+    (records, arrival)
+}
+
+// REQ: FLT-013, DNS-018, UPS-007 (ADR-303) — Explain's answer records come from the zone the query
+// path chooses (the client's groups and its arrival group), at this node's site and at another,
+// and from the cache entry of the route chosen by arrival, never another view's: an edge client
+// gets neither a LAN zone's records nor a LAN server's cached answer.
+/// A node of [`HOMES`], its zones loaded, and its router.
+fn homes() -> (Node, std::sync::Arc<telltale_upstream::Router>) {
+    let cfg = telltale_config::Loader::new()
+        .toml_str("t.toml", HOMES)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let n = Node::new(cfg.clone());
+    let router = std::sync::Arc::new(telltale_upstream::Router::from_config(&cfg).unwrap());
+    n.src.pipeline.reload(
+        std::sync::Arc::clone(&router),
+        crate::pipeline::Policy {
+            allowed: crate::pipeline::Policy::open().allowed,
+            zones: std::sync::Arc::new(crate::server::load_zones(&cfg).unwrap()),
+            ..crate::pipeline::Policy::from_config(&cfg, telltale_policy::LocalData::default())
+        },
+    );
+    (n, router)
+}
+
+// REQ: DNS-018, API-002, AGT-001 (ADR-303) — `GET /api/v1/zones` (which the MCP `get_config` section
+// `zones` reads) shows each zone's `networkGroups`: a zone limited by arrival is not shown as
+// seen by everyone, and the key is left out of a zone that doesn't set it.
+#[tokio::test]
+async fn dns_018_the_zone_list_shows_network_groups() {
+    let (n, _) = homes();
+    let (s, v) = n.send("GET", "/api/v1/zones", &n.admin, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut seen: Vec<String> = v["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .map(|z| format!("{} {} {}", z["name"], z["groups"], z["networkGroups"]))
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "\"home.example\" [] [\"lan-a\"]",
+            "\"home.example\" [] [\"lan-b\"]",
+            "\"home.example\" [] null",
+        ],
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn dns_018_explain_lists_the_records_of_the_arrival_zone() {
+    let (n, router) = homes();
+    let lan = "192.168.1.30";
+    let edge = "198.51.100.10";
+    let name = "nas.home.example";
+    assert_eq!(
+        explained(&n, name, lan, None).await,
+        (vec!["192.168.1.10".to_owned()], "lan-a".to_owned()),
+        "home A"
+    );
+    assert_eq!(
+        explained(&n, name, lan, Some("b")).await,
+        (vec!["192.168.2.10".to_owned()], "lan-b".to_owned()),
+        "home B, the same address"
+    );
+    assert_eq!(
+        explained(&n, name, edge, None).await,
+        (vec!["203.0.113.80".to_owned()], "default".to_owned()),
+        "the edge: the zone for everyone"
+    );
+    // The route by arrival: only home A's view has an answer cached.
+    let printer = NameBuf::from_presentation("printer.lan.example").unwrap();
+    let mut qb = [0u8; 512];
+    let qlen = build_query(&mut qb, 7, &printer, rtype::A, 1, true, None).unwrap();
+    let q = parse_query(&qb[..qlen]).unwrap();
+    let mut out = [0u8; 512];
+    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    b.answer_a(300, std::net::Ipv4Addr::new(192, 168, 1, 53))
+        .unwrap();
+    let len = b.finish(None).unwrap();
+    let view = router
+        .groups()
+        .iter()
+        .position(|g| g.name == "lan-a-dns")
+        .unwrap();
+    let key = telltale_cache::CacheKey::new(
+        &q,
+        n.src.pipeline.name_hash(printer.as_wire()).unwrap(),
+        u16::try_from(view).unwrap(),
+    );
+    n.src
+        .cache
+        .insert(&key, &q, &out[..len], Instant::now())
+        .unwrap();
+    assert_eq!(
+        explained(&n, "printer.lan.example", lan, None).await.0,
+        ["192.168.1.53"],
+        "home A: its DNS server's cached answer"
+    );
+    assert_eq!(
+        explained(&n, "printer.lan.example", edge, None).await.0,
+        Vec::<String>::new(),
+        "the edge: not the LAN server's answer"
     );
 }

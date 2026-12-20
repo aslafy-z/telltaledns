@@ -14048,7 +14048,7 @@
           "config"
         ],
         "summary": "Add or change an authoritative inline zone (DNS-018).",
-        "description": "The body has the same fields as `[[zone]]` in `telltale.toml` (`record`, `groups`,\n`negative_ttl`; the zone apex comes from the path). Zone `file` paths can only be set in the\nconfiguration file and are refused here (422). A zone name is matched without regard to case.\nWriting a zone the configuration file defines replaces the whole zone (its `file` is dropped)\nuntil that write is deleted; deleting a zone only the file defines hides it. Every record is\nchecked as the resolver loads it before anything is stored. Applies across the cluster until\nremoved.",
+        "description": "The body has the same fields as `[[zone]]` in `telltale.toml` (`record`, `groups`,\n`network_groups`, `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only\nbe set in the configuration file and are refused here (422). A zone name is matched without\nregard to case. Writing a zone the configuration file defines replaces the whole zone (its\n`file` is dropped) until that write is deleted; deleting a zone only the file defines hides it.\nThe apex names the zone: a write replaces every zone of that apex, including zones the file\nhas for other `groups` or `network_groups`. Every record is\nchecked as the resolver loads it before anything is stored. Applies across the cluster until\nremoved.",
         "operationId": "put_zone",
         "parameters": [
           {
@@ -18950,6 +18950,14 @@
           "groups"
         ],
         "properties": {
+          "arrival": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: DNS-018, UPS-007, FLT-013 (ADR-303) — the arrival group, while a zone's\n`network_groups` or a route's `match_network_group` selects on it: the group of the network\nthe query arrives from (a workload's group, else the network group at the answering node's\nsite, else `default`), whatever groups the device has.",
+            "example": "lan-a"
+          },
           "device": {
             "type": [
               "string",
@@ -23229,7 +23237,7 @@
                   "items": {
                     "type": "string"
                   },
-                  "description": "Groups that see it (split horizon); empty: everyone."
+                  "description": "Groups that see it (split horizon); empty: every group."
                 },
                 "name": {
                   "type": "string",
@@ -23241,6 +23249,13 @@
                   "format": "int32",
                   "description": "TTL of its NXDOMAIN and no-data answers.",
                   "minimum": 0
+                },
+                "networkGroups": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these\ngroups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to\nmatch; the zone is seen by everyone only when both are empty."
                 },
                 "records": {
                   "type": "integer",
@@ -30065,7 +30080,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Groups that see it (split horizon); empty: everyone."
+            "description": "Groups that see it (split horizon); empty: every group."
           },
           "name": {
             "type": "string",
@@ -30077,6 +30092,13 @@
             "format": "int32",
             "description": "TTL of its NXDOMAIN and no-data answers.",
             "minimum": 0
+          },
+          "networkGroups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these\ngroups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to\nmatch; the zone is seen by everyone only when both are empty."
           },
           "records": {
             "type": "integer",

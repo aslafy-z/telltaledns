@@ -47,15 +47,13 @@ rules = ["||ads.example^"]
 
 [[group]]
 name = "lan-a"
+networks = ["192.168.1.0/24"]
 nodes = ["site:a"]
 
 [[group]]
 name = "lan-b"
+networks = ["192.168.1.0/24"]
 nodes = ["site:b"]
-
-[[group]]
-name = "internet"
-networks = ["198.51.100.10/32"]
 
 [[group]]
 name = "vpn"
@@ -184,11 +182,66 @@ fn cache(p: &Pipeline, name: &str, group: &str, ip: Ipv4Addr) {
         .unwrap();
 }
 
-/// What `peer` (with client ID `id`) gets for `name` A: the rcode and the first address.
-fn ask(p: &Arc<Pipeline>, peer: &str, id: Option<&str>, name: &str) -> (u16, Option<IpAddr>) {
+/// Caches the answer `rdata` of type `qtype` for `name` (none: no data, with an SOA) in
+/// upstream group `group`'s view.
+fn cache_rr(p: &Pipeline, name: &str, qtype: u16, group: &str, rdata: Option<&[u8]>) {
     let mut buf = [0u8; 512];
     let n = NameBuf::from_presentation(name).unwrap();
-    let len = build_query(&mut buf, 7, &n, rtype::A, 1, true, None).unwrap();
+    let len = build_query(&mut buf, 1, &n, qtype, 1, true, None).unwrap();
+    let q = parse_query(&buf[..len]).unwrap();
+    let mut out = [0u8; 512];
+    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    match rdata {
+        Some(rdata) => b.answer_rdata(None, qtype, 300, rdata).unwrap(),
+        None => b.authority_soa(300).unwrap(),
+    };
+    let len = b.finish(None).unwrap();
+    let view = p
+        .current()
+        .router
+        .groups()
+        .iter()
+        .position(|g| g.name == group)
+        .unwrap();
+    p.cache
+        .insert(
+            &p.key(&q, u16::try_from(view).unwrap()),
+            &q,
+            &out[..len],
+            Instant::now(),
+        )
+        .unwrap();
+}
+
+/// What `peer` (with client ID `id`) gets for `name` A: the rcode and the first address.
+fn ask(p: &Arc<Pipeline>, peer: &str, id: Option<&str>, name: &str) -> (u16, Option<IpAddr>) {
+    let (rc, first) = ask_type(p, peer, id, name, rtype::A, &[]);
+    (
+        rc,
+        first.map(|r| IpAddr::from(<[u8; 4]>::try_from(r).unwrap())),
+    )
+}
+
+/// What `peer` (with client ID `id`) gets for `name` of type `qtype`, the query carrying the EDNS
+/// `options` when there are any: the rcode and the RDATA of the first answer record of that type.
+fn ask_type(
+    p: &Arc<Pipeline>,
+    peer: &str,
+    id: Option<&str>,
+    name: &str,
+    qtype: u16,
+    options: &[u8],
+) -> (u16, Option<Vec<u8>>) {
+    let mut buf = [0u8; 512];
+    let n = NameBuf::from_presentation(name).unwrap();
+    let edns = (!options.is_empty()).then(|| telltale_proto::EdnsOut::new(1232));
+    let len = build_query(&mut buf, 7, &n, qtype, 1, true, edns).unwrap();
+    let mut req = buf[..len].to_vec();
+    if !options.is_empty() {
+        // The OPT record is the last: its RDLENGTH, then the options.
+        req[len - 2..].copy_from_slice(&u16::try_from(options.len()).unwrap().to_be_bytes());
+        req.extend_from_slice(options);
+    }
     let meta = RequestMeta {
         peer: format!("{peer}:5353").parse().unwrap(),
         local: None,
@@ -196,14 +249,13 @@ fn ask(p: &Arc<Pipeline>, peer: &str, id: Option<&str>, name: &str) -> (u16, Opt
         client_id: id.and_then(ClientId::new),
     };
     let mut out = [0u8; 4096];
-    let Response::Ready(n) = Handler(Arc::clone(p)).handle(&buf[..len], &meta, &mut out) else {
+    let Response::Ready(n) = Handler(Arc::clone(p)).handle(&req, &meta, &mut out) else {
         panic!("{name} from {peer}: answered at once");
     };
     let msg = &out[..n];
     let first = records(msg).unwrap().find_map(|r| {
         let r = r.ok()?;
-        let v4: [u8; 4] = r.rdata(msg).try_into().ok()?;
-        (r.section == Section::Answer && r.rtype == rtype::A).then(|| IpAddr::from(v4))
+        (r.section == Section::Answer && r.rtype == qtype).then(|| r.rdata(msg).to_vec())
     });
     (summarize(msg).unwrap().rcode, first)
 }
@@ -426,4 +478,174 @@ fn flt_013_explain_names_the_arrival_group() {
     })
     .unwrap();
     assert_ne!(away.outcome, crate::explain::Outcome::Local, "{away:?}");
+}
+
+// REQ: DNS-018, UPS-007, FLT-005 (ADR-303) — the split horizon fails closed: at a site with a
+// default group, an address no group lists (an edge proxy's, or the public address a PROXY header
+// or `X-Forwarded-For` put in place of the peer) arrives from `default` and gets neither the LAN
+// zone nor the LAN route, with or without a client ID.
+#[test]
+fn dns_018_an_unlisted_address_gets_no_lan_zone_or_route() {
+    let site_default = r#"
+[[group]]
+name = "site-a"
+nodes = ["site:a"]
+
+[[zone]]
+name = "home.example"
+network_groups = ["site-a"]
+[[zone.record]]
+name = "nas.home.example"
+type = "A"
+value = "192.168.1.10"
+
+[[route]]
+match_suffix = ["lan.example"]
+match_network_group = ["site-a"]
+upstream_group = "lan-a-dns"
+"#;
+    let p = node("a", site_default);
+    for peer in [EDGE, "198.51.100.77"] {
+        for id in [Some("phone-1"), None] {
+            assert_eq!(
+                ask(&p, peer, id, "nas.home.example"),
+                (rcode::NOERROR, Some(a("203.0.113.9"))),
+                "zone, from {peer} with {id:?}: the public answer"
+            );
+            assert_eq!(
+                ask(&p, peer, id, "printer.lan.example").1,
+                Some(a("10.0.0.9")),
+                "route, from {peer} with {id:?}: default"
+            );
+        }
+    }
+}
+
+// REQ: FLT-006, DNS-018, UPS-007 (ADR-238, ADR-303) — through a trusted forwarder, the address its
+// ECS option names is the one that arrives: a LAN address gets the LAN zone and route, while the
+// same option from a sender the configuration doesn't trust counts for nothing.
+#[test]
+fn flt_006_a_trusted_forwarders_client_arrives_from_its_network() {
+    let p = node(
+        "a",
+        &format!("{HOMES}[clients]\ntrust_edns_ecs_from = [\"10.0.0.53/32\"]\n"),
+    );
+    // ECS, family 1, source prefix 32, scope 0, the address.
+    let ecs = [&[0u8, 8, 0, 8, 0, 1, 32, 0][..], &[192, 168, 1, 30]].concat();
+    let ask_from = |sender: &str, name: &str| ask_type(&p, sender, None, name, rtype::A, &ecs).1;
+    let v4 = |s: &str| Some(s.parse::<Ipv4Addr>().unwrap().octets().to_vec());
+    assert_eq!(
+        ask_from("10.0.0.53", "nas.home.example"),
+        v4("192.168.1.10")
+    );
+    assert_eq!(ask_from("10.0.0.53", "printer.lan.example"), v4("10.0.0.1"));
+    assert_eq!(
+        ask_from("10.0.0.54", "nas.home.example"),
+        v4("203.0.113.9"),
+        "an untrusted sender's option names no one"
+    );
+    assert_eq!(ask_from("10.0.0.54", "printer.lan.example"), v4("10.0.0.9"));
+}
+
+// REQ: DNS-016, UPS-007 (ADR-303) — DNS64's A lookup takes the route the arrival group selects: the
+// AAAA address is made from the A answer of home A's DNS server at home, of `default` elsewhere.
+#[test]
+fn dns_016_the_dns64_a_lookup_follows_the_arrival_route() {
+    let six = "[[group]]\nname = \"six\"\ndns64 = true\n[[client]]\nname = \"laptop\"\nmatch = [\"id:laptop-1\"]\ngroups = [\"six\"]\n";
+    let p = node("a", &format!("{HOMES}{six}"));
+    let name = "tv.lan.example";
+    for (group, last) in [("default", 9u8), ("lan-a-dns", 1)] {
+        cache_rr(&p, name, rtype::A, group, Some(&[198, 51, 100, last]));
+        cache_rr(&p, name, rtype::AAAA, group, None);
+    }
+    let synthesized = |peer: &str| {
+        let rdata = ask_type(&p, peer, Some("laptop-1"), name, rtype::AAAA, &[]).1;
+        rdata.map(|r| r[12..].to_vec())
+    };
+    assert_eq!(synthesized(LAN), Some(vec![198, 51, 100, 1]), "at home");
+    assert_eq!(synthesized(EDGE), Some(vec![198, 51, 100, 9]), "away");
+}
+
+// REQ: DNS-010, DNS-018, UPS-007 (ADR-293, ADR-303) — a zone's CNAME to a name outside the zones is
+// resolved by the route the arrival group selects.
+#[test]
+fn dns_018_a_zone_cname_is_chased_into_the_arrival_route() {
+    let alias = "[[zone]]\nname = \"alias.example\"\n[[zone.record]]\nname = \"p.alias.example\"\ntype = \"CNAME\"\nvalue = \"printer.lan.example\"\n";
+    let p = node("a", &format!("{HOMES}{alias}"));
+    assert_eq!(
+        ask(&p, LAN, Some("phone-1"), "p.alias.example").1,
+        Some(a("10.0.0.1")),
+        "home A's DNS server"
+    );
+    assert_eq!(
+        ask(&p, EDGE, Some("phone-1"), "p.alias.example").1,
+        Some(a("10.0.0.9")),
+        "default"
+    );
+}
+
+/// A route that sends the private reverse zone to home A's DNS server for `arrival` only.
+fn reverse_route(arrival: &str) -> String {
+    format!(
+        "[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nmatch_network_group = [\"{arrival}\"]\nupstream_group = \"lan-a-dns\"\n"
+    )
+}
+
+// REQ: DNS-019, UPS-007 (ADR-199, ADR-303) — a private reverse lookup is forwarded by an arrival
+// route (an explicit `[[route]]`) where it applies, and answered here (NXDOMAIN) elsewhere.
+#[test]
+fn dns_019_an_arrival_route_forwards_private_reverse_lookups_from_its_network_only() {
+    let p = node("a", &reverse_route("lan-a"));
+    let name = "10.1.168.192.in-addr.arpa";
+    let target = NameBuf::from_presentation("nas.lan.example").unwrap();
+    cache_rr(&p, name, rtype::PTR, "lan-a-dns", Some(target.as_wire()));
+    let ptr = |peer: &str| ask_type(&p, peer, Some("phone-1"), name, rtype::PTR, &[]);
+    assert_eq!(ptr(LAN), (rcode::NOERROR, Some(target.as_wire().to_vec())));
+    assert_eq!(ptr(EDGE), (rcode::NXDOMAIN, None));
+}
+
+// REQ: DNS-019, UPS-007, API-015 (ADR-199, ADR-303) — the node's own reverse lookups (device names)
+// arrive from `default`, and their private-address check takes the route the lookup takes: an
+// arrival route for `default` forwards them, one for another group does not.
+#[tokio::test]
+async fn dns_019_the_nodes_own_reverse_lookups_arrive_from_default() {
+    let ip: IpAddr = "192.168.1.10".parse().unwrap();
+    let name = "10.1.168.192.in-addr.arpa";
+    let target = NameBuf::from_presentation("nas.lan.example").unwrap();
+    let forwarded = node("a", &reverse_route("default"));
+    cache_rr(
+        &forwarded,
+        name,
+        rtype::PTR,
+        "lan-a-dns",
+        Some(target.as_wire()),
+    );
+    assert_eq!(
+        forwarded.lookup_ptr(ip).await.map(|(n, _)| n),
+        Some(Some("nas.lan.example".to_owned()))
+    );
+    let local = node("a", &reverse_route("lan-a"));
+    cache_rr(
+        &local,
+        name,
+        rtype::PTR,
+        "lan-a-dns",
+        Some(target.as_wire()),
+    );
+    assert_eq!(local.lookup_ptr(ip).await, Some((None, 0)));
+}
+
+// REQ: API-011, CLU-003 (ADR-243, ADR-303) — `/api/v1/forwards` manages plain domain routes only: a
+// route with `match_network_group` is neither listed as a forward nor changed by one.
+#[test]
+fn api_011_the_forwards_api_leaves_an_arrival_route_alone() {
+    let cfg: telltale_config::Config = telltale_config::Loader::new()
+        .toml_str("t.toml", format!("[cluster]\nsite = \"a\"\n{BASE}{HOMES}"))
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    assert!(cfg.route.iter().all(|r| !r.is_plain()));
+    assert!(crate::managed::has_non_plain_route(&cfg, "lan.example"));
+    assert!(!crate::managed::has_non_plain_route(&cfg, "other.example"));
 }

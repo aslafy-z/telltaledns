@@ -3328,7 +3328,7 @@
           }
         },
         "match_network_group": {
-          "description": "REQ: UPS-007 (ADR-303) — arrival groups this route applies to (empty = all): the group the\nquery's address gives a device without groups of its own, whatever groups the device has.",
+          "description": "REQ: UPS-007 (ADR-303) — arrival groups this route applies to (empty = all): a workload's\ngroup, else the network group at the answering node's site, else `default`, whatever groups\nthe device has. Needs a `match_suffix` other than the root. An earlier version refuses this\nkey: set it once every node runs a version that has it.",
           "type": "array",
           "items": {
             "type": "string",
@@ -4733,7 +4733,7 @@
           "minimum": 0
         },
         "network_groups": {
-          "description": "REQ: DNS-018 (ADR-303) — only queries that arrive from these groups see this zone: the\ngroup the address gives a device without groups of its own. With `groups`, both match.",
+          "description": "REQ: DNS-018 (ADR-303) — only queries that arrive from these groups see this zone: a\nworkload's group, else the network group at the answering node's site, else `default`.\nWith `groups`, both match. An earlier version refuses this key: set it once every node runs\na version that has it.",
           "type": "array",
           "items": {
             "type": "string",

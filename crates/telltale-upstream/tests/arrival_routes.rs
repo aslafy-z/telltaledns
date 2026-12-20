@@ -174,17 +174,6 @@ upstream_group = "lan-a-dns"
         "txt-dns",
         "the same suffix: the first in the file"
     );
-    // A route without a suffix ranks with `match_group` routes: before the group's `upstreams`.
-    let bare =
-        router("[[route]]\nmatch_network_group = [\"lan-a\"]\nupstream_group = \"lan-a-dns\"\n");
-    assert_eq!(
-        pick(&bare, "www.example.org", rtype::A, &["roaming"], lan),
-        "lan-a-dns"
-    );
-    assert_eq!(
-        pick(&bare, "www.example.org", rtype::A, &["roaming"], &["lan-b"]),
-        "roaming-dns"
-    );
 }
 
 // REQ: UPS-007, OBS-015 (ADR-273, ADR-303) — a route with the key is not a route for every query.
@@ -200,6 +189,7 @@ members = ["u"]
 [[group]]
 name = "lan-a"
 [[route]]
+match_suffix = ["home.example"]
 match_network_group = ["lan-a"]
 upstream_group = "lan-a-dns"
 "#;
@@ -213,7 +203,7 @@ upstream_group = "lan-a-dns"
     let r = Router::from_config(&cfg).unwrap();
     assert!(!r.unrouted_has_upstream());
     assert!(
-        r.select_arriving(&q("a.example", rtype::A), &["x"], &["lan-b"])
+        r.select_arriving(&q("a.home.example", rtype::A), &["x"], &["lan-b"])
             .is_none()
     );
 }

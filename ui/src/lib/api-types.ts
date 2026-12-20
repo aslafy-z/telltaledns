@@ -4131,10 +4131,12 @@ export interface paths {
         /**
          * Add or change an authoritative inline zone (DNS-018).
          * @description The body has the same fields as `[[zone]]` in `telltale.toml` (`record`, `groups`,
-         *     `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only be set in the
-         *     configuration file and are refused here (422). A zone name is matched without regard to case.
-         *     Writing a zone the configuration file defines replaces the whole zone (its `file` is dropped)
-         *     until that write is deleted; deleting a zone only the file defines hides it. Every record is
+         *     `network_groups`, `negative_ttl`; the zone apex comes from the path). Zone `file` paths can only
+         *     be set in the configuration file and are refused here (422). A zone name is matched without
+         *     regard to case. Writing a zone the configuration file defines replaces the whole zone (its
+         *     `file` is dropped) until that write is deleted; deleting a zone only the file defines hides it.
+         *     The apex names the zone: a write replaces every zone of that apex, including zones the file
+         *     has for other `groups` or `network_groups`. Every record is
          *     checked as the resolver loads it before anything is stored. Applies across the cluster until
          *     removed.
          */
@@ -6213,6 +6215,14 @@ export interface components {
             target: string;
         };
         ExplainClient: {
+            /**
+             * @description REQ: DNS-018, UPS-007, FLT-013 (ADR-303) — the arrival group, while a zone's
+             *     `network_groups` or a route's `match_network_group` selects on it: the group of the network
+             *     the query arrives from (a workload's group, else the network group at the answering node's
+             *     site, else `default`), whatever groups the device has.
+             * @example lan-a
+             */
+            arrival?: string | null;
             /** @description The configured device it was recognized as. */
             device?: string | null;
             /** @description Highest priority first. */
@@ -8029,7 +8039,7 @@ export interface components {
             items: {
                 /** @description The zone file, when it has one. */
                 file?: string | null;
-                /** @description Groups that see it (split horizon); empty: everyone. */
+                /** @description Groups that see it (split horizon); empty: every group. */
                 groups: string[];
                 /**
                  * @description The apex.
@@ -8041,6 +8051,12 @@ export interface components {
                  * @description TTL of its NXDOMAIN and no-data answers.
                  */
                 negativeTtlSeconds: number;
+                /**
+                 * @description REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these
+                 *     groups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to
+                 *     match; the zone is seen by everyone only when both are empty.
+                 */
+                networkGroups?: string[];
                 /**
                  * Format: int64
                  * @description Records loaded (from the file and inline).
@@ -11229,7 +11245,7 @@ export interface components {
         ZoneInfo: {
             /** @description The zone file, when it has one. */
             file?: string | null;
-            /** @description Groups that see it (split horizon); empty: everyone. */
+            /** @description Groups that see it (split horizon); empty: every group. */
             groups: string[];
             /**
              * @description The apex.
@@ -11241,6 +11257,12 @@ export interface components {
              * @description TTL of its NXDOMAIN and no-data answers.
              */
             negativeTtlSeconds: number;
+            /**
+             * @description REQ: DNS-018 (ADR-303) — arrival groups that see it: only queries that arrive from these
+             *     groups' networks (or workloads) get it; empty: every arrival. With `groups`, both have to
+             *     match; the zone is seen by everyone only when both are empty.
+             */
+            networkGroups?: string[];
             /**
              * Format: int64
              * @description Records loaded (from the file and inline).

@@ -133,6 +133,23 @@ fn upstream_tls(u: &crate::schema::Upstream, s: &str, p: &str, r: &mut Report<'_
     }
 }
 
+/// REQ: DNS-018, UPS-007 (ADR-303) — a site's default group (`nodes` and no `networks`) is not an
+/// arrival group: an address no group lists arrives from `default`, so a zone or a route that
+/// selects on such a group applies only to a Kubernetes workload mapped to it. Said once per key.
+fn site_default_arrival(cfg: &Config, path: &str, names: &[crate::SafeString], r: &mut Report<'_>) {
+    for n in names {
+        if cfg
+            .group
+            .iter()
+            .any(|g| g.name == *n && !g.nodes.is_empty() && g.networks.is_empty())
+        {
+            r.warn(format!(
+                "{path}: group `{n}` has nodes and no networks, and a site's default group is not an arrival group: an address no group lists arrives from `default`, so only a Kubernetes workload mapped to `{n}` arrives from it (list the site's networks in the group)"
+            ));
+        }
+    }
+}
+
 // REQ: OBS-010 (T7.13) — event sinks: unique names and what each kind needs.
 // REQ: DNS-018 (T7.22) — zones: a valid apex, unique for its groups and (ADR-303) network
 // groups; known groups; records under it.
@@ -142,7 +159,6 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
     let sorted = |gs: &[crate::SafeString]| {
         let mut g: Vec<String> = gs.iter().map(ToString::to_string).collect();
         g.sort();
-        g.dedup();
         g
     };
     for (i, z) in cfg.zone.iter().enumerate() {
@@ -159,6 +175,12 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
         if z.file.is_none() && z.record.is_empty() {
             r.err(format!("zone[{i}]"), "give a file or records");
         }
+        site_default_arrival(
+            cfg,
+            &format!("zone[{i}].network_groups"),
+            &z.network_groups,
+            r,
+        );
         for (key, names) in [("groups", &z.groups), ("network_groups", &z.network_groups)] {
             for (j, g) in names.iter().enumerate() {
                 if g.as_str() != "default" && !cfg.group.iter().any(|x| x.name == *g) {
@@ -2608,6 +2630,20 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
                 );
             }
         }
+        // REQ: UPS-007 (ADR-303) — explicit routes rank before a group's own `upstreams`
+        // (ADR-096): an arrival route for every name would take devices away from theirs.
+        if !route.match_network_group.is_empty()
+            && (route.match_suffix.is_empty()
+                || route
+                    .match_suffix
+                    .iter()
+                    .any(|s| s.as_str().trim_end_matches('.').is_empty()))
+        {
+            r.err(
+                format!("{p}.match_suffix"),
+                "match_network_group needs a match_suffix other than the root: a route for every name would take the devices away from their own group's upstreams wherever they arrive from",
+            );
+        }
     }
 }
 
@@ -2716,8 +2752,10 @@ fn at_private_address(u: &crate::schema::Upstream) -> bool {
 /// questions (or every type), and it has no suffix or one that covers private reverse names
 /// (`.`, `arpa`, `in-addr.arpa`, `ip6.arpa`, or a name below the last two).
 fn forwards_private_reverse(route: &crate::schema::Route, group: &str) -> bool {
-    let for_group =
-        route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group);
+    // REQ: UPS-007 (ADR-303) — a route by arrival covers the group's devices on some networks
+    // only: elsewhere their lookups still get NXDOMAIN.
+    let for_group = route.match_network_group.is_empty()
+        && (route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group));
     let ptr = route.match_qtype.is_empty()
         || route.match_qtype.iter().any(|t| {
             t.as_str().eq_ignore_ascii_case("PTR") || t.as_str().eq_ignore_ascii_case("TYPE12")
@@ -3046,23 +3084,21 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 ));
             }
         }
-        // REQ: UPS-007 (ADR-303) — a shared route names configured groups. A node's own route only
-        // warns: a group renamed on the primary must not make the node refuse every version.
-        for (j, g) in route.match_network_group.iter().enumerate() {
-            if groups.contains(g.as_str()) {
-                continue;
-            }
-            if route.node_only {
+        // REQ: UPS-007 (ADR-303) — as for `match_group`: an unknown name is a warning, so a
+        // group used by the route can be renamed or removed without refusing the configuration.
+        for g in &route.match_network_group {
+            if !groups.contains(g.as_str()) {
                 r.warn(format!(
                     "route[{i}].match_network_group: no group `{g}` is configured, so this route never applies"
                 ));
-            } else {
-                r.err(
-                    format!("route[{i}].match_network_group[{j}]"),
-                    format!("no group `{g}`"),
-                );
             }
         }
+        site_default_arrival(
+            cfg,
+            &format!("route[{i}].match_network_group"),
+            &route.match_network_group,
+            r,
+        );
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");

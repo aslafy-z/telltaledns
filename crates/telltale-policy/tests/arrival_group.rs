@@ -39,21 +39,24 @@ fn seen(t: &ClientTable, addr: &str, id: Option<&str>, wl: &Workloads) -> (Vec<S
     (groups, arrival[0].to_string())
 }
 
-/// Two homes, each a site with a default group, an edge proxy's addresses, a phone known by its
+/// Two homes that reuse one range, each named by its `networks` at its site, a phone known by its
 /// client ID with a group of its own, and a zone that selects on the arrival group (the table
-/// looks workloads up for arrival only while something selects on it).
+/// looks workloads up for arrival only while something selects on it). An edge proxy's address
+/// needs no group.
 const HOMES: &str = r#"
 [[group]]
 name = "lan-a"
+networks = ["192.168.1.0/24"]
 nodes = ["site:a"]
 
 [[group]]
 name = "lan-b"
+networks = ["192.168.1.0/24"]
 nodes = ["site:b"]
 
 [[group]]
-name = "internet"
-networks = ["198.51.100.10/32"]
+name = "iot"
+networks = ["192.168.5.0/24"]
 
 [[group]]
 name = "roaming"
@@ -76,7 +79,7 @@ value = "192.168.1.10"
 "#;
 
 // REQ: FLT-005, DNS-018 (ADR-303) — a device with groups of its own keeps them everywhere; its
-// arrival group is its site's default at home, and the edge proxy's network group away.
+// arrival group is its home's network group at home, and `default` through the edge proxy.
 #[test]
 fn flt_005_a_client_id_device_keeps_its_groups_and_arrives_from_its_network() {
     let a = table("a", HOMES);
@@ -84,12 +87,17 @@ fn flt_005_a_client_id_device_keeps_its_groups_and_arrives_from_its_network() {
     assert_eq!(
         seen(&a, "192.168.1.30", Some("phone-1"), none),
         (vec!["roaming".to_owned()], "lan-a".to_owned()),
-        "at home A: the site default"
+        "at home A"
     );
     assert_eq!(
         seen(&a, "198.51.100.10", Some("phone-1"), none),
-        (vec!["roaming".to_owned()], "internet".to_owned()),
-        "through the edge proxy: the proxy's network group"
+        (vec!["roaming".to_owned()], "default".to_owned()),
+        "through the edge proxy, whose address no group lists"
+    );
+    assert_eq!(
+        seen(&a, "192.168.5.20", Some("phone-1"), none),
+        (vec!["roaming".to_owned()], "iot".to_owned()),
+        "a network group without `nodes` applies at every site"
     );
     let b = table("b", HOMES);
     assert_eq!(
@@ -104,7 +112,7 @@ fn flt_005_a_client_id_device_keeps_its_groups_and_arrives_from_its_network() {
     );
     assert_eq!(
         seen(&a, "198.51.100.10", None, none),
-        (vec!["internet".to_owned()], "internet".to_owned())
+        (vec!["default".to_owned()], "default".to_owned())
     );
     // A node whose site no group names: `default`.
     let other = table("c", HOMES);
@@ -171,7 +179,8 @@ fn workload(addr: IpAddr, group: Option<&str>, origin: GroupOrigin) -> Workload 
 
 // REQ: FLT-017, FLT-005 (ADR-303) — a query from a pod arrives from the pod's workload group (a
 // `[[kubernetes.map]]` rule here), also for a device that its client ID recognized before the
-// workload step; a workload no rule places arrives from the site default.
+// workload step; a workload no rule places arrives from its address's network group, else
+// `default`.
 #[test]
 fn flt_017_a_query_through_a_mapped_pod_arrives_from_the_workloads_group() {
     let a = table("a", HOMES);
@@ -194,7 +203,7 @@ fn flt_017_a_query_through_a_mapped_pod_arrives_from_the_workloads_group() {
         (vec!["vpn".to_owned()], "vpn".to_owned()),
         "the pod itself"
     );
-    // No map entry, no label, no `default_group`: the site default, as for its groups.
+    // No map entry, no label, no `default_group`, an address no group lists: `default`.
     let bare = Workloads::default();
     bare.replace(WorkloadTable::new(vec![workload(
         pod,
@@ -203,11 +212,11 @@ fn flt_017_a_query_through_a_mapped_pod_arrives_from_the_workloads_group() {
     )]));
     assert_eq!(
         seen(&a, "10.42.0.7", Some("phone-1"), &bare),
-        (vec!["roaming".to_owned()], "lan-a".to_owned())
+        (vec!["roaming".to_owned()], "default".to_owned())
     );
     assert_eq!(
         seen(&a, "10.42.0.7", None, &bare),
-        (vec!["lan-a".to_owned()], "lan-a".to_owned())
+        (vec!["default".to_owned()], "default".to_owned())
     );
 }
 
@@ -223,4 +232,83 @@ fn flt_005_arrival_is_used_only_while_a_zone_or_route_selects_on_it() {
         "{without}[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n[[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n[[route]]\nmatch_suffix = [\"home.example\"]\nmatch_network_group = [\"lan-a\"]\nupstream_group = \"default\"\n"
     );
     assert!(table("a", &route).arrival_used());
+}
+
+// REQ: FLT-005, FLT-017 (ADR-303, spec/02 §3) — the workload is looked up again only for a device
+// recognized before the workload step (client ID, EDNS or table MAC), and only while a zone or a
+// route selects on arrival: an identity by IP, CIDR or none already missed the workload table.
+#[test]
+fn flt_005_the_workload_is_looked_up_only_for_a_client_id_or_mac() {
+    let pod = ip("10.42.0.7");
+    let wl = Workloads::default();
+    wl.replace(WorkloadTable::new(vec![workload(
+        pod,
+        Some("vpn"),
+        GroupOrigin::Map,
+    )]));
+    let arrival = |t: &ClientTable, source: IdSource| {
+        let id = telltale_policy::Identity {
+            client: None,
+            source,
+            net: None,
+        };
+        t.arrival_names(id, pod, &wl)[0].to_string()
+    };
+    let a = table("a", HOMES);
+    for source in [
+        IdSource::ClientId,
+        IdSource::EdnsMac,
+        IdSource::NeighborMac,
+        IdSource::RouterMac,
+    ] {
+        assert_eq!(arrival(&a, source), "vpn", "{source:?}");
+    }
+    for source in [IdSource::Ip, IdSource::Cidr, IdSource::Default] {
+        assert_eq!(
+            arrival(&a, source),
+            "default",
+            "{source:?}: no second lookup"
+        );
+    }
+    let without = table("a", HOMES.split("[[zone]]").next().unwrap());
+    assert_eq!(
+        arrival(&without, IdSource::ClientId),
+        "default",
+        "nothing selects on arrival: no lookup"
+    );
+}
+
+// REQ: FLT-005, DNS-018, UPS-007 (ADR-303) — the split horizon fails closed: an address no group
+// lists arrives from `default`, also at a site that has a default group. That covers an edge
+// proxy's unlisted address and a client address a PROXY header or `X-Forwarded-For` put in place
+// of the peer. The site's default still gives such a device its groups (ADR-220).
+#[test]
+fn flt_005_an_unlisted_address_arrives_from_default() {
+    // Home A is the site's default group: a group with `nodes` and no `networks`.
+    let site_default = HOMES.replacen(
+        "networks = [\"192.168.1.0/24\"]\nnodes = [\"site:a\"]",
+        "nodes = [\"site:a\"]",
+        1,
+    );
+    assert_ne!(site_default, HOMES);
+    let a = table("a", &site_default);
+    let none = Workloads::none();
+    for (addr, what) in [
+        ("192.168.1.30", "an address of the site no group lists"),
+        (
+            "203.0.113.50",
+            "a public address a PROXY header put in place of the peer",
+        ),
+    ] {
+        assert_eq!(
+            seen(&a, addr, Some("phone-1"), none),
+            (vec!["roaming".to_owned()], "default".to_owned()),
+            "{what}, client ID"
+        );
+        assert_eq!(
+            seen(&a, addr, None, none),
+            (vec!["lan-a".to_owned()], "default".to_owned()),
+            "{what}, no groups of its own: the site default for its groups only"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 //! DNS-018, UPS-007 (ADR-303) — `[[zone]] network_groups` and `[[route]] match_network_group`:
 //! the names are configured groups, a zone is unique over its apex and both group lists, a route
-//! needs one condition, and neither key is written while unset.
+//! with the key needs a suffix, and neither key is written while unset.
 
 use telltale_config::{ConfigError, Loader};
 
@@ -19,7 +19,12 @@ members = ["u"]
 
 [[group]]
 name = "lan-a"
+networks = ["192.168.1.0/24"]
 nodes = ["site:a"]
+
+[[group]]
+name = "site-b"
+nodes = ["site:b"]
 
 [[group]]
 name = "internet"
@@ -85,8 +90,8 @@ fn dns_018_a_zone_is_unique_over_its_groups_and_network_groups() {
     );
 }
 
-// REQ: DNS-018, UPS-007 (ADR-303) — the names must be configured groups (or `default`); on a
-// `node_only` route an unknown one is only warned about.
+// REQ: DNS-018, UPS-007 (ADR-303) — a zone's names must be configured groups (or `default`), as
+// its `groups`; a route's unknown name is a warning on any route, as for `match_group`.
 #[test]
 fn dns_018_network_groups_name_configured_groups() {
     assert_eq!(
@@ -97,34 +102,88 @@ fn dns_018_network_groups_name_configured_groups() {
         )]
     );
     assert!(load(&zone("", "\"default\"")).is_ok());
-    let route = |node_only: bool| {
+    for node_only in [false, true] {
+        let route = format!(
+            "[[route]]\nmatch_suffix = [\"home.example\"]\nmatch_network_group = [\"lan-z\"]\nmatch_group = [\"lan-y\"]\nupstream_group = \"lan-a-dns\"\nnode_only = {node_only}\n"
+        );
+        let warned = load(&route).unwrap().warnings;
+        for key in [
+            "match_network_group: no group `lan-z`",
+            "match_group: no group `lan-y`",
+        ] {
+            assert!(
+                warned
+                    .iter()
+                    .any(|w| w.starts_with(&format!("route[0].{key}"))),
+                "node_only = {node_only}, {key}: {warned:?}"
+            );
+        }
+    }
+}
+
+// REQ: DNS-018, UPS-007 (ADR-303) — a site's default group (`nodes`, no `networks`) is not an
+// arrival group: naming it in either key is warned about, once per key; a network group is not.
+#[test]
+fn dns_018_a_site_default_named_as_arrival_is_warned_about() {
+    let warned = |extra: &str| -> Vec<String> {
+        load(extra)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("not an arrival group"))
+            .collect()
+    };
+    let route = |g: &str| {
         format!(
-            "[[route]]\nmatch_suffix = [\"home.example\"]\nmatch_network_group = [\"lan-z\"]\nupstream_group = \"lan-a-dns\"\nnode_only = {node_only}\n"
+            "[[route]]\nmatch_suffix = [\"lan.example\"]\nmatch_network_group = [\"{g}\"]\nupstream_group = \"lan-a-dns\"\n"
         )
     };
+    let w = warned(&format!("{}{}", zone("", "\"site-b\""), route("site-b")));
+    assert_eq!(w.len(), 2, "{w:?}");
+    for key in ["zone[0].network_groups", "route[0].match_network_group"] {
+        assert!(
+            w.iter()
+                .any(|x| x.starts_with(&format!("{key}: group `site-b`"))),
+            "{key}: {w:?}"
+        );
+    }
     assert_eq!(
-        errors(&route(false)),
-        [(
-            "route[0].match_network_group[0]".to_owned(),
-            "no group `lan-z`".to_owned()
-        )]
-    );
-    let warned = load(&route(true)).unwrap().warnings;
-    assert!(
-        warned
-            .iter()
-            .any(|w| w.starts_with("route[0].match_network_group: no group `lan-z`")),
-        "{warned:?}"
+        warned(&format!("{}{}", zone("", "\"lan-a\""), route("lan-a"))),
+        Vec::<String>::new()
     );
 }
 
-// REQ: UPS-007 (ADR-303) — `match_network_group` alone is a condition: such a route is valid; a
-// route with no condition at all is still refused, naming the new key too.
+// REQ: UPS-007 (ADR-303) — a route with `match_network_group` needs a `match_suffix` other than
+// the root: a route for every name would rank before the devices' own group `upstreams` and take
+// them away (filtering resolvers included) wherever the arrival matches. With a suffix it is
+// valid; a route with no condition at all is still refused, naming the new key too.
 #[test]
-fn ups_007_a_route_may_match_the_network_group_alone() {
+fn ups_007_a_route_by_network_group_needs_a_suffix() {
+    let route = |suffix: &str, extra: &str| {
+        format!(
+            "[[route]]\n{suffix}match_network_group = [\"lan-a\"]\n{extra}upstream_group = \"lan-a-dns\"\n"
+        )
+    };
+    let want = [(
+        "route[0].match_suffix".to_owned(),
+        "match_network_group needs a match_suffix other than the root: a route for every name would take the devices away from their own group's upstreams wherever they arrive from"
+            .to_owned(),
+    )];
+    for bad in [
+        route("", ""),
+        route("match_suffix = [\".\"]\n", ""),
+        route("match_suffix = [\"home.example\", \".\"]\n", ""),
+        route("", "match_group = [\"roaming\"]\nmatch_qtype = [\"PTR\"]\n"),
+    ] {
+        assert_eq!(errors(&bad), want, "{bad}");
+    }
+    assert!(load(&route("match_suffix = [\"home.example\"]\n", "")).is_ok());
     assert!(
-        load("[[route]]\nmatch_network_group = [\"lan-a\"]\nupstream_group = \"lan-a-dns\"\n")
-            .is_ok()
+        load(&route(
+            "match_suffix = [\"168.192.in-addr.arpa\"]\n",
+            "match_qtype = [\"PTR\"]\n"
+        ))
+        .is_ok()
     );
     assert_eq!(
         errors("[[route]]\nupstream_group = \"lan-a-dns\"\n"),
@@ -175,6 +234,12 @@ fn dns_018_network_keys_are_written_only_when_set() {
         !text.contains("network_group"),
         "nothing written while unset: {text}"
     );
+    // CLU-010 (ADR-047) — replicas compare the shared part's canonical JSON: unchanged too.
+    let shared = telltale_config::shared::shared_part(&plain).to_string();
+    assert!(
+        !shared.contains("network_group"),
+        "nothing shared while unset: {shared}"
+    );
     let set = load(&format!(
         "{}[[route]]\nmatch_suffix = [\"home.example\"]\nmatch_network_group = [\"lan-a\"]\nupstream_group = \"lan-a-dns\"\n",
         zone("", "\"lan-a\"")
@@ -189,4 +254,31 @@ fn dns_018_network_keys_are_written_only_when_set() {
             && text.contains("match_network_group = [\"lan-a\"]"),
         "{text}"
     );
+    let shared = telltale_config::shared::shared_part(&set);
+    assert_eq!(shared["zone"][0]["network_groups"][0], "lan-a");
+    assert_eq!(shared["route"][0]["match_network_group"][0], "lan-a");
+}
+
+// REQ: DNS-019, UPS-007 (ADR-199, ADR-303) — the hint about a group whose own upstreams are at
+// private addresses: a reverse route limited to some arrivals doesn't quiet it, since the group's
+// devices elsewhere still get NXDOMAIN; the same route without the key does.
+#[test]
+fn dns_019_an_arrival_route_does_not_quiet_the_private_reverse_hint() {
+    let office = "[[upstream]]\nname = \"router\"\nurl = \"udp://192.168.1.1\"\n[[upstream_group]]\nname = \"office\"\nmembers = [\"router\"]\n[[group]]\nname = \"Office\"\nupstreams = \"office\"\n";
+    let hints = |route: &str| {
+        load(&format!("{office}{route}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("reverse lookups"))
+            .count()
+    };
+    let route = |key: &str| {
+        format!(
+            "[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\n{key}upstream_group = \"office\"\n"
+        )
+    };
+    assert_eq!(hints(""), 1);
+    assert_eq!(hints(&route("match_network_group = [\"lan-a\"]\n")), 1);
+    assert_eq!(hints(&route("")), 0);
 }

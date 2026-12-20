@@ -1208,11 +1208,13 @@ impl ClientTable {
     }
 
     /// REQ: FLT-005, DNS-018, UPS-007 (ADR-303) — the arrival group of a query from `client`
-    /// identified as `id`: the group the address gives a device without groups of its own (a pod's
-    /// workload group, else its network group at this site, else the site's default, else
-    /// `default`), whatever groups the device has. `id.net` of a device recognized before the
-    /// workload step (by client ID or MAC) is the address's network group, so the workload is
-    /// looked up for it while a zone or a route selects on arrival. No allocation: query path.
+    /// identified as `id`: a pod's workload group, else the most specific network group at this
+    /// site, else `default`, whatever groups the device has. The site's default group is not in
+    /// the chain: an address no group lists arrives from `default`, so a split horizon fails
+    /// closed behind an edge proxy, a PROXY header or a port-forward. `id.net` of a device
+    /// recognized before the workload step (by client ID or MAC) is the address's network group,
+    /// so the workload is looked up for it, only while a zone or a route selects on arrival.
+    /// No allocation: query path.
     pub fn arrival_names(
         &self,
         id: Identity,
@@ -1220,17 +1222,34 @@ impl ClientTable {
         workloads: &crate::workloads::Workloads,
     ) -> &[Box<str>] {
         let mut group = id.net;
-        if id.source != IdSource::Workload
-            && self.arrival_used
+        if self.arrival_used
+            && matches!(
+                id.source,
+                IdSource::ClientId
+                    | IdSource::EdnsMac
+                    | IdSource::NeighborMac
+                    | IdSource::RouterMac
+            )
             && workloads.is_active()
             && let Some(hit) = workloads.load().get(client.to_canonical())
             && let Some(g) = hit.workload.group.as_deref().and_then(|g| self.group_id(g))
         {
             group = Some(g);
         }
-        group
-            .and_then(|g| self.single_names.get(usize::from(g)))
-            .map_or(&self.unplaced_names, |s| s.as_slice())
+        self.names_of(group.unwrap_or(self.default_group[0]))
+    }
+
+    /// REQ: DNS-018, UPS-007 (ADR-303) — the arrival of a query nothing places, such as the
+    /// node's own lookups: `default`.
+    pub fn default_names(&self) -> &[Box<str>] {
+        self.names_of(self.default_group[0])
+    }
+
+    /// A one-group slice of group `g`'s name (empty for an unknown index).
+    fn names_of(&self, g: u16) -> &[Box<str>] {
+        self.single_names
+            .get(usize::from(g))
+            .map_or(&[], |s| s.as_slice())
     }
 
     /// The group whose settings apply (highest priority).
