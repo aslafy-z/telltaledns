@@ -133,18 +133,24 @@ fn upstream_tls(u: &crate::schema::Upstream, s: &str, p: &str, r: &mut Report<'_
     }
 }
 
-/// REQ: DNS-018, UPS-007 (ADR-303) — a site's default group (`nodes` and no `networks`) is not an
-/// arrival group: an address no group lists arrives from `default`, so a zone or a route that
-/// selects on such a group applies only to a Kubernetes workload mapped to it. Said once per key.
-fn site_default_arrival(cfg: &Config, path: &str, names: &[crate::SafeString], r: &mut Report<'_>) {
+/// REQ: DNS-018, UPS-007 (ADR-303) — only an address in a group's `networks`, or a Kubernetes
+/// workload mapped to it, arrives from a group (an unlisted address arrives from `default`): a
+/// group without `networks` named in either key is warned about.
+fn no_arrival(cfg: &Config, path: &str, names: &[crate::SafeString], r: &mut Report<'_>) {
     for n in names {
-        if cfg
-            .group
-            .iter()
-            .any(|g| g.name == *n && !g.nodes.is_empty() && g.networks.is_empty())
+        if n.as_str() != "default"
+            && cfg
+                .group
+                .iter()
+                .any(|g| g.name == *n && g.networks.is_empty())
         {
+            let who = if cfg.kubernetes.enabled {
+                "only a Kubernetes workload mapped to it"
+            } else {
+                "nothing"
+            };
             r.warn(format!(
-                "{path}: group `{n}` has nodes and no networks, and a site's default group is not an arrival group: an address no group lists arrives from `default`, so only a Kubernetes workload mapped to `{n}` arrives from it (list the site's networks in the group)"
+                "{path}: group `{n}` has no networks, so {who} arrives from it"
             ));
         }
     }
@@ -175,7 +181,7 @@ fn zones(cfg: &Config, r: &mut Report<'_>) {
         if z.file.is_none() && z.record.is_empty() {
             r.err(format!("zone[{i}]"), "give a file or records");
         }
-        site_default_arrival(
+        no_arrival(
             cfg,
             &format!("zone[{i}].network_groups"),
             &z.network_groups,
@@ -2641,7 +2647,7 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
         {
             r.err(
                 format!("{p}.match_suffix"),
-                "match_network_group needs a match_suffix other than the root: a route for every name would take the devices away from their own group's upstreams wherever they arrive from",
+                "match_network_group needs a match_suffix other than the root",
             );
         }
     }
@@ -3093,7 +3099,7 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 ));
             }
         }
-        site_default_arrival(
+        no_arrival(
             cfg,
             &format!("route[{i}].match_network_group"),
             &route.match_network_group,

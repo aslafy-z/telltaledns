@@ -121,16 +121,17 @@ fn dns_018_network_groups_name_configured_groups() {
     }
 }
 
-// REQ: DNS-018, UPS-007 (ADR-303) — a site's default group (`nodes`, no `networks`) is not an
-// arrival group: naming it in either key is warned about, once per key; a network group is not.
+// REQ: DNS-018, UPS-007 (ADR-303) — only addresses in a group's `networks`, or Kubernetes workloads
+// mapped to it, arrive from a group: naming one without `networks` (a site's default group, or a
+// group for devices only) is warned about, once per key; a network group and `default` are not.
 #[test]
-fn dns_018_a_site_default_named_as_arrival_is_warned_about() {
+fn dns_018_a_group_without_networks_named_as_arrival_is_warned_about() {
     let warned = |extra: &str| -> Vec<String> {
         load(extra)
             .unwrap()
             .warnings
             .into_iter()
-            .filter(|w| w.contains("not an arrival group"))
+            .filter(|w| w.contains("has no networks"))
             .collect()
     };
     let route = |g: &str| {
@@ -138,19 +139,39 @@ fn dns_018_a_site_default_named_as_arrival_is_warned_about() {
             "[[route]]\nmatch_suffix = [\"lan.example\"]\nmatch_network_group = [\"{g}\"]\nupstream_group = \"lan-a-dns\"\n"
         )
     };
-    let w = warned(&format!("{}{}", zone("", "\"site-b\""), route("site-b")));
-    assert_eq!(w.len(), 2, "{w:?}");
-    for key in ["zone[0].network_groups", "route[0].match_network_group"] {
-        assert!(
-            w.iter()
-                .any(|x| x.starts_with(&format!("{key}: group `site-b`"))),
-            "{key}: {w:?}"
+    for g in ["roaming", "site-b"] {
+        let w = warned(&format!("{}{}", zone("", &format!("\"{g}\"")), route(g)));
+        assert_eq!(
+            w,
+            [
+                format!(
+                    "route[0].match_network_group: group `{g}` has no networks, so nothing arrives from it"
+                ),
+                format!(
+                    "zone[0].network_groups: group `{g}` has no networks, so nothing arrives from it"
+                ),
+            ],
+            "{g}"
         );
     }
     assert_eq!(
-        warned(&format!("{}{}", zone("", "\"lan-a\""), route("lan-a"))),
-        Vec::<String>::new()
+        warned(&format!(
+            "{}{}[kubernetes]\nenabled = true\n",
+            zone("", "\"roaming\""),
+            route("roaming")
+        )),
+        [
+            "route[0].match_network_group: group `roaming` has no networks, so only a Kubernetes workload mapped to it arrives from it",
+            "zone[0].network_groups: group `roaming` has no networks, so only a Kubernetes workload mapped to it arrives from it",
+        ]
     );
+    for g in ["lan-a", "default"] {
+        assert_eq!(
+            warned(&format!("{}{}", zone("", &format!("\"{g}\"")), route(g))),
+            Vec::<String>::new(),
+            "{g}"
+        );
+    }
 }
 
 // REQ: UPS-007 (ADR-303) — a route with `match_network_group` needs a `match_suffix` other than
@@ -166,8 +187,7 @@ fn ups_007_a_route_by_network_group_needs_a_suffix() {
     };
     let want = [(
         "route[0].match_suffix".to_owned(),
-        "match_network_group needs a match_suffix other than the root: a route for every name would take the devices away from their own group's upstreams wherever they arrive from"
-            .to_owned(),
+        "match_network_group needs a match_suffix other than the root".to_owned(),
     )];
     for bad in [
         route("", ""),
