@@ -224,6 +224,10 @@ async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
         b2.explain_cached(&name, rtype::A, Some(9)).is_none(),
         "a view nothing is cached for: no entry"
     );
+    assert!(
+        b2.explain_cached(&name, rtype::A, None).is_none(),
+        "no route answers: no entry"
+    );
     // The answer records follow the same entry.
     let address = |view: Option<u16>| {
         let records = b.explain_records(

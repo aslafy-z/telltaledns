@@ -1602,9 +1602,9 @@ impl ApiBackend {
     /// explanation reads (its answer records and the names it points to): for the type asked, the
     /// one cached for the explained client's routing view (`view`, from the route that would
     /// answer) without DO or CD, else any one without them, else any. While a zone or a route
-    /// selects on arrival, only that view's: another may be a LAN server's private answer. A cached
-    /// answer keeps no client subnet, so one cached per subnet (`ecs = "client"`) is whichever this
-    /// finds first.
+    /// selects on arrival, only that view's, and none when no route answers: another may be a LAN
+    /// server's private answer. A cached answer keeps no client subnet, so one cached per subnet
+    /// (`ecs = "client"`) is whichever this finds first.
     fn explain_cached(
         &self,
         name: &telltale_proto::NameBuf,
@@ -1615,7 +1615,11 @@ impl ApiBackend {
             .src
             .cache
             .inspect_with_wire(name, std::time::Instant::now());
-        let only = view.filter(|_| self.src.pipeline.current().policy.clients.arrival_used());
+        let arrival = self.src.pipeline.current().policy.clients.arrival_used();
+        if arrival && view.is_none() {
+            return None;
+        }
+        let only = view.filter(|_| arrival);
         let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| {
             e.qtype == qtype && only.is_none_or(|v| e.view == v)
         };
