@@ -1599,12 +1599,12 @@ impl ApiBackend {
     }
 
     /// REQ: FLT-013, FLT-007 (ADR-246, ADR-291, ADR-303) — the entry of this node's cache an
-    /// explanation reads (its answer records and the names it points to): for the type asked and
-    /// the explained client's routing view (`view`, from the route that would answer), the one
-    /// without DO or CD, else any. Never another view's: a route chosen by group or by arrival
-    /// keeps its answers apart, and another view's may be a LAN server's private answer. Without
-    /// a view (no route chose one), any entry of the type. A cached answer keeps no client subnet,
-    /// so one cached per subnet (`ecs = "client"`) is whichever this finds first.
+    /// explanation reads (its answer records and the names it points to): for the type asked, the
+    /// one cached for the explained client's routing view (`view`, from the route that would
+    /// answer) without DO or CD, else any one without them, else any. While a zone or a route
+    /// selects on arrival, only that view's: another may be a LAN server's private answer. A cached
+    /// answer keeps no client subnet, so one cached per subnet (`ecs = "client"`) is whichever this
+    /// finds first.
     fn explain_cached(
         &self,
         name: &telltale_proto::NameBuf,
@@ -1615,17 +1615,18 @@ impl ApiBackend {
             .src
             .cache
             .inspect_with_wire(name, std::time::Instant::now());
-        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| e.qtype == qtype;
+        let only = view.filter(|_| self.src.pipeline.current().policy.clients.arrival_used());
+        let of_type = |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| {
+            e.qtype == qtype && only.is_none_or(|v| e.view == v)
+        };
         let plain =
             |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| !e.dnssec_ok && !e.checking_disabled;
-        let of_view =
-            |(e, _): &&(telltale_cache::EntryInfo, Vec<u8>)| view.is_none_or(|v| e.view == v);
         entries
             .iter()
             .filter(of_type)
-            .filter(of_view)
-            .find(plain)
-            .or_else(|| entries.iter().filter(of_type).find(of_view))
+            .find(|x| plain(x) && view.is_some_and(|v| x.0.view == v))
+            .or_else(|| entries.iter().filter(of_type).find(plain))
+            .or_else(|| entries.iter().find(of_type))
             .cloned()
     }
 

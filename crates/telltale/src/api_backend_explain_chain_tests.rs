@@ -190,9 +190,9 @@ fn backend(n: &Node) -> super::ApiBackend {
 }
 
 // REQ: FLT-007, FLT-013 (ADR-291, ADR-303) — of the answers cached for one name and type, the
-// explanation reads the one for the client's routing view without DO or CD, else that view's DO
-// one, never another view's: for its answer records (`explain_records`) and for the names it
-// points to.
+// explanation reads the one for the client's routing view without DO or CD, else any one without
+// them, else any: for its answer records (`explain_records`) and for the names it points to.
+// While a zone or route selects on arrival, never another view's.
 #[tokio::test]
 async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
     use crate::explain::Outcome;
@@ -206,14 +206,22 @@ async fn flt_007_explain_reads_the_cache_entry_of_the_clients_view() {
         let (e, _) = b.explain_cached(&name, rtype::A, view).unwrap();
         (e.view, e.dnssec_ok)
     };
-    // The client's view (its plain entry before its DO one); without a view, a plain entry.
+    // The client's view first (never the DO one), another view's plain entry before a DO one.
     assert_eq!(pick(Some(1)), (1, false));
     assert_eq!(pick(Some(0)), (0, false));
     assert!(!pick(None).1);
-    // REQ: FLT-013, UPS-007 (ADR-303) — never another view's entry: it may be another route's
-    // answer, such as a LAN server's private one.
     assert!(
-        b.explain_cached(&name, rtype::A, Some(9)).is_none(),
+        !pick(Some(9)).1,
+        "a view nothing is cached for: a plain entry"
+    );
+    // REQ: FLT-013, UPS-007 (ADR-303) — while a key selects on arrival, never another view's
+    // entry: it may be another route's answer, such as a LAN server's private one.
+    let (arriving, _) = homes();
+    cache_answer(&arriving, &[], [203, 0, 113, 10], 0, false, Duration::ZERO);
+    let b2 = backend(&arriving);
+    assert!(b2.explain_cached(&name, rtype::A, Some(0)).is_some());
+    assert!(
+        b2.explain_cached(&name, rtype::A, Some(9)).is_none(),
         "a view nothing is cached for: no entry"
     );
     // The answer records follow the same entry.
@@ -330,10 +338,6 @@ async fn explained(
     (records, arrival)
 }
 
-// REQ: FLT-013, DNS-018, UPS-007 (ADR-303) — Explain's answer records come from the zone the query
-// path chooses (the client's groups and its arrival group), at this node's site and at another,
-// and from the cache entry of the route chosen by arrival, never another view's: an edge client
-// gets neither a LAN zone's records nor a LAN server's cached answer.
 /// A node of [`HOMES`], its zones loaded, and its router.
 fn homes() -> (Node, std::sync::Arc<telltale_upstream::Router>) {
     let cfg = telltale_config::Loader::new()
@@ -381,6 +385,10 @@ async fn dns_018_the_zone_list_shows_network_groups() {
     );
 }
 
+// REQ: FLT-013, DNS-018, UPS-007 (ADR-303) — Explain's answer records come from the zone the query
+// path chooses (the client's groups and its arrival group), at this node's site and at another,
+// and from the cache entry of the route chosen by arrival, never another view's: an edge client
+// gets neither a LAN zone's records nor a LAN server's cached answer.
 #[tokio::test]
 async fn dns_018_explain_lists_the_records_of_the_arrival_zone() {
     let (n, router) = homes();
